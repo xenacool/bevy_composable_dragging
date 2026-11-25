@@ -87,4 +87,4 @@ let labels = labels_from_view(view, &|id| {
 
 ## Example
 
-The `dag` example demonstrates labels on a directed acyclic graph. Each node shows a letter label (A-E) that follows the node when dragged.
+*A directed acyclic graph with `LabelPlugin` node labels (A-E) that track each node as it is dragged and rewired. Run `cargo run --example dag --features gradmesh`.*

@@ -1,6 +1,6 @@
 [package]
 name = "bevy_composable_dragging"
-version = "0.3.11"
+version = "0.3.12"
 authors = ["Jessica Collins (https://github.com/xenacool)"]
 edition = "2024"
 rust-version = "1.87"
@@ -60,7 +60,7 @@ shared-graph = []
 
 [dependencies]
 bevy = { version = "0.20", default-features = false, features = ["bevy_color", "bevy_scene"] }
-bevy_gradmesh = { version = "0.3.9", optional = true }
+bevy_gradmesh = { version = "0.3.12", optional = true }
 
 # Examples need windowing, tonemapping LUT textures and PNG support which the library does not require.
 [dev-dependencies]
@@ -207,6 +207,57 @@ name = "graspable_math"
 path = "examples/graspable_math.rs"
 required-features = ["gradmesh", "shared-graph"]
 test = true
+
+[[example]]
+name = "morph_and_presence"
+path = "examples/morph_and_presence.rs"
+required-features = ["shapes-3d"]
+
+[[example]]
+name = "operators_advanced"
+path = "examples/operators_advanced.rs"
+required-features = ["gradmesh"]
+
+[[example]]
+name = "curve_handles_demo"
+path = "examples/curve_handles_demo.rs"
+required-features = ["shapes-3d"]
+
+[[example]]
+name = "heightmap_brush"
+path = "examples/heightmap_brush.rs"
+required-features = ["shapes-3d", "basic-terrain"]
+
+[[example]]
+name = "hud_and_radial"
+path = "examples/hud_and_radial.rs"
+required-features = ["shapes-3d"]
+
+[[example]]
+name = "gradmesh_studio"
+path = "examples/gradmesh_studio/main.rs"
+required-features = ["shapes-3d"]
+test = true
+
+[[example]]
+name = "orbiting_planet"
+path = "examples/orbiting_planet.rs"
+required-features = ["shapes-3d"]
+
+[[example]]
+name = "gears"
+path = "examples/gears.rs"
+required-features = ["shapes-3d"]
+
+[[example]]
+name = "carousel"
+path = "examples/carousel.rs"
+required-features = ["shapes-3d"]
+
+[[example]]
+name = "scene_3d"
+path = "examples/scene_3d.rs"
+required-features = ["shapes-3d"]
 
 [[test]]
 name = "shared_graph"

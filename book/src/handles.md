@@ -66,13 +66,13 @@ CurveHandles::new("road", transform, &points)
     .raise_point(Snap::step(0.1), raise_fn)
     
     // Insert new points between existing ones
-    .insert_point(insert_fn)
+    .insert_point(Snap::step(0.1), insert_fn)
     
     // Adjust width at selected point
     .width(&lateral, Snap::step(0.1), width_fn)
     
     // Roll cross-section at selected point
-    .roll(Snap::step(0.05), roll_fn)
+    .roll(&twist, Snap::step(0.05), roll_fn)
 ```
 
 ## Closures
@@ -83,7 +83,9 @@ Each handle takes a closure that receives the original state, the point index, a
 
 `CurveHandles::footprint(index)` returns the 2D bounds of the handles for a specific control point, useful for HUD layout to avoid overlapping elements.
 
-*Curve handles editing a race track. Run `cargo run --example kart_racer_editor --features shapes-3d`.*
+*All five `CurveHandles` tools (`move_point`, `raise_point`, `insert_point`, `width`, and `roll`) shaping a swept 3D spline ribbon. Run `cargo run --example curve_handles_demo --features shapes-3d`.*
+
+For a full multi-module editor combining curve handles, terrain heightmaps, and radial menus, see `kart_racer_editor` (`cargo run --example kart_racer_editor --features shapes-3d,basic-terrain`).
 
 ## Next Steps
 

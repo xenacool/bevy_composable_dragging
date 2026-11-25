@@ -13,6 +13,7 @@ use bevy_gradmesh::Style;
 
 mod common;
 use common::screenshot::AutoScreenshotPlugin;
+use common::script::ScriptedDragPlugin;
 
 /// Three positions for each shape to drag between.
 const POSITIONS: [Vec2; 3] = [Vec2::new(-3.0, 0.0), Vec2::ZERO, Vec2::new(3.0, 0.0)];
@@ -66,6 +67,10 @@ pub fn run(app: &mut App) {
     let state = Showcase { positions: [1; 6] };
     app.add_plugins(common::default_plugins("gradmesh_showcase"))
         .add_plugins(DraggablePlugin::new(state, view))
+        .add_plugins(ScriptedDragPlugin::straight(
+            Vec2::new(0.0, 0.0),
+            Vec2::new(-3.0, 0.0),
+        ))
         .add_plugins(
             AutoScreenshotPlugin::new("screenshot_gradmesh_showcase.gif")
                 .with_title("gradmesh_showcase")

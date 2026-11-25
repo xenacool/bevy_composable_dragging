@@ -139,15 +139,20 @@ use bevy_composable_dragging::radial::glyph;
 // Dots pattern
 glyph::dots(5.0, &[(0.0, 0.0)])
 
-// Arrow
-glyph::arrow(5.0, Dir2::ZERO)
+// Closed polygon outline
+glyph::outline(&[(-5.0, -4.0), (5.0, -4.0), (0.0, 5.0)])
+
+// Default radial hub emblem
+glyph::hub()
 ```
 
 ## Hub Behavior
 
 The hub rests as a small button in a corner, or pops up over the element the menu edits. When a tool edits an element in place, the hub shrinks to a chip above it.
 
-*A radial menu choosing the piece to place. Run `cargo run --example cozy_castle_3d --features shapes-3d`.*
+*Minimal standalone `HudPlugin` + `RadialMenuPlugin` menu with shape and palette rings driving a 3D gradmesh sculpture. Run `cargo run --example hud_and_radial --features shapes-3d`.*
+
+For a larger scene using radial menus to place rooms and carve arches, see `cozy_castle` (`cargo run --example cozy_castle --features shapes-3d`).
 
 ## Next Steps
 

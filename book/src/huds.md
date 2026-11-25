@@ -90,6 +90,8 @@ All HUD elements use 12% overshoot for spring-like animations when the view chan
 
 The default HUD layer is 2, leaving layer 0 for the scene and layer 1 for overlays. Gizmo handles use layer 31.
 
+*Standalone `HudPlugin` and `RadialMenuPlugin` controlling a 3D gradmesh sculpture across shape and palette rings. Run `cargo run --example hud_and_radial --features shapes-3d`.*
+
 ## Next Steps
 
 - Add menus with [Radial Menus](./radial.md)

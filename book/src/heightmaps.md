@@ -1,6 +1,6 @@
 # Heightmaps
 
-The `heightmap` module provides an editable terrain grid that a brush raises, lowers, and cuts holes in. It needs no rendering feature -- the heightmap is plain data, and a renderer builds meshes from the chunks it marks as dirty.
+The `heightmap` module (behind the `basic-terrain` feature) provides an editable terrain grid that a brush raises, lowers, and cuts holes in. It needs no rendering feature -- the heightmap is plain data, and a renderer builds meshes from the chunks it marks as dirty.
 
 ## Creating a Heightmap
 
@@ -92,7 +92,9 @@ ViewNode::sphere("brush", 0.3)
     )
 ```
 
-*Raising hills with a heightmap, picked from a radial menu. Run `cargo run --example kart_racer_editor --features shapes-3d`.*
+*Interactive 3x3-chunk `Heightmap` sculpted with `Brush`, `raised` (Raise/Lower), and `with_holes` (Cut/Fill with `HoleEdge::Smooth`). Run `cargo run --example heightmap_brush --features shapes-3d,basic-terrain`.*
+
+For a full editor combining heightmaps, curve handles, and radial menus, see `kart_racer_editor` (`cargo run --example kart_racer_editor --features shapes-3d,basic-terrain`).
 
 ## Next Steps
 

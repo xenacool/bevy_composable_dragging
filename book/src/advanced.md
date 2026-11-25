@@ -224,13 +224,19 @@ The test cases of Dragology's `closest.test.tsx`, `userOps.test.tsx`, `math/dela
 | `gradient_kanban_2d` | `shapes-2d` |
 | `chain_of_cells` | `with_chaining`, overlay underline, drop transition |
 | `blend_square` | `between_with` natural neighbor and sharpness |
+| `morph_and_presence` | geometry morphing (`Shape::lerp`) + `Presence::Fade`, `Emerge`, and `Pop` with overshoot |
+| `operators_advanced` | `along_axis`, `around_axis`, `Snap::step`, `button`, `react_to`, and `.during()` / `.on_drop_with()` |
 | `tactile_tessellations` | edge-to-edge snaps with rotation |
 | `gizmo_3d` | translate, rotate and scale gizmos in 3D drag spaces |
+| `curve_handles_demo` | all five `CurveHandles` tools (`move_point`, `raise_point`, `insert_point`, `width`, `roll`) on a 3D spline ribbon |
+| `heightmap_brush` | 3x3-chunk `Heightmap` terrain sculpted with `Brush`, `raised`, and `with_holes` (`HoleEdge::Smooth`) |
+| `hud_and_radial` | minimal standalone `HudPlugin` and `RadialMenuPlugin` controlling a 3D gradmesh sculpture |
 | `physics_lab` | 3D physics shapes dragged onto a grid, simulated with avian |
 | `graspable_math` | equation manipulation by dragging terms across the equals sign |
 | `tactile_tessellations_3d` | 3D polyhedra that snap face-to-face |
 | `cozy_castle` | radial menu, stacking rooms speculatively, an arch carved into a swept wall |
 | `kart_racer_editor` | a pulled curve, a scaled sweep road, hills and a radial menu |
+| `gradmesh_studio` | interactive 3D `bevy_gradmesh` shape and PBR gradient material workbench with radial menu, turntable, light handle and live sliders |
 
 `tessellations` snaps tiles to a grid and shows a toolbar and chaining, while `tactile_tessellations` is a port of Dragology's demo of the same name: regular polygons that snap edge to edge with rotation, `closest` with `when_far`, a palette and a trash bin.
 

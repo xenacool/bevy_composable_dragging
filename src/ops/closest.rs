@@ -372,4 +372,116 @@ mod tests {
     fn without_stickiness_the_nearest_always_wins() {
         assert_eq!(select_branch(&[10.0, 7.0], Some(0), 0.0), 1);
     }
+
+    /// A point orbiting one of two centers, matching the orbiting_planet example pattern.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Orbit {
+        center: usize,
+        angle: f32,
+    }
+
+    fn orbit_view(state: &Orbit) -> crate::View<Orbit> {
+        let cx = if state.center == 0 { -50.0 } else { 50.0 };
+        let radius = 30.0;
+        let x = cx + state.angle.cos() * radius;
+        let y = state.angle.sin() * radius;
+        crate::View::new().with(crate::ViewNode::circle("planet", 5.0).at_xy(Vec2::new(x, y)))
+    }
+
+    fn orbit_context() -> DragContext<Orbit> {
+        DragContext::new(
+            orbit_view,
+            "planet".into(),
+            Orbit {
+                center: 0,
+                angle: 0.0,
+            },
+        )
+    }
+
+    #[test]
+    fn closest_vary_switches_orbit_center_when_pointer_is_nearer() {
+        use crate::ops::vary;
+        use crate::param;
+        let angle = param!(Orbit, angle);
+        let start = Orbit {
+            center: 0,
+            angle: 0.0,
+        };
+        let spec = closest([
+            vary(
+                Orbit {
+                    center: 0,
+                    angle: start.angle,
+                },
+                [angle.clone()],
+            ),
+            vary(
+                Orbit {
+                    center: 1,
+                    angle: start.angle,
+                },
+                [angle.clone()],
+            ),
+        ]);
+        let mut behavior = spec.compile(&orbit_context());
+        // Center 0 orbit: cx=-50, radius=30. Point on orbit at angle 0: (-20, 0)
+        // Pointer near center 0 orbit — branch 0 should win
+        let frame = behavior(Pointer::from(Vec2::new(-20.0, 5.0)));
+        assert!(
+            frame.drop_state.center == 0 || frame.branch == 0,
+            "expected center 0, got center={} branch={}",
+            frame.drop_state.center,
+            frame.branch
+        );
+        // Center 1 orbit: cx=50, radius=30. Point on orbit at angle 0: (80, 0)
+        // Pointer near center 1 orbit — branch 1 should win
+        let frame = behavior(Pointer::from(Vec2::new(80.0, 5.0)));
+        assert!(
+            frame.drop_state.center == 1 || frame.branch == 1,
+            "expected center 1, got center={} branch={}",
+            frame.drop_state.center,
+            frame.branch
+        );
+    }
+
+    #[test]
+    fn closest_vary_keeps_angle_continuous_within_a_branch() {
+        use crate::ops::vary;
+        use crate::param;
+        let angle = param!(Orbit, angle);
+        let start = Orbit {
+            center: 0,
+            angle: 0.0,
+        };
+        let spec = closest([
+            vary(
+                Orbit {
+                    center: 0,
+                    angle: start.angle,
+                },
+                [angle.clone()],
+            ),
+            vary(
+                Orbit {
+                    center: 1,
+                    angle: start.angle,
+                },
+                [angle.clone()],
+            ),
+        ]);
+        let mut behavior = spec.compile(&orbit_context());
+        // Drag along the orbit of center 0
+        let frame1 = behavior(Pointer::from(Vec2::new(-20.0, 20.0)));
+        assert_eq!(frame1.drop_state.center, 0);
+        let frame2 = behavior(Pointer::from(Vec2::new(-50.0, 25.0)));
+        assert_eq!(frame2.drop_state.center, 0);
+        // Angle should have changed (planet moved along the orbit)
+        assert!(
+            (frame1.drop_state.angle - frame2.drop_state.angle).abs() > 0.1,
+            "angle should change as pointer moves: {} vs {}",
+            frame1.drop_state.angle,
+            frame2.drop_state.angle
+        );
+    }
 }

@@ -84,8 +84,10 @@ ViewNode::sphere("fade", 1.0)
 
 Presence options:
 - `Presence::Fade` -- node fades in and out
-- `Presence::Emerge` -- node emerges from the dragged node
+- `Presence::Emerge { from }` (shorthand `.emerge_from(id)`) -- node emerges from another node's position
 - `Presence::Pop` -- node appears instantly
+
+*Geometry morphing and all three `Presence` modes (`Fade`, `Emerge`, and `Pop`) with overshoot. Run `cargo run --example morph_and_presence --features shapes-3d`.*
 
 ## Rendering Modes
 

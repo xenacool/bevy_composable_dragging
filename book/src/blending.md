@@ -34,8 +34,8 @@ use bevy_composable_dragging::Presence;
 // Fade in/out with opacity
 Presence::Fade
 
-// Emerge from the dragged node's position
-Presence::Emerge
+// Emerge from another node's position (or use `.emerge_from("source-id")`)
+Presence::Emerge { from: "morph-shape".into() }
 
 // Appear instantly
 Presence::Pop
@@ -56,6 +56,8 @@ let blended = blend_views(&[&a, &b, &c], &[0.5, 0.3, 0.2]);
 let t = lerp_transform(&t1, &t2, 0.5);
 ```
 
+*Natural neighbor blending across four control points with `between_with` and sharpness. Run `cargo run --example blend_square --features pbr`.*
+
 ## Overshoot
 
 `ViewNode::with_overshoot` makes a node's transform run past its target by a fraction of the distance and settle back, creating a spring-like animation:
@@ -71,7 +73,7 @@ The HUD uses 12% overshoot for all its elements.
 
 When two views use different geometries for the same node, the engine morphs between them. With `bevy_gradmesh`, shapes are quantized to 32 morph steps, bounding the number of distinct meshes.
 
-*Natural neighbor blending across four control points. Run `cargo run --example blend_square --features pbr`.*
+*Geometry morphing across Disc, Star, Hexagon, and Square alongside `Fade`, `Emerge`, and `Pop` presence transitions with overshoot. Run `cargo run --example morph_and_presence --features shapes-3d`.*
 
 ## Next Steps
 

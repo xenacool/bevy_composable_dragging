@@ -73,6 +73,8 @@ Operators like `closest`, `between`, and `with_floating` work unchanged in any s
 
 A press picks the node whose oriented bounds the pointer ray hits first (`View::hit_test`), then grabs its nearest draggable ancestor. Nodes on higher render layers are picked first -- gizmo handles use layer 31 so they are always picked above scene geometry.
 
+*Translate, rotate, and scale handles operating across `DragSpace::axis`, `DragSpace::plane`, and `DragSpace::screen()`. Run `cargo run --example gizmo_3d --features shapes-3d`.*
+
 ## Next Steps
 
 - Smooth transitions with [Blending](./blending.md)

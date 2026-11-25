@@ -48,4 +48,6 @@ When a drag previews several states, the engine blends the nodes that exist in b
 
 Shape morphs are quantized to 32 steps, which bounds the number of distinct meshes a blend builds.
 
-The `gradient_hanoi_3d` example styles each disk by the peg it rests on, and `gradient_kanban_2d` does the same for cards in columns.
+*Towers of Hanoi in 3D where each gradmesh disk blends its gradient style as you drag it between pegs. Run `cargo run --example gradient_hanoi_3d --features shapes-3d`.*
+
+*A 2D Kanban board using flat gradmesh cards whose gradient styles blend across columns. Run `cargo run --example gradient_kanban_2d --features shapes-2d`.*

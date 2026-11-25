@@ -24,6 +24,8 @@ ViewNode::circle("knob", 0.5)
     .draggable(|| between([false, true]))
 ```
 
+*Three color states along a rail using `between`. Run `cargo run --example three_way --features pbr`.*
+
 With custom interpolation and drop rules:
 
 ```rust
@@ -36,7 +38,7 @@ between_with([a, b, c, d], BetweenOptions::new()
 )
 ```
 
-*Three states arranged in a triangle. Run `cargo run --example three_way --features pbr`.*
+*Four states arranged in a square blended with `between_with`, `Interpolation::NaturalNeighbor`, and adjustable sharpness. Run `cargo run --example blend_square --features pbr`.*
 
 ### Interpolation Modes
 
@@ -248,6 +250,8 @@ The outer `substate` isolates the tile from the board. The inner `substate` unwr
 - **`dag`** -- an arrowhead's target is isolated via `substate`, snapping to nodes that keep the graph acyclic.
 - **`scheduler`** -- one meeting's `(lane, start, end)` is isolated from the full schedule. While dragging one meeting, others remain interactive.
 
+*A starfield using `substate`: each star isolates its own position while connecting lines stretch and sibling stars stay draggable. Run `cargo run --example constellation --features gradmesh`.*
+
 ### When Not to Use It
 
 If your state IS the value you're dragging (a single scalar, a toggle, a slider), `substate` adds unnecessary indirection. Use it when your state is a collection and you're dragging one element.
@@ -332,6 +336,8 @@ switch_to_state_and_follow(
     || closest_states(tile_positions),
 )
 ```
+
+*Tile grid with `drop_target` trash bin and toolbar items that spawn and follow a new tile via `switch_to_state_and_follow`. Run `cargo run --example tessellations --features pbr`.*
 
 ## `follow` -- Make a Node Follow the Pointer
 
@@ -430,6 +436,8 @@ let spec = tracked.snap(Snap::step(0.5)).into();
 
 Value operators are used by gizmos and curve handles for precise editing with snapping.
 
+*Value operators (`along_axis`, `around_axis`, `Snap::step`), click `button` chips, live Shift/toggle `react_to`, and a `.during()` / `.on_drop_with()` drag aura. Run `cargo run --example operators_advanced --features gradmesh`.*
+
 ## Spec Modifiers
 
 Every `DragSpec` supports modifier methods:
@@ -455,6 +463,8 @@ use bevy_composable_dragging::ops::closest_states;
 ViewNode::circle("item", 0.3)
     .draggable(|| closest_states(states).with_chaining())
 ```
+
+*Dragging across a chain of cells with `.with_chaining()`, an overlay underline, and drop transitions. Run `cargo run --example chain_of_cells --features pbr`.*
 
 ## Next Steps
 
