@@ -30,8 +30,9 @@ use bevy_composable_dragging::{
 use bevy_gradmesh::{Shape, ShapeDetail, Style};
 
 mod common;
+use common::SceneCamera;
 use common::screenshot::AutoScreenshotPlugin;
-use common::script::ScriptedDragPlugin;
+use common::tour::{Tour, TourPlugin, through_camera};
 
 /// The kind of low-poly 3D shape a tile draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -369,17 +370,22 @@ fn spawn_tile_colliders(mut commands: Commands, tiles: Query<(Entity, &Name), Wi
     }
 }
 
+fn tour() -> Tour {
+    let from = palette_position(ShapeKind::Pyramid);
+    let to = Vec3::new(-2.6, 0.0, 0.2);
+    Tour::new().wait(0.3).drag(
+        through_camera::<SceneCamera>(move |_| Some(from)),
+        [through_camera::<SceneCamera>(move |_| Some(to))],
+    )
+}
+
 /// Run this example. Called by the WASM runner.
 pub fn run(app: &mut App) {
-    let target = Vec3::new(-2.6, 0.0, 0.2);
     app.add_plugins(common::default_plugins("tactile_tessellations_3d"))
         .add_plugins(PhysicsPlugins::default())
         .add_plugins(DraggablePlugin::new(initial(), view))
         .add_systems(Startup, spawn_tile_colliders)
-        .add_plugins(ScriptedDragPlugin::straight(
-            palette_position(ShapeKind::Pyramid).xz(),
-            target.xz(),
-        ))
+        .add_plugins(TourPlugin::new(tour))
         .add_plugins(
             AutoScreenshotPlugin::new("screenshot_tactile_tessellations_3d.gif")
                 .with_title("tactile_tessellations_3d")
@@ -396,6 +402,7 @@ fn spawn_scene(commands: &mut Commands) {
     let camera_pos = Vec3::new(10.0, 8.0, 10.0);
     let camera_target = Vec3::new(0.0, 0.0, 2.0);
     commands.spawn((
+        SceneCamera,
         Camera3d::default(),
         Transform::from_translation(camera_pos).looking_at(camera_target, Vec3::Y),
         Msaa::Sample4,

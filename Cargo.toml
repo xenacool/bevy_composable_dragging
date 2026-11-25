@@ -213,6 +213,26 @@ name = "shared_graph"
 path = "tests/shared_graph.rs"
 required-features = ["shared-graph", "gradmesh"]
 
+[[example]]
+name = "orbiting_planet"
+path = "examples/orbiting_planet.rs"
+required-features = ["shapes-3d"]
+
+[[example]]
+name = "gears"
+path = "examples/gears.rs"
+required-features = ["shapes-3d"]
+
+[[example]]
+name = "carousel"
+path = "examples/carousel.rs"
+required-features = ["shapes-3d"]
+
+[[example]]
+name = "scene_3d"
+path = "examples/scene_3d.rs"
+required-features = ["shapes-3d"]
+
 [[test]]
 name = "performance"
 path = "tests/performance.rs"
