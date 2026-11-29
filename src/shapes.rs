@@ -237,9 +237,9 @@ impl Looks<'_> {
             let Some(sdf) = self.sdf_2d.as_mut() else {
                 return;
             };
-            let mut color = node.color;
-            color.alpha *= opacity;
-            let material = base.clone().with_color(color.into());
+            let mut material = base.clone();
+            material.uniform.color.w *= opacity;
+            material.uniform.secondary_color.w *= opacity;
             entity
                 .insert(MeshMaterial2d(sdf.add(material)))
                 .remove::<MeshMaterial2d<ColorMaterial>>()

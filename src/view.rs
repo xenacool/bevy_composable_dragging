@@ -160,6 +160,10 @@ impl<S> ViewNode<S> {
 
     /// Creates a flat node drawn from a signed distance field, at the dimensions of the shape.
     /// It is meant for a `Camera2d`, so it is flat by default.
+    ///
+    /// The material's own colors, gradient and mix space are preserved as given, with node and
+    /// ancestor opacity applied to both color channels; calling [`with_color`](Self::with_color)
+    /// overrides the material with a single flat color.
     #[cfg(feature = "gradmesh")]
     pub fn sdf(id: impl Into<NodeId>, material: SdfMaterial2d) -> Self {
         Self::new(id, Geometry::Sdf(material)).flat()
@@ -366,10 +370,16 @@ impl<S> ViewNode<S> {
         self
     }
 
-    /// Sets the color of the node.
+    /// Sets the color of the node. On an SDF node this also sets a flat color on its
+    /// `SdfMaterial2d`.
     #[must_use]
     pub fn with_color(mut self, color: impl Into<Color>) -> Self {
-        self.color = color.into().into();
+        let color = color.into();
+        self.color = color.into();
+        #[cfg(feature = "gradmesh")]
+        if let Geometry::Sdf(material) = &mut self.geometry {
+            *material = material.clone().with_color(color);
+        }
         self
     }
 

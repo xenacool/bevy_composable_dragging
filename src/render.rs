@@ -245,7 +245,7 @@ mod tests {
     use bevy::scene::ScenePlugin;
     use bevy::sprite_render::{ColorMaterial, MeshMaterial2d};
     use bevy_gradmesh::{
-        GradMeshMaterial, GradMeshMaterial2d, GradMeshMaterialPool, SdfMaterial2d,
+        GradMeshMaterial, GradMeshMaterial2d, GradMeshMaterialPool, MixSpace, SdfMaterial2d,
     };
 
     use super::*;
@@ -290,6 +290,22 @@ mod tests {
             .iter(app.world())
             .find_map(|(entity, candidate)| (*candidate == name).then_some(entity))
             .expect("the node is rendered")
+    }
+
+    fn sdf_material_of(app: &mut App, id: &str) -> SdfMaterial2d {
+        let entity = entity_of(app, id);
+        let handle = app
+            .world()
+            .entity(entity)
+            .get::<MeshMaterial2d<SdfMaterial2d>>()
+            .expect("the node uses SdfMaterial2d")
+            .0
+            .id();
+        app.world()
+            .resource::<Assets<SdfMaterial2d>>()
+            .get(handle)
+            .expect("the SDF material asset exists")
+            .clone()
     }
 
     #[test]
@@ -476,6 +492,201 @@ mod tests {
         let width = positions.iter().map(|p| p[0]).fold(f32::MIN, f32::max)
             - positions.iter().map(|p| p[0]).fold(f32::MAX, f32::min);
         assert!((width - 44.0).abs() < 1e-4, "{width}");
+    }
+
+    #[test]
+    fn an_sdf_node_preserves_its_material_colors_and_gradients() {
+        fn styled_sdfs() -> View<()> {
+            let teal = Color::srgb(0.1, 0.7, 0.65);
+            let blue = Color::srgb(0.2, 0.35, 0.9);
+            View::new()
+                .with(ViewNode::sdf(
+                    "linear",
+                    SdfMaterial2d::rect(Vec2::new(190.0, 54.0))
+                        .with_corner_radius(14.0)
+                        .with_colors(teal, blue),
+                ))
+                .with(ViewNode::sdf(
+                    "radial",
+                    SdfMaterial2d::disc(30.0)
+                        .with_colors(teal, blue)
+                        .with_radial_gradient()
+                        .with_mix_space(MixSpace::Oklch),
+                ))
+                .with(ViewNode::sdf(
+                    "angular",
+                    SdfMaterial2d::disc(30.0)
+                        .with_colors(teal, blue)
+                        .with_angular_gradient(0.5),
+                ))
+        }
+
+        let mut app = app_with(Rendering::Flat, styled_sdfs);
+
+        let linear = sdf_material_of(&mut app, "linear").uniform;
+        assert!(linear.gradient.z >= 1.0, "{:?}", linear.gradient);
+        assert!(
+            linear.color.distance(Vec4::new(0.1, 0.7, 0.65, 1.0)) < 1e-5,
+            "{:?}",
+            linear.color
+        );
+        assert!(
+            linear
+                .secondary_color
+                .distance(Vec4::new(0.2, 0.35, 0.9, 1.0))
+                < 1e-5,
+            "{:?}",
+            linear.secondary_color
+        );
+
+        let radial = sdf_material_of(&mut app, "radial").uniform;
+        assert!((radial.gradient.z - 2.0).abs() < 1e-5, "{:?}", radial.gradient);
+        assert!(
+            (radial.gradient.w - MixSpace::Oklch.gpu_code()).abs() < 1e-5,
+            "{:?}",
+            radial.gradient
+        );
+
+        let angular = sdf_material_of(&mut app, "angular").uniform;
+        assert!(
+            (angular.gradient.z - 3.0).abs() < 1e-5,
+            "{:?}",
+            angular.gradient
+        );
+        assert!((angular.gradient.x - 0.5).abs() < 1e-5, "{:?}", angular.gradient);
+    }
+
+    #[test]
+    fn an_sdf_node_scales_both_material_alphas_by_effective_opacity() {
+        fn faded_sdfs() -> View<()> {
+            let from = Color::srgba(0.1, 0.7, 0.6, 0.8);
+            let to = Color::srgba(0.2, 0.3, 0.9, 0.6);
+            View::new()
+                .with(
+                    ViewNode::sdf(
+                        "faded",
+                        SdfMaterial2d::rect(Vec2::new(40.0, 20.0)).with_colors(from, to),
+                    )
+                    .with_opacity(0.5),
+                )
+                .with(ViewNode::group("group").with_opacity(0.5))
+                .with(
+                    ViewNode::sdf(
+                        "child",
+                        SdfMaterial2d::rect(Vec2::new(40.0, 20.0)).with_colors(
+                            Color::srgba(0.1, 0.7, 0.6, 1.0),
+                            Color::srgba(0.2, 0.3, 0.9, 1.0),
+                        ),
+                    )
+                    .with_parent("group")
+                    .with_opacity(0.5),
+                )
+        }
+
+        let mut app = app_with(Rendering::Flat, faded_sdfs);
+
+        let faded = sdf_material_of(&mut app, "faded").uniform;
+        assert!(faded.gradient.z >= 1.0);
+        assert!(
+            faded.color.distance(Vec4::new(0.1, 0.7, 0.6, 0.4)) < 1e-5,
+            "{:?}",
+            faded.color
+        );
+        assert!(
+            faded
+                .secondary_color
+                .distance(Vec4::new(0.2, 0.3, 0.9, 0.3))
+                < 1e-5,
+            "{:?}",
+            faded.secondary_color
+        );
+
+        let child = sdf_material_of(&mut app, "child").uniform;
+        assert!(child.gradient.z >= 1.0);
+        assert!((child.color.w - 0.25).abs() < 1e-5, "{:?}", child.color);
+        assert!(
+            (child.secondary_color.w - 0.25).abs() < 1e-5,
+            "{:?}",
+            child.secondary_color
+        );
+    }
+
+    #[test]
+    fn with_color_on_an_sdf_node_overrides_the_material_and_updates_on_change() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static OVERRIDE_WHITE: AtomicBool = AtomicBool::new(false);
+        fn view() -> View<()> {
+            let node = ViewNode::sdf(
+                "badge",
+                SdfMaterial2d::rect(Vec2::new(40.0, 20.0))
+                    .with_colors(Color::srgb(0.9, 0.1, 0.2), Color::srgb(0.1, 0.2, 0.9)),
+            );
+            View::new().with(if OVERRIDE_WHITE.load(Ordering::Relaxed) {
+                node.with_color(Color::WHITE).with_opacity(0.5)
+            } else {
+                node
+            })
+        }
+
+        let mut app = app_with(Rendering::Flat, view);
+        let initial = sdf_material_of(&mut app, "badge").uniform;
+        assert!(initial.gradient.z >= 1.0, "{:?}", initial.gradient);
+        assert!(initial.color.x > 0.8 && initial.color.z < 0.3);
+
+        OVERRIDE_WHITE.store(true, Ordering::Relaxed);
+        app.world_mut()
+            .resource_mut::<DragModel<()>>()
+            .set_state(());
+        app.update();
+
+        let updated = sdf_material_of(&mut app, "badge").uniform;
+        assert!(updated.gradient.z.abs() < 1e-5, "{:?}", updated.gradient);
+        assert!(
+            updated.color.distance(Vec4::new(1.0, 1.0, 1.0, 0.5)) < 1e-5,
+            "{:?}",
+            updated.color
+        );
+        assert!(
+            updated
+                .secondary_color
+                .distance(Vec4::new(1.0, 1.0, 1.0, 0.5))
+                < 1e-5,
+            "{:?}",
+            updated.secondary_color
+        );
+    }
+
+    #[test]
+    fn blending_a_gradient_sdf_and_a_with_color_sdf_interpolates_smoothly() {
+        fn blended_view() -> View<()> {
+            let a = View::new().with(ViewNode::sdf(
+                "badge",
+                SdfMaterial2d::rect(Vec2::new(40.0, 20.0))
+                    .with_colors(Color::srgb(1.0, 0.0, 0.0), Color::srgb(0.0, 1.0, 0.0)),
+            ));
+            let b = View::new().with(
+                ViewNode::sdf("badge", SdfMaterial2d::rect(Vec2::new(40.0, 20.0)))
+                    .with_color(Color::srgb(0.0, 0.0, 1.0)),
+            );
+            crate::lerp_views(&a, &b, 0.5)
+        }
+
+        let mut app = app_with(Rendering::Flat, blended_view);
+        let mid = sdf_material_of(&mut app, "badge").uniform;
+        assert!(
+            mid.color.x > 0.1 && mid.color.z > 0.1 && mid.color.x < 0.95 && mid.color.z < 0.95,
+            "{:?}",
+            mid.color
+        );
+        assert!(
+            mid.secondary_color.y > 0.1
+                && mid.secondary_color.z > 0.1
+                && mid.secondary_color.y < 0.95
+                && mid.secondary_color.z < 0.95,
+            "{:?}",
+            mid.secondary_color
+        );
     }
 
     #[test]
