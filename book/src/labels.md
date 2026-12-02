@@ -1,6 +1,6 @@
 # Text Labels
 
-Text labels provide a way to add readable names to draggable nodes. The [`LabelPlugin`](label/struct.LabelPlugin.html) keeps `Text2d` entities in sync with `ViewNode` positions, so labels follow their nodes when dragged.
+Text labels provide a way to add readable names to draggable nodes. The [`LabelPlugin`](https://docs.rs/bevy_composable_dragging/latest/bevy_composable_dragging/label/struct.LabelPlugin.html) keeps `Text2d` entities in sync with `ViewNode` positions, so labels follow their nodes when dragged.
 
 ## Setup
 
