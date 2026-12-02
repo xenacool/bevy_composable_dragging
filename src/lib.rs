@@ -61,7 +61,7 @@ pub use geometry::{Bounds, Geometry};
 #[cfg(feature = "pbr")]
 pub use input::DragPlane;
 pub use lerp::{blend_views, lerp_transform, lerp_views};
-pub use model::DragModel;
+pub use model::{DragLifecycleEvent, DragModel};
 pub use param::Param;
 #[cfg(feature = "pbr")]
 pub use plugin::DraggablePlugin;

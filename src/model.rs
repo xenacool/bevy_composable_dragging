@@ -13,6 +13,40 @@ use crate::view::{NodeId, View};
 /// The default maximum number of chains per drag.
 const DEFAULT_MAX_CHAINS: usize = 16;
 
+/// A lifecycle event emitted by [`DragModel`] when a drag starts, commits, or is cancelled.
+///
+/// Events strictly alternate `Started` → (`Committed` | `Cancelled`). For chained drags,
+/// `before` and `node` always reflect the state and node at the start of the gesture so
+/// single-step undo/redo stays atomic.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DragLifecycleEvent<S> {
+    /// A drag gesture began on `node` from state `before`.
+    Started {
+        /// The draggable node that initiated the gesture.
+        node: NodeId,
+        /// The model state when the gesture began.
+        before: S,
+    },
+    /// A drag gesture finished and committed `after`.
+    Committed {
+        /// The draggable node that initiated the gesture.
+        node: NodeId,
+        /// The model state when the gesture began.
+        before: S,
+        /// The final state committed by the gesture.
+        after: S,
+        /// Whether the drag chained into another drag at least once before committing.
+        chained: bool,
+    },
+    /// A drag gesture was aborted via [`DragModel::cancel_drag`] or [`DragModel::set_state`].
+    Cancelled {
+        /// The draggable node that initiated the gesture.
+        node: NodeId,
+        /// The model state when the gesture began.
+        before: S,
+    },
+}
+
 /// A pointer press that may turn into a drag.
 #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
 struct PendingDrag {
@@ -25,10 +59,16 @@ struct PendingDrag {
 }
 
 /// A drag in progress.
-#[cfg_attr(not(feature = "pbr"), allow(dead_code))]
 struct Session<S> {
     node: NodeId,
-    camera: Entity,
+    /// The draggable node that initiated the gesture (preserved across chains).
+    start_node: NodeId,
+    /// The model state when the gesture began (preserved across chains).
+    gesture_start_state: S,
+    /// Whether `follow_chains` followed at least one chain during this session.
+    chained: bool,
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    camera: Option<Entity>,
     behavior: DragBehavior<S>,
     space: DragSpace,
     grab_offset: Vec3,
@@ -57,6 +97,7 @@ pub struct DragModel<S: Send + Sync + 'static> {
     transition_duration: f32,
     /// How many times one pointer position may chain into a new drag before the engine stops.
     max_chains: usize,
+    events: Vec<DragLifecycleEvent<S>>,
 }
 
 impl<S: Clone + Send + Sync + 'static> DragModel<S> {
@@ -76,6 +117,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             transition: None,
             transition_duration: DEFAULT_DURATION,
             max_chains: DEFAULT_MAX_CHAINS,
+            events: Vec::new(),
         }
     }
 
@@ -93,10 +135,26 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     /// Replaces the state, cancelling any drag in progress.
     pub fn set_state(&mut self, state: S) {
         self.pending = None;
-        self.session = None;
+        if let Some(session) = self.session.take() {
+            self.events.push(DragLifecycleEvent::Cancelled {
+                node: session.start_node,
+                before: session.gesture_start_state,
+            });
+        }
         self.transition = None;
         self.shown = self.view_fn.call(&state);
         self.state = state;
+    }
+
+    /// Returns and clears all queued [`DragLifecycleEvent`]s in emission order.
+    pub fn drain_events(&mut self) -> Vec<DragLifecycleEvent<S>> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// The state the active drag would commit if dropped right now, or `None` when idle.
+    #[must_use]
+    pub fn preview_drop_state(&self) -> Option<&S> {
+        self.session.as_ref().map(|session| &session.drop_state)
     }
 
     /// The view that should be on screen right now.
@@ -223,60 +281,167 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         self.pending.as_ref().map(|pending| pending.node.as_ref())
     }
 
-    /// Turns the pending press into a drag. Returns the camera the pointer is projected through.
-    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
-    pub(crate) fn start_drag(&mut self) -> Option<Entity> {
-        let pending = self.pending.take()?;
+    /// Compiles the drag spec for `node` at `point` in `space` and starts a session.
+    /// Emits [`DragLifecycleEvent::Started`] on success.
+    fn begin_session(
+        &mut self,
+        node: NodeId,
+        camera: Option<Entity>,
+        space: DragSpace,
+        point: Vec3,
+    ) -> bool {
+        if self.session.is_some() {
+            return false;
+        }
         let base = self.view_fn.call(&self.state);
-        let spec = base.get(&pending.node)?.drag_spec(&self.state)?;
+        let Some(spec) = base.get(&node).and_then(|n| n.drag_spec(&self.state)) else {
+            return false;
+        };
         let grab_offset = self
             .shown
-            .world_position(&pending.node)
-            .or_else(|| base.world_position(&pending.node))
-            .map_or(Vec3::ZERO, |anchor| {
-                pending.point - pending.space.project_point(anchor)
-            });
-        let context = DragContext::with_view_fn(
-            self.view_fn.clone(),
-            pending.node.clone(),
-            self.state.clone(),
-        )
-        .with_grab_offset(grab_offset)
-        .with_space(pending.space);
+            .world_position(&node)
+            .or_else(|| base.world_position(&node))
+            .map_or(Vec3::ZERO, |anchor| point - space.project_point(anchor));
+        let context =
+            DragContext::with_view_fn(self.view_fn.clone(), node.clone(), self.state.clone())
+                .with_grab_offset(grab_offset)
+                .with_space(space);
         let behavior = spec.compile(&context);
+        let before = self.state.clone();
         self.transition = None;
+        self.events.push(DragLifecycleEvent::Started {
+            node: node.clone(),
+            before: before.clone(),
+        });
         self.session = Some(Session {
-            node: pending.node,
-            camera: pending.camera,
+            node: node.clone(),
+            start_node: node,
+            gesture_start_state: before.clone(),
+            chained: false,
+            camera,
             behavior,
-            space: pending.space,
+            space,
             grab_offset,
-            drop_state: self.state.clone(),
+            drop_state: before,
             drop_transition: None,
             branch: None,
             blend: None,
         });
-        Some(pending.camera)
+        true
     }
 
-    /// The camera of the drag in progress.
+    /// Turns the pending press into a drag. Returns the camera the pointer is projected through.
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    pub(crate) fn start_drag(&mut self) -> Option<Entity> {
+        let pending = self.pending.take()?;
+        self.begin_session(
+            pending.node,
+            Some(pending.camera),
+            pending.space,
+            pending.point,
+        )
+        .then_some(pending.camera)
+    }
+
+    /// Starts a headless drag on `node` (or its nearest draggable ancestor) at `space_point`,
+    /// using the node's own [`DragSpace`] or [`DragSpace::default`].
+    ///
+    /// Returns `false` without mutating state if a drag is already in progress, `space_point`
+    /// is non-finite, or `node` has no draggable ancestor with an active spec.
+    pub fn begin_drag(&mut self, node: &str, space_point: Vec3) -> bool {
+        self.begin_drag_in(node, space_point, DragSpace::default())
+    }
+
+    /// Starts a headless drag on `node` (or its nearest draggable ancestor) at `space_point`,
+    /// falling back to `default_space` when the node does not specify a [`DragSpace`].
+    ///
+    /// A [`DragSpace::Screen`] space is fixed to the plane through the node facing `+Z`
+    /// (`camera_forward = Dir3::NEG_Z`). Returns `false` without mutating state if a drag is
+    /// already in progress, `space_point` is non-finite, or `node` has no draggable ancestor
+    /// with an active spec.
+    pub fn begin_drag_in(
+        &mut self,
+        node: &str,
+        space_point: Vec3,
+        default_space: DragSpace,
+    ) -> bool {
+        if self.session.is_some() || !space_point.is_finite() {
+            return false;
+        }
+        let interactive = self
+            .transition
+            .as_ref()
+            .map_or(&self.shown, Transition::target);
+        let Some(picked) = interactive.draggable_ancestor(node) else {
+            return false;
+        };
+        let picked_id = picked.id.clone();
+        let home = interactive.world_position(&picked_id).unwrap_or(Vec3::ZERO);
+        let space = picked
+            .drag_space
+            .unwrap_or(default_space)
+            .fixed(Dir3::NEG_Z, home);
+        let point = space.project_point(space_point);
+        if !point.is_finite() {
+            return false;
+        }
+        if self.begin_session(picked_id, None, space, point) {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The camera of the drag in progress, if it was started by pointer picking.
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn drag_camera(&self) -> Option<Entity> {
-        self.session.as_ref().map(|session| session.camera)
+        self.session.as_ref().and_then(|session| session.camera)
     }
 
     /// Updates the preview for a new pointer ray. A ray that does not reach the space of the
     /// drag keeps the last frame.
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn drive(&mut self, ray: Ray3d) {
+        let Some(point) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.space.resolve(ray))
+        else {
+            return;
+        };
+        self.drive_pointer(Pointer { ray, point });
+    }
+
+    /// Updates the active drag preview to `space_point` (projected into the drag's [`DragSpace`]).
+    ///
+    /// Returns `false` without mutating state if no drag is in progress or `space_point` is
+    /// non-finite.
+    pub fn update_drag(&mut self, space_point: Vec3) -> bool {
+        if !space_point.is_finite() {
+            return false;
+        }
+        let Some(point) = self
+            .session
+            .as_ref()
+            .map(|session| session.space.project_point(space_point))
+        else {
+            return false;
+        };
+        if !point.is_finite() {
+            return false;
+        }
+        self.drive_pointer(Pointer::at(point));
+        true
+    }
+
+    /// Evaluates the active drag behavior at `pointer`, follows any requested chains, and updates
+    /// the preview view and branch blend.
+    fn drive_pointer(&mut self, pointer: Pointer) {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        let Some(point) = session.space.resolve(ray) else {
-            return;
-        };
-        let pointer = Pointer { ray, point };
-        let first = (session.behavior)(pointer.moved_to(point - session.grab_offset));
+        let first = (session.behavior)(pointer.moved_to(pointer.point - session.grab_offset));
         let Chained {
             frame,
             followed,
@@ -289,6 +454,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             first,
             self.max_chains,
         );
+        session.chained |= followed;
         session.drop_state = frame.drop_state;
         session.drop_transition = frame.drop_transition;
         let switched = followed || session.branch.is_some_and(|branch| branch != frame.branch);
@@ -321,23 +487,62 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         true
     }
 
+    /// Ends the active drag by committing its drop state.
+    ///
+    /// Returns `Some((before, after))` where `before` is the state when the gesture started
+    /// (before any chained steps) and `after` is the newly committed state, or `None` if no
+    /// drag is in progress. Emits [`DragLifecycleEvent::Committed`] on commit.
+    pub fn commit_drag(&mut self) -> Option<(S, S)> {
+        let session = self.session.take()?;
+        self.pending = None;
+        let before = session.gesture_start_state;
+        let after = session.drop_state;
+        self.state = after.clone();
+        let target = self.view_fn.call(&self.state);
+        let duration = session
+            .drop_transition
+            .map_or(self.transition_duration, |seconds| seconds.max(0.0));
+        if duration > 0.0 {
+            let from = self.shown.clone();
+            self.transition = Some(Transition::new(from, target, duration));
+        } else {
+            self.shown = target;
+        }
+        self.events.push(DragLifecycleEvent::Committed {
+            node: session.start_node,
+            before: before.clone(),
+            after: after.clone(),
+            chained: session.chained,
+        });
+        Some((before, after))
+    }
+
+    /// Cancels the active drag, rolling [`state`](Self::state) back to the pre-gesture state
+    /// (including across any chained steps), rebuilding the view, clearing transitions, and
+    /// emitting [`DragLifecycleEvent::Cancelled`].
+    ///
+    /// Returns `false` without mutating state if no drag is in progress.
+    pub fn cancel_drag(&mut self) -> bool {
+        let Some(session) = self.session.take() else {
+            return false;
+        };
+        self.pending = None;
+        self.transition = None;
+        let before = session.gesture_start_state;
+        self.state = before.clone();
+        self.shown = self.view_fn.call(&self.state);
+        self.events.push(DragLifecycleEvent::Cancelled {
+            node: session.start_node,
+            before,
+        });
+        true
+    }
+
     /// Ends the drag by switching to the state the last preview pointed at.
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn drop_drag(&mut self) {
         self.pending = None;
-        if let Some(session) = self.session.take() {
-            self.state = session.drop_state;
-            let target = self.view_fn.call(&self.state);
-            let duration = session
-                .drop_transition
-                .map_or(self.transition_duration, |seconds| seconds.max(0.0));
-            if duration > 0.0 {
-                let from = self.shown.clone();
-                self.transition = Some(Transition::new(from, target, duration));
-            } else {
-                self.shown = target;
-            }
-        }
+        let _ = self.commit_drag();
     }
 }
 
@@ -920,5 +1125,574 @@ mod tests {
         assert!(press(&mut model, |layer| layer == 0));
         assert_eq!(model.pending_node(), Some("scene"));
         assert!(!press(&mut model, |layer| layer == 5));
+    }
+
+    #[test]
+    fn headless_drag_previews_commits_and_emits_lifecycle_events() {
+        let mut model = model();
+        model.set_transition_duration(0.0);
+        assert_eq!(model.preview_drop_state(), None);
+        assert_eq!(model.drain_events(), Vec::new());
+
+        assert!(model.begin_drag("knob", Vec3::new(-50.0, 0.0, 0.0)));
+        assert!(model.is_dragging());
+        assert_eq!(model.dragged_node(), Some("knob"));
+        assert_eq!(model.drag_camera(), None);
+        assert_eq!(model.preview_drop_state(), Some(&Switch::Off));
+
+        assert!(model.update_drag(Vec3::new(30.0, 0.0, 0.0)));
+        assert_eq!(model.preview_drop_state(), Some(&Switch::On));
+        assert_eq!(*model.state(), Switch::Off);
+
+        let committed = model.commit_drag();
+        assert_eq!(committed, Some((Switch::Off, Switch::On)));
+        assert!(!model.is_dragging());
+        assert_eq!(model.preview_drop_state(), None);
+        assert_eq!(*model.state(), Switch::On);
+
+        assert_eq!(
+            model.drain_events(),
+            vec![
+                DragLifecycleEvent::Started {
+                    node: NodeId::from("knob"),
+                    before: Switch::Off,
+                },
+                DragLifecycleEvent::Committed {
+                    node: NodeId::from("knob"),
+                    before: Switch::Off,
+                    after: Switch::On,
+                    chained: false,
+                },
+            ]
+        );
+        assert_eq!(model.drain_events(), Vec::new());
+    }
+
+    #[test]
+    fn cancel_drag_rolls_back_across_chains_and_emits_cancelled() {
+        let mut model = DragModel::new(Walker(0), |walker| walker_view(*walker));
+        assert!(!model.cancel_drag());
+        assert_eq!(model.drain_events(), Vec::new());
+
+        assert!(model.begin_drag("walker", Vec3::ZERO));
+        assert!(model.update_drag(Vec3::new(240.0, 0.0, 0.0)));
+        assert_eq!(*model.state(), Walker(2));
+        assert!(model.is_transitioning());
+
+        assert!(model.cancel_drag());
+        assert!(!model.is_dragging());
+        assert!(!model.is_transitioning());
+        assert_eq!(model.preview_drop_state(), None);
+        assert_eq!(*model.state(), Walker(0));
+        assert!(
+            model
+                .view()
+                .world_position("walker")
+                .unwrap()
+                .distance(Vec3::ZERO)
+                < 1e-4
+        );
+        assert_eq!(
+            model.drain_events(),
+            vec![
+                DragLifecycleEvent::Started {
+                    node: NodeId::from("walker"),
+                    before: Walker(0),
+                },
+                DragLifecycleEvent::Cancelled {
+                    node: NodeId::from("walker"),
+                    before: Walker(0),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn committed_chained_drag_reports_gesture_start_state_and_chained_flag() {
+        let mut model = DragModel::new(Walker(0), |walker| walker_view(*walker));
+        assert!(model.begin_drag("walker", Vec3::ZERO));
+        assert!(model.update_drag(Vec3::new(240.0, 0.0, 0.0)));
+        assert_eq!(*model.state(), Walker(2));
+
+        let committed = model.commit_drag();
+        assert_eq!(committed, Some((Walker(0), Walker(2))));
+        assert_eq!(
+            model.drain_events(),
+            vec![
+                DragLifecycleEvent::Started {
+                    node: NodeId::from("walker"),
+                    before: Walker(0),
+                },
+                DragLifecycleEvent::Committed {
+                    node: NodeId::from("walker"),
+                    before: Walker(0),
+                    after: Walker(2),
+                    chained: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn set_state_cancels_active_drag_with_gesture_start_state() {
+        let mut model = DragModel::new(Walker(0), |walker| walker_view(*walker));
+        // Idle set_state emits no lifecycle events.
+        model.set_state(Walker(1));
+        assert_eq!(model.drain_events(), Vec::new());
+
+        // Active (and chained) drag interrupted by set_state emits Cancelled with pre-gesture state.
+        assert!(model.begin_drag("walker", Vec3::new(100.0, 0.0, 0.0)));
+        assert!(model.update_drag(Vec3::new(290.0, 0.0, 0.0)));
+        assert_eq!(*model.state(), Walker(3));
+
+        model.set_state(Walker(0));
+        assert!(!model.is_dragging());
+        assert_eq!(*model.state(), Walker(0));
+        assert_eq!(
+            model.drain_events(),
+            vec![
+                DragLifecycleEvent::Started {
+                    node: NodeId::from("walker"),
+                    before: Walker(1),
+                },
+                DragLifecycleEvent::Cancelled {
+                    node: NodeId::from("walker"),
+                    before: Walker(1),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn tap_emits_started_and_committed_events() {
+        let mut model = model();
+        model.set_transition_duration(0.0);
+        assert!(press_at(&mut model, "knob", Vec2::new(-50.0, 0.0)));
+        assert!(model.tap(ray_at(Vec2::new(-50.0, 0.0))));
+        assert_eq!(
+            model.drain_events(),
+            vec![
+                DragLifecycleEvent::Started {
+                    node: NodeId::from("knob"),
+                    before: Switch::Off,
+                },
+                DragLifecycleEvent::Committed {
+                    node: NodeId::from("knob"),
+                    before: Switch::Off,
+                    after: Switch::Off,
+                    chained: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn headless_screen_space_and_default_space_resolution() {
+        let home = Vec3::new(0.0, 0.0, 3.0);
+        let mut model = probe_model(DragSpace::screen(), home);
+        assert!(model.begin_drag("knob", home));
+        assert!(model.update_drag(Vec3::new(1.0, 2.0, 99.0)));
+        let knob = model.view().world_position("knob").unwrap();
+        assert!(knob.distance(Vec3::new(1.0, 2.0, 3.0)) < 1e-3, "{knob}");
+        assert_eq!(model.commit_drag(), Some((Probe, Probe)));
+
+        let mut default_space_model = DragModel::new(Probe, |_: &Probe| {
+            View::new().with(ViewNode::circle("knob", 1.0).draggable(|| {
+                crate::ops::custom(|context| {
+                    let context = context.clone();
+                    Box::new(move |pointer| {
+                        let mut view = context.render(&Probe);
+                        view.set_world_transform(
+                            "knob",
+                            Transform::from_translation(pointer.point),
+                        );
+                        Frame::new(view, Probe, 0.0)
+                    })
+                })
+            }))
+        });
+        assert!(default_space_model.begin_drag_in(
+            "knob",
+            Vec3::new(0.0, 0.0, 2.0),
+            DragSpace::world_plane(2.0),
+        ));
+        assert!(default_space_model.update_drag(Vec3::new(3.0, 1.0, 99.0)));
+        let knob = default_space_model.view().world_position("knob").unwrap();
+        assert!(knob.distance(Vec3::new(3.0, 1.0, 2.0)) < 1e-4, "{knob}");
+    }
+
+    #[test]
+    fn begin_drag_walks_draggable_ancestor() {
+        let mut model = DragModel::new(Probe, |_: &Probe| {
+            View::new()
+                .with(ViewNode::circle("parent", 1.0).draggable(|| crate::ops::state(Probe)))
+                .with(ViewNode::circle("child", 1.0).with_parent("parent"))
+        });
+        assert!(model.begin_drag("child", Vec3::ZERO));
+        assert_eq!(model.dragged_node(), Some("parent"));
+        assert_eq!(
+            model.drain_events(),
+            vec![DragLifecycleEvent::Started {
+                node: NodeId::from("parent"),
+                before: Probe,
+            }]
+        );
+    }
+
+    #[test]
+    fn non_finite_inputs_are_rejected_without_mutating_state() {
+        let mut model = model();
+        model.set_transition_duration(0.0);
+        let bad_points = [
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(0.0, f32::INFINITY, 0.0),
+            Vec3::new(0.0, 0.0, f32::NEG_INFINITY),
+        ];
+        for bad in bad_points {
+            assert!(!model.begin_drag("knob", bad));
+            assert!(!model.begin_drag_in("knob", bad, DragSpace::default()));
+            assert!(!model.is_dragging());
+            assert_eq!(model.drain_events(), Vec::new());
+        }
+
+        assert!(model.begin_drag("knob", Vec3::new(-50.0, 0.0, 0.0)));
+        assert!(model.update_drag(Vec3::new(30.0, 0.0, 0.0)));
+        let pos_before = model.view().world_position("knob").unwrap();
+        let preview_before = *model.preview_drop_state().unwrap();
+
+        for bad in bad_points {
+            assert!(!model.update_drag(bad));
+            assert_eq!(model.view().world_position("knob").unwrap(), pos_before);
+            assert_eq!(model.preview_drop_state(), Some(&preview_before));
+        }
+    }
+
+    #[test]
+    fn begin_drag_while_dragging_and_idle_operations_are_noops() {
+        let mut model = model();
+        assert!(!model.update_drag(Vec3::ZERO));
+        assert_eq!(model.commit_drag(), None);
+        assert!(!model.cancel_drag());
+        assert!(!model.begin_drag("missing", Vec3::ZERO));
+        assert_eq!(model.drain_events(), Vec::new());
+
+        assert!(model.begin_drag("knob", Vec3::new(-50.0, 0.0, 0.0)));
+        assert!(!model.begin_drag("knob", Vec3::new(50.0, 0.0, 0.0)));
+        assert_eq!(model.drain_events().len(), 1);
+    }
+
+    #[test]
+    fn headless_and_picking_paths_produce_identical_results() {
+        let mut picking = DragModel::new(Walker(0), |walker| walker_view(*walker));
+        let mut headless = DragModel::new(Walker(0), |walker| walker_view(*walker));
+        picking.set_transition_duration(0.0);
+        headless.set_transition_duration(0.0);
+
+        let points = [
+            Vec2::new(40.0, 0.0),
+            Vec2::new(140.0, 0.0),
+            Vec2::new(240.0, 0.0),
+            Vec2::new(190.0, 0.0),
+        ];
+
+        assert!(press_at(&mut picking, "walker", Vec2::ZERO));
+        assert!(picking.start_drag().is_some());
+        assert!(headless.begin_drag("walker", Vec3::ZERO));
+
+        for point in points {
+            picking.drive(ray_at(point));
+            assert!(headless.update_drag(point.extend(0.0)));
+            assert_eq!(picking.state(), headless.state());
+            assert_eq!(picking.preview_drop_state(), headless.preview_drop_state());
+            assert!(
+                picking
+                    .view()
+                    .world_position("walker")
+                    .unwrap()
+                    .distance(headless.view().world_position("walker").unwrap())
+                    < 1e-4
+            );
+        }
+
+        picking.drop_drag();
+        let committed = headless.commit_drag();
+        assert_eq!(committed, Some((Walker(0), *picking.state())));
+        assert_eq!(picking.state(), headless.state());
+        assert_eq!(picking.drain_events(), headless.drain_events());
+    }
+
+    mod proptest_oracle {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        /// View with a draggable chaining walker, a child that resolves to the walker ancestor,
+        /// and an unattached non-draggable bystander.
+        fn oracle_view(walker: Walker) -> View<Walker> {
+            let step = move |delta: i32| Walker((walker.0 + delta).clamp(0, 3));
+            View::new()
+                .with(
+                    ViewNode::circle("walker", 10.0)
+                        .at_xy(Vec2::new(walker.0 as f32 * 100.0, 0.0))
+                        .draggable(move || {
+                            closest_states([step(-1), step(0), step(1)])
+                                .with_chaining()
+                                .with_drop_transition(0.0)
+                        }),
+                )
+                .with(ViewNode::circle("child", 5.0).with_parent("walker"))
+                .with(ViewNode::circle("bystander", 10.0).at_xy(Vec2::new(0.0, 200.0)))
+        }
+
+        #[derive(Clone, Debug)]
+        enum Op {
+            BeginDrag {
+                node_idx: u8,
+                x: f32,
+                y: f32,
+                non_finite: bool,
+            },
+            UpdateDrag {
+                x: f32,
+                y: f32,
+                non_finite: bool,
+            },
+            CommitDrag,
+            CancelDrag,
+            SetState(i32),
+            Tap {
+                node_idx: u8,
+                x: f32,
+                y: f32,
+            },
+            AdvanceTransition(f32),
+            DrainEvents,
+        }
+
+        fn node_name(idx: u8) -> &'static str {
+            match idx % 4 {
+                0 => "walker",
+                1 => "child",
+                2 => "bystander",
+                _ => "missing",
+            }
+        }
+
+        #[allow(clippy::disallowed_types)] // `prop_oneof!` expands to `std::sync::Arc` internally.
+        fn op_strategy() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                (0u8..4, -100.0f32..400.0, -50.0f32..50.0, prop::bool::weighted(0.15)).prop_map(
+                    |(node_idx, x, y, non_finite)| Op::BeginDrag {
+                        node_idx,
+                        x,
+                        y,
+                        non_finite,
+                    }
+                ),
+                (-100.0f32..400.0, -50.0f32..50.0, prop::bool::weighted(0.15)).prop_map(
+                    |(x, y, non_finite)| Op::UpdateDrag { x, y, non_finite }
+                ),
+                Just(Op::CommitDrag),
+                Just(Op::CancelDrag),
+                (0i32..=3).prop_map(Op::SetState),
+                (0u8..4, -100.0f32..400.0, -50.0f32..50.0)
+                    .prop_map(|(node_idx, x, y)| Op::Tap { node_idx, x, y }),
+                (0.0f32..0.5).prop_map(Op::AdvanceTransition),
+                Just(Op::DrainEvents),
+            ]
+        }
+
+        fn check_event_stream(
+            bracket: &mut Option<(NodeId, Walker)>,
+            events: &[DragLifecycleEvent<Walker>],
+        ) -> Result<(), TestCaseError> {
+            for event in events {
+                match event {
+                    DragLifecycleEvent::Started { node, before } => {
+                        prop_assert!(
+                            bracket.is_none(),
+                            "I1 violated: duplicate Started while bracket open: {bracket:?}"
+                        );
+                        *bracket = Some((node.clone(), *before));
+                    }
+                    DragLifecycleEvent::Committed {
+                        node,
+                        before,
+                        after: _,
+                        chained: _,
+                    } => {
+                        let open = bracket.take();
+                        prop_assert_eq!(
+                            open,
+                            Some((node.clone(), *before)),
+                            "I1/I2 violated: Committed did not match Started"
+                        );
+                    }
+                    DragLifecycleEvent::Cancelled { node, before } => {
+                        let open = bracket.take();
+                        prop_assert_eq!(
+                            open,
+                            Some((node.clone(), *before)),
+                            "I1/I2 violated: Cancelled did not match Started"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        proptest! {
+            #[test]
+            fn state_machine_preserves_invariants_i1_through_i6(
+                ops in prop::collection::vec(op_strategy(), 1..80)
+            ) {
+                let mut model = DragModel::new(Walker(0), |walker| oracle_view(*walker));
+                let mut dragging = false;
+                let mut start_node: Option<NodeId> = None;
+                let mut gesture_start_state: Option<Walker> = None;
+                let mut bracket: Option<(NodeId, Walker)> = None;
+
+                for op in ops {
+                    match op {
+                        Op::BeginDrag { node_idx, x, y, non_finite } => {
+                            let name = node_name(node_idx);
+                            let point = if non_finite {
+                                Vec3::new(f32::NAN, y, 0.0)
+                            } else {
+                                Vec3::new(x, y, 0.0)
+                            };
+                            let state_before = *model.state();
+                            let preview_before = model.preview_drop_state().copied();
+                            let ok = model.begin_drag(name, point);
+                            let expect_ok = !dragging && !non_finite && matches!(name, "walker" | "child");
+                            prop_assert_eq!(ok, expect_ok);
+                            if ok {
+                                dragging = true;
+                                start_node = Some(NodeId::from("walker"));
+                                gesture_start_state = Some(state_before);
+                                prop_assert_eq!(model.dragged_node(), Some("walker"));
+                            } else {
+                                prop_assert_eq!(*model.state(), state_before);
+                                prop_assert_eq!(model.preview_drop_state().copied(), preview_before);
+                            }
+                        }
+                        Op::UpdateDrag { x, y, non_finite } => {
+                            let point = if non_finite {
+                                Vec3::new(x, f32::INFINITY, 0.0)
+                            } else {
+                                Vec3::new(x, y, 0.0)
+                            };
+                            let state_before = *model.state();
+                            let preview_before = model.preview_drop_state().copied();
+                            let ok = model.update_drag(point);
+                            prop_assert_eq!(ok, dragging && !non_finite);
+                            if !ok {
+                                prop_assert_eq!(*model.state(), state_before);
+                                prop_assert_eq!(model.preview_drop_state().copied(), preview_before);
+                            }
+                        }
+                        Op::CommitDrag => {
+                            let res = model.commit_drag();
+                            if dragging {
+                                let (before, after) = res.expect("commit while dragging returns Some");
+                                prop_assert_eq!(Some(before), gesture_start_state);
+                                prop_assert_eq!(after, *model.state());
+                                dragging = false;
+                                start_node = None;
+                                gesture_start_state = None;
+                            } else {
+                                prop_assert_eq!(res, None);
+                            }
+                        }
+                        Op::CancelDrag => {
+                            let ok = model.cancel_drag();
+                            prop_assert_eq!(ok, dragging);
+                            if ok {
+                                let expected = gesture_start_state.take().unwrap();
+                                prop_assert_eq!(*model.state(), expected);
+                                prop_assert!(!model.is_transitioning());
+                                let pos = model.view().world_position("walker").unwrap();
+                                prop_assert!((pos.x - expected.0 as f32 * 100.0).abs() < 1e-4);
+                                dragging = false;
+                                start_node = None;
+                            }
+                        }
+                        Op::SetState(v) => {
+                            let target = Walker(v);
+                            model.set_state(target);
+                            prop_assert_eq!(*model.state(), target);
+                            prop_assert!(!model.is_dragging());
+                            prop_assert!(!model.is_transitioning());
+                            dragging = false;
+                            start_node = None;
+                            gesture_start_state = None;
+                        }
+                        Op::Tap { node_idx, x, y } => {
+                            let name = node_name(node_idx);
+                            let pressed = press_at(&mut model, name, Vec2::new(x, y));
+                            let tapped = model.tap(ray_at(Vec2::new(x, y)));
+                            if dragging {
+                                prop_assert!(!pressed);
+                                prop_assert!(!tapped);
+                            } else {
+                                prop_assert_eq!(tapped, pressed);
+                            }
+                        }
+                        Op::AdvanceTransition(dt) => {
+                            model.advance_transition(dt);
+                        }
+                        Op::DrainEvents => {
+                            let events = model.drain_events();
+                            check_event_stream(&mut bracket, &events)?;
+                            prop_assert_eq!(bracket.is_some(), dragging);
+                            if let Some((ref n, s)) = bracket {
+                                prop_assert_eq!(Some(n.clone()), start_node.clone());
+                                prop_assert_eq!(Some(s), gesture_start_state);
+                            }
+                        }
+                    }
+
+                    // I6: preview_drop_state matches is_dragging at every step.
+                    prop_assert_eq!(model.is_dragging(), dragging);
+                    prop_assert_eq!(model.preview_drop_state().is_some(), dragging);
+                }
+
+                // Final drain checks global I1/I2 consistency for any undrained events.
+                let tail = model.drain_events();
+                check_event_stream(&mut bracket, &tail)?;
+                prop_assert_eq!(bracket.is_some(), dragging);
+            }
+
+            #[test]
+            fn headless_matches_picking_over_random_drag_paths(
+                start_cell in 0i32..=3,
+                xs in prop::collection::vec(-50.0f32..350.0, 1..20),
+            ) {
+                let start = Walker(start_cell);
+                let start_pos = Vec2::new(start_cell as f32 * 100.0, 0.0);
+                let mut picking = DragModel::new(start, |walker| oracle_view(*walker));
+                let mut headless = DragModel::new(start, |walker| oracle_view(*walker));
+                picking.set_transition_duration(0.0);
+                headless.set_transition_duration(0.0);
+
+                prop_assert!(press_at(&mut picking, "walker", start_pos));
+                prop_assert!(picking.start_drag().is_some());
+                prop_assert!(headless.begin_drag("walker", start_pos.extend(0.0)));
+
+                for x in xs {
+                    let pt = Vec2::new(x, 0.0);
+                    picking.drive(ray_at(pt));
+                    prop_assert!(headless.update_drag(pt.extend(0.0)));
+                    prop_assert_eq!(picking.state(), headless.state());
+                    prop_assert_eq!(picking.preview_drop_state(), headless.preview_drop_state());
+                }
+
+                picking.drop_drag();
+                let committed = headless.commit_drag();
+                prop_assert_eq!(committed, Some((start, *picking.state())));
+                prop_assert_eq!(picking.state(), headless.state());
+                prop_assert_eq!(picking.drain_events(), headless.drain_events());
+            }
+        }
     }
 }
