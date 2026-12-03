@@ -52,32 +52,6 @@ All example screenshots are packaged in a zip archive attached to each
 [GitHub Release](https://github.com/xenacool/bevy_composable_dragging/releases). Download the
 latest `screenshots-v*.zip` for still PNGs and animated GIFs.
 
-### Examples
-
-- `blend_square` — `between_with` natural neighbor and sharpness
-- `chain_of_cells` — `with_chaining`, overlay underline, drop transition
-- `clock` — `vary` one angle
-- `constellation` — `substate` — focus one star while lines stretch and others stay draggable
-- `cozy_castle` — Pieces are chosen from a radial menu and dragged onto one another, and every
-  position along the drag is evaluated speculatively, so the rooms of the first floor change while
-  the pointer is still down. An archway dropped on a swept wall carves a hole in it.
-- `dag` — `substate` — drag nodes and arrowheads while keeping the graph acyclic
-- `gizmo_3d` — Translate, rotate and scale gizmos in 3D drag spaces
-- `gradient_hanoi_3d` — `shapes-3d`
-- `gradient_kanban_2d` — `shapes-2d`
-- `kart_racer_editor` — A track editor whose sweep road is scaled, whose curve is pulled by its
-  handles while the road follows, and whose tools are picked from a radial menu.
-- `lists_in_lists` — Rows nested to any depth, `when_far` snap-or-free, `with_overlay` insertion marker
-- `physics_lab` — 3D physics shapes dragged onto a grid, simulated with avian
-- `reorder_list` — `closest` + floating
-- `ring_of_beads` — `closest` on a ring
-- `scheduler` — `closest` + `vary`
-- `slider` — `vary` with a range constraint
-- `tactile_tessellations` — Edge-to-edge snaps with rotation
-- `tessellations` — Toolbar and trash bin
-- `three_way` — `between` over three states
-- `toggle` — `between`
-
 ## Interactive Demos
 
 Try these examples in your browser at the [demo gallery](https://xenacool.github.io/demos/gallery.html).
