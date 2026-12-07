@@ -50,6 +50,114 @@ pub(crate) type SceneApplier = Box<dyn FnOnce(&mut EntityWorldMut) -> Result<(),
 /// in the shown world and never for a speculative view.
 pub(crate) type SceneFactory = Box<dyn Fn() -> SceneApplier + Send + Sync>;
 
+#[cfg(feature = "pbr")]
+trait CustomMaterialBinding: Send + Sync {
+    fn id(&self) -> bevy::asset::UntypedAssetId;
+    fn component_type_id(&self) -> std::any::TypeId;
+    fn apply(&self, entity: &mut bevy::ecs::system::EntityCommands);
+    fn remove(&self, entity: &mut bevy::ecs::system::EntityCommands);
+    fn clone_box(&self) -> Box<dyn CustomMaterialBinding>;
+}
+
+#[cfg(feature = "pbr")]
+struct Material3dBinding<M: bevy::pbr::Material>(bevy::asset::Handle<M>);
+
+#[cfg(feature = "pbr")]
+impl<M: bevy::pbr::Material> CustomMaterialBinding for Material3dBinding<M> {
+    fn id(&self) -> bevy::asset::UntypedAssetId {
+        self.0.id().untyped()
+    }
+
+    fn component_type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<bevy::pbr::MeshMaterial3d<M>>()
+    }
+
+    fn apply(&self, entity: &mut bevy::ecs::system::EntityCommands) {
+        entity.insert(bevy::pbr::MeshMaterial3d(self.0.clone()));
+    }
+
+    fn remove(&self, entity: &mut bevy::ecs::system::EntityCommands) {
+        entity.remove::<bevy::pbr::MeshMaterial3d<M>>();
+    }
+
+    fn clone_box(&self) -> Box<dyn CustomMaterialBinding> {
+        Box::new(Self(self.0.clone()))
+    }
+}
+
+#[cfg(feature = "gradmesh")]
+struct Material2dBinding<M: bevy::sprite_render::Material2d>(bevy::asset::Handle<M>);
+
+#[cfg(feature = "gradmesh")]
+impl<M: bevy::sprite_render::Material2d> CustomMaterialBinding for Material2dBinding<M> {
+    fn id(&self) -> bevy::asset::UntypedAssetId {
+        self.0.id().untyped()
+    }
+
+    fn component_type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<bevy::sprite_render::MeshMaterial2d<M>>()
+    }
+
+    fn apply(&self, entity: &mut bevy::ecs::system::EntityCommands) {
+        entity.insert(bevy::sprite_render::MeshMaterial2d(self.0.clone()));
+    }
+
+    fn remove(&self, entity: &mut bevy::ecs::system::EntityCommands) {
+        entity.remove::<bevy::sprite_render::MeshMaterial2d<M>>();
+    }
+
+    fn clone_box(&self) -> Box<dyn CustomMaterialBinding> {
+        Box::new(Self(self.0.clone()))
+    }
+}
+
+/// Type-erased custom Bevy material handle attached to a [`ViewNode`].
+#[cfg(feature = "pbr")]
+pub(crate) struct CustomMaterial(Box<dyn CustomMaterialBinding>);
+
+#[cfg(feature = "pbr")]
+impl Clone for CustomMaterial {
+    fn clone(&self) -> Self {
+        Self(self.0.clone_box())
+    }
+}
+
+#[cfg(feature = "pbr")]
+impl PartialEq for CustomMaterial {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.component_type_id() == other.0.component_type_id() && self.0.id() == other.0.id()
+    }
+}
+
+#[cfg(feature = "pbr")]
+impl CustomMaterial {
+    pub(crate) fn component_type_id(&self) -> std::any::TypeId {
+        self.0.component_type_id()
+    }
+
+    pub(crate) fn apply(&self, entity: &mut bevy::ecs::system::EntityCommands) {
+        self.0.apply(entity);
+    }
+
+    pub(crate) fn remove(&self, entity: &mut bevy::ecs::system::EntityCommands) {
+        self.0.remove(entity);
+    }
+}
+
+/// How the renderer attaches material components to a [`ViewNode`]'s entity.
+#[derive(Clone, PartialEq)]
+pub(crate) enum NodeMaterial {
+    /// Engine-managed material derived from `color`, `style`, `opacity`, and `geometry`.
+    Managed,
+    /// No material component at all (picking-only proxy or invisible anchor).
+    None,
+    /// Opt out of engine-managed materials while preserving custom materials from `with_scene`.
+    External,
+    /// Application-supplied Bevy `Material` or `Material2d` handle.
+    #[cfg(feature = "pbr")]
+    Custom(CustomMaterial),
+}
+
 /// A single element of a [`View`].
 ///
 /// A clone has everything but the drag factory, which has one owner: a drag starts from the view
@@ -97,6 +205,8 @@ pub struct ViewNode<S> {
     /// The space a drag of this node happens in. `None` uses the default space of the scene
     /// (see `DragPlane`).
     pub drag_space: Option<DragSpace>,
+    /// How the renderer manages material components on this node's entity.
+    pub(crate) material: NodeMaterial,
     /// The scene of the app that goes on the entity of the node when the node first appears (see
     /// [`with_scene`](Self::with_scene)).
     pub(crate) scene: Option<SceneFactory>,
@@ -128,8 +238,17 @@ impl<S> ViewNode<S> {
             layer: 0,
             drag: None,
             drag_space: None,
+            material: NodeMaterial::Managed,
             scene: None,
         }
+    }
+
+    /// Creates a picking-only proxy node that participates in transforms, hierarchy, and mesh
+    /// picking without attaching any material component, casting shadows, or zeroing the opacity
+    /// inherited by child nodes (such as [`Gizmo`](crate::gizmo::Gizmo) handles).
+    #[must_use]
+    pub fn proxy(id: impl Into<NodeId>, geometry: impl Into<Geometry>) -> Self {
+        Self::new(id, geometry).invisible()
     }
 
     /// Creates a rectangle of the given size.
@@ -313,6 +432,51 @@ impl<S> ViewNode<S> {
     pub fn pickable(mut self, pickable: bool) -> Self {
         self.pickable = pickable;
         self
+    }
+
+    /// Makes the node visually invisible by omitting any material component and disabling shadow
+    /// casting while keeping `opacity` at `1.0` and `pickable` unchanged, so child nodes (such as
+    /// [`Gizmo`](crate::gizmo::Gizmo) handles) stay visible and mesh picking still hits the node.
+    ///
+    /// Combine with `.pickable(false)` for a pure non-hit transform anchor.
+    #[must_use]
+    pub fn invisible(mut self) -> Self {
+        self.material = NodeMaterial::None;
+        self.casts_shadow = false;
+        self
+    }
+
+    /// Opts out of engine-managed materials so a custom Bevy material attached via
+    /// [`with_scene`](Self::with_scene) is never overwritten or removed by `sync_nodes`.
+    #[must_use]
+    pub fn without_material(mut self) -> Self {
+        self.material = NodeMaterial::External;
+        self
+    }
+
+    /// Draws the node's 3D mesh with a custom Bevy [`Material`](bevy::pbr::Material) handle
+    /// instead of an engine-managed material, updating the entity whenever the handle changes.
+    #[cfg(feature = "pbr")]
+    #[must_use]
+    pub fn with_material<M: bevy::pbr::Material>(
+        mut self,
+        material: bevy::asset::Handle<M>,
+    ) -> Self {
+        self.material = NodeMaterial::Custom(CustomMaterial(Box::new(Material3dBinding(material))));
+        self
+    }
+
+    /// Draws the node's flat 2D mesh with a custom Bevy
+    /// [`Material2d`](bevy::sprite_render::Material2d) handle instead of an engine-managed
+    /// material, updating the entity whenever the handle changes.
+    #[cfg(feature = "gradmesh")]
+    #[must_use]
+    pub fn with_material_2d<M: bevy::sprite_render::Material2d>(
+        mut self,
+        material: bevy::asset::Handle<M>,
+    ) -> Self {
+        self.material = NodeMaterial::Custom(CustomMaterial(Box::new(Material2dBinding(material))));
+        self.flat()
     }
 
     /// Gives the entity of the node the components and observers of `scene`, which is built
@@ -499,6 +663,7 @@ impl<S> ViewNode<S> {
             layer: self.layer,
             drag: None,
             drag_space: self.drag_space,
+            material: self.material.clone(),
             scene: None,
         }
     }
@@ -654,7 +819,7 @@ impl<S> View<S> {
         for node in self
             .nodes
             .iter()
-            .filter(|node| visible(node.layer) || node.layer == GIZMO_LAYER)
+            .filter(|node| node.pickable && (visible(node.layer) || node.layer == GIZMO_LAYER))
         {
             let Some(world) = worlds.get(node.id.as_ref()) else {
                 continue;
@@ -1014,6 +1179,23 @@ mod tests {
             .with(ViewNode::rectangle("below", Vec2::splat(2.0)))
             .with(ViewNode::rectangle("above", Vec2::splat(2.0)));
         assert_eq!(tie.hit_test(down_at(0.0, 0.0)).unwrap().id, "above");
+    }
+
+    #[test]
+    fn non_pickable_nodes_do_not_block_hit_test() {
+        let view: TestView = View::new()
+            .with(ViewNode::circle("target", 2.0).with_z(0.0))
+            .with(ViewNode::circle("label", 4.0).with_z(5.0).pickable(false))
+            .with(
+                ViewNode::proxy("proxy-target", Geometry::Circle)
+                    .scaled_xy(Vec2::splat(2.0))
+                    .at_xy(Vec2::new(10.0, 0.0)),
+            );
+        assert_eq!(view.hit_test(down_at(0.0, 0.0)).unwrap().id, "target");
+        assert_eq!(
+            view.hit_test(down_at(10.0, 0.0)).unwrap().id,
+            "proxy-target"
+        );
     }
 
     #[test]
