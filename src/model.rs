@@ -72,6 +72,8 @@ struct Session<S> {
     behavior: DragBehavior<S>,
     space: DragSpace,
     grab_offset: Vec3,
+    /// Most recent pointer sample delivered to `drive_pointer`, if any.
+    last_pointer: Option<Pointer>,
     drop_state: S,
     /// How long the animation after a drop takes; `None` uses the model's default.
     drop_transition: Option<f32>,
@@ -85,7 +87,8 @@ struct Session<S> {
 /// progress, if any.
 ///
 /// `DraggablePlugin` inserts it as a resource. Read the state with
-/// [`state`](Self::state); change it from game logic with [`set_state`](Self::set_state).
+/// [`state`](Self::state); change it from game logic with [`set_state`](Self::set_state) or
+/// update orthogonal background fields with [`patch_state`](Self::patch_state).
 #[derive(Resource)]
 pub struct DragModel<S: Send + Sync + 'static> {
     state: S,
@@ -144,6 +147,66 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         self.transition = None;
         self.shown = self.view_fn.call(&state);
         self.state = state;
+    }
+
+    /// Applies an orthogonal background state update without cancelling an active press, drag, or
+    /// drop transition, and without emitting [`DragLifecycleEvent::Cancelled`].
+    ///
+    /// When a drag is in progress, `patch` is applied to [`state`](Self::state), the gesture's
+    /// recorded `before` state, and `drop_state`, and the active drag spec is recompiled and
+    /// re-evaluated at the latest pointer position so subsequent pointer moves and commits
+    /// preserve the patched fields.
+    pub fn patch_state(&mut self, mut patch: impl FnMut(&mut S)) {
+        patch(&mut self.state);
+        if let Some(session) = self.session.as_mut() {
+            patch(&mut session.gesture_start_state);
+            patch(&mut session.drop_state);
+            let base = self.view_fn.call(&self.state);
+            let recompiled = if let Some(spec) =
+                base.get(&session.node).and_then(|n| n.drag_spec(&self.state))
+            {
+                let context = DragContext::with_view_fn(
+                    self.view_fn.clone(),
+                    session.node.clone(),
+                    self.state.clone(),
+                )
+                .with_grab_offset(session.grab_offset)
+                .with_space(session.space);
+                session.behavior = spec.compile(&context);
+                true
+            } else {
+                false
+            };
+            if let Some(pointer) = session.last_pointer {
+                let mut frame =
+                    (session.behavior)(pointer.moved_to(pointer.point - session.grab_offset));
+                if !recompiled {
+                    patch(&mut frame.drop_state);
+                }
+                session.drop_state = frame.drop_state;
+                session.drop_transition = frame.drop_transition;
+                session.branch = Some(frame.branch);
+                if let Some(blend) = session.blend.as_mut() {
+                    blend.retarget(frame.view);
+                    self.shown = pinned(blend.current(), blend.target(), &session.node);
+                } else {
+                    self.shown = frame.view;
+                }
+            } else if let Some(blend) = session.blend.as_mut() {
+                blend.retarget(base);
+                self.shown = pinned(blend.current(), blend.target(), &session.node);
+            } else {
+                self.shown = base;
+            }
+            return;
+        }
+        let target = self.view_fn.call(&self.state);
+        if let Some(transition) = self.transition.as_mut() {
+            transition.retarget(target);
+            self.shown = transition.current();
+        } else {
+            self.shown = target;
+        }
     }
 
     /// Returns and clears all queued [`DragLifecycleEvent`]s in emission order.
@@ -308,7 +371,9 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
                 .with_space(space);
         let behavior = spec.compile(&context);
         let before = self.state.clone();
-        self.transition = None;
+        if self.transition.take().is_some() {
+            self.shown = pinned(base, &self.shown, &node);
+        }
         self.events.push(DragLifecycleEvent::Started {
             node: node.clone(),
             before: before.clone(),
@@ -322,6 +387,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             behavior,
             space,
             grab_offset,
+            last_pointer: None,
             drop_state: before,
             drop_transition: None,
             branch: None,
@@ -441,6 +507,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         let Some(session) = self.session.as_mut() else {
             return;
         };
+        session.last_pointer = Some(pointer);
         let first = (session.behavior)(pointer.moved_to(pointer.point - session.grab_offset));
         let Chained {
             frame,
@@ -1694,5 +1761,145 @@ mod tests {
                 prop_assert_eq!(picking.drain_events(), headless.drain_events());
             }
         }
+    }
+
+    #[test]
+    fn patch_state_preserves_active_drag_across_subsequent_moves_and_commit() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        struct Scene {
+            knob_x: i32,
+            hud_width: i32,
+        }
+
+        fn view(scene: Scene) -> View<Scene> {
+            View::new()
+                .with(
+                    ViewNode::circle("knob", 20.0)
+                        .at_xy(Vec2::new(scene.knob_x as f32, 0.0))
+                        .draggable(move || {
+                            closest_states([
+                                Scene {
+                                    knob_x: -50,
+                                    ..scene
+                                },
+                                Scene { knob_x: 50, ..scene },
+                            ])
+                        }),
+                )
+                .with(
+                    ViewNode::rectangle("hud", Vec2::ONE)
+                        .at_xy(Vec2::new(0.0, scene.hud_width as f32)),
+                )
+        }
+
+        let mut model = DragModel::new(
+            Scene {
+                knob_x: -50,
+                hud_width: 800,
+            },
+            |scene| view(*scene),
+        );
+        model.set_transition_duration(0.0);
+
+        model.patch_state(|s| s.hud_width = 1024);
+        assert_eq!(model.state().hud_width, 1024);
+        assert!((model.view().world_position("hud").unwrap().y - 1024.0).abs() < 1e-4);
+        assert_eq!(model.drain_events(), Vec::new());
+
+        assert!(model.begin_drag("knob", Vec3::new(-50.0, 0.0, 0.0)));
+        assert!(model.update_drag(Vec3::new(10.0, 0.0, 0.0)));
+        assert_eq!(
+            model.preview_drop_state(),
+            Some(&Scene {
+                knob_x: 50,
+                hud_width: 1024,
+            })
+        );
+
+        model.patch_state(|s| s.hud_width = 1440);
+        assert!(model.is_dragging());
+        assert_eq!(model.state().hud_width, 1440);
+        assert!((model.view().world_position("hud").unwrap().y - 1440.0).abs() < 1e-4);
+
+        assert!(model.update_drag(Vec3::new(35.0, 0.0, 0.0)));
+        assert_eq!(
+            model.preview_drop_state(),
+            Some(&Scene {
+                knob_x: 50,
+                hud_width: 1440,
+            })
+        );
+
+        let committed = model.commit_drag();
+        assert_eq!(
+            committed,
+            Some((
+                Scene {
+                    knob_x: -50,
+                    hud_width: 1440,
+                },
+                Scene {
+                    knob_x: 50,
+                    hud_width: 1440,
+                },
+            ))
+        );
+        assert_eq!(
+            model.drain_events(),
+            vec![
+                DragLifecycleEvent::Started {
+                    node: NodeId::from("knob"),
+                    before: Scene {
+                        knob_x: -50,
+                        hud_width: 1024,
+                    },
+                },
+                DragLifecycleEvent::Committed {
+                    node: NodeId::from("knob"),
+                    before: Scene {
+                        knob_x: -50,
+                        hud_width: 1440,
+                    },
+                    after: Scene {
+                        knob_x: 50,
+                        hud_width: 1440,
+                    },
+                    chained: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn patch_state_survives_cancel_drag_and_drop_transitions() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        struct Pair(i32, i32);
+
+        let mut model = DragModel::new(Pair(0, 1), |p| {
+            let base = *p;
+            View::new()
+                .with(
+                    ViewNode::circle("knob", 20.0)
+                        .at_xy(Vec2::new(p.0 as f32 * 50.0, 0.0))
+                        .draggable(move || between([Pair(0, base.1), Pair(1, base.1)])),
+                )
+                .with(ViewNode::circle("bg", 5.0).at_xy(Vec2::new(0.0, p.1 as f32)))
+        });
+
+        assert!(model.begin_drag("knob", Vec3::ZERO));
+        assert!(model.update_drag(Vec3::new(40.0, 0.0, 0.0)));
+        model.patch_state(|p| p.1 = 42);
+        assert!(model.cancel_drag());
+        assert_eq!(*model.state(), Pair(0, 42));
+
+        assert!(model.begin_drag("knob", Vec3::ZERO));
+        assert!(model.update_drag(Vec3::new(40.0, 0.0, 0.0)));
+        assert!(model.commit_drag().is_some());
+        assert!(model.is_transitioning());
+        model.patch_state(|p| p.1 = 100);
+        assert!(model.is_transitioning());
+        model.advance_transition(1.0);
+        assert!(!model.is_transitioning());
+        assert!((model.view().world_position("bg").unwrap().y - 100.0).abs() < 1e-4);
     }
 }

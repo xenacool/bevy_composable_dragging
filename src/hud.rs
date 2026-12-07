@@ -264,14 +264,14 @@ impl<S: HudHost, M: Component> Plugin for HudPlugin<S, M> {
                   camera: Single<(&Camera, &GlobalTransform), With<M>>,
                   mut model: ResMut<DragModel<S>>| {
                 let size = window.size();
-                if size.min_element() <= 0.0 || model.is_dragging() || model.is_transitioning() {
+                if size.min_element() <= 0.0 {
                     return;
                 }
                 let (camera, transform) = *camera;
                 let clip_from_world = camera.clip_from_view() * transform.to_matrix().inverse();
                 let screen = Screen::new(hud_height, size.x / size.y, clip_from_world);
-                if let Some(synced) = synced(model.state(), screen) {
-                    model.set_state(synced);
+                if synced(model.state(), screen).is_some() {
+                    model.patch_state(|state| *state = state.with_screen(screen));
                 }
             },
         );
