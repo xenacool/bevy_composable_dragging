@@ -197,6 +197,7 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
                     },
                     state: PhantomData,
                 },
+                Visibility::Inherited,
                 RenderLayers::layer(node.layer),
                 pickable(node.pickable),
             ));
@@ -903,5 +904,82 @@ mod tests {
         let flat = &app.world().entity(b).get::<Mesh2d>().unwrap().0;
         assert_ne!(spatial.id(), flat.id());
         assert!(meshes.contains(spatial.id()) && meshes.contains(flat.id()));
+    }
+
+    #[test]
+    fn swapping_mesh_geometry_immediately_updates_aabb_and_mesh_ray_cast() {
+        use bevy::camera::primitives::Aabb;
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::picking::mesh_picking::ray_cast::{
+            MeshRayCast, MeshRayCastSettings, RayCastVisibility,
+        };
+
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin::default(), TransformPlugin))
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<GradMeshMaterial>()
+            .init_asset::<ColorMaterial>()
+            .init_asset::<GradMeshMaterial2d>()
+            .init_asset::<SdfMaterial2d>()
+            .init_resource::<GradMeshMaterialPool>()
+            .init_resource::<ShapeMeshes>()
+            .init_resource::<RenderConfig>()
+            .init_resource::<NodeEntities<usize>>();
+
+        let (small, large) = {
+            let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+            (
+                MeshGeometry::add(&mut meshes, Mesh::from(Rectangle::new(1.0, 1.0))),
+                MeshGeometry::add(&mut meshes, Mesh::from(Rectangle::new(10.0, 10.0))),
+            )
+        };
+        app.insert_resource(Rendering::Spatial)
+            .insert_resource(DragModel::new(0_usize, move |step| {
+                let geom = if *step == 1 {
+                    large.clone()
+                } else {
+                    small.clone()
+                };
+                View::new().with(ViewNode::mesh("dynamic", geom))
+            }))
+            .add_systems(Update, sync_nodes::<usize>);
+
+        let cast_at = |app: &mut App, x: f32| -> bool {
+            let ray = Ray3d::new(Vec3::new(x, 0.0, 5.0), Dir3::NEG_Z);
+            app.world_mut()
+                .run_system_once(move |mut ray_cast: MeshRayCast| {
+                    let settings =
+                        MeshRayCastSettings::default().with_visibility(RayCastVisibility::Any);
+                    !ray_cast.cast_ray(ray, &settings).is_empty()
+                })
+                .unwrap()
+        };
+
+        // Initial 1x1 mesh: AABB half_extents = (0.5, 0.5, 0.0), ray at x = 4.0 misses.
+        app.update();
+        let entity = entity_of(&mut app, "dynamic");
+        let aabb = app.world().get::<Aabb>(entity).expect("Aabb inserted");
+        assert!((aabb.half_extents.x - 0.5).abs() < 1e-4, "{aabb:?}");
+        assert!(cast_at(&mut app, 0.2));
+        assert!(!cast_at(&mut app, 4.0));
+
+        // Swap to 10x10 mesh: AABB and MeshRayCast immediately cover x = 4.0.
+        app.world_mut()
+            .resource_mut::<DragModel<usize>>()
+            .set_state(1);
+        app.update();
+        let aabb = app.world().get::<Aabb>(entity).expect("Aabb updated");
+        assert!((aabb.half_extents.x - 5.0).abs() < 1e-4, "{aabb:?}");
+        assert!(cast_at(&mut app, 4.0));
+
+        // Swap back to 1x1 mesh: AABB shrinks back and x = 4.0 misses again.
+        app.world_mut()
+            .resource_mut::<DragModel<usize>>()
+            .set_state(2);
+        app.update();
+        let aabb = app.world().get::<Aabb>(entity).expect("Aabb shrunk");
+        assert!((aabb.half_extents.x - 0.5).abs() < 1e-4, "{aabb:?}");
+        assert!(!cast_at(&mut app, 4.0));
     }
 }
