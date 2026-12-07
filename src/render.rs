@@ -10,7 +10,7 @@ use crate::geometry::Geometry;
 use crate::model::DragModel;
 use crate::rendering::Rendering;
 use crate::shapes::Looks;
-use crate::view::{NodeId, ViewNode};
+use crate::view::{NodeId, NodeMaterial, ViewNode};
 
 /// Marks the entity that renders the view node with the given id.
 #[derive(Component)]
@@ -30,6 +30,8 @@ pub(crate) struct DragNode<S: 'static> {
     mode: Rendering,
     /// The render layer of the entity.
     layer: usize,
+    /// How material components on the entity are managed.
+    material: NodeMaterial,
     /// Whether the entity is hidden because the preview removed its node during a drag.
     hidden: bool,
     /// Whether the scene of the node is on the entity.
@@ -138,6 +140,7 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
                 || marker.pickable != node.pickable
                 || marker.mode != mode
                 || marker.layer != node.layer
+                || marker.material != node.material
             {
                 let mut entity_commands = commands.entity(entity);
                 if marker.geometry != node.geometry || marker.mode != mode {
@@ -146,7 +149,13 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
                 if marker.layer != node.layer {
                     entity_commands.insert(RenderLayers::layer(node.layer));
                 }
-                looks.apply_material(&mut entity_commands, node, opacity, mode);
+                looks.sync_material(
+                    &mut entity_commands,
+                    Some(&marker.material),
+                    node,
+                    opacity,
+                    mode,
+                );
                 marker.geometry.clone_from(&node.geometry);
                 marker.color = node.color;
                 marker.opacity = opacity;
@@ -157,6 +166,7 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
                 }
                 marker.mode = mode;
                 marker.layer = node.layer;
+                marker.material.clone_from(&node.material);
                 #[cfg(feature = "gradmesh")]
                 marker.style.clone_from(&node.style);
             }
@@ -189,6 +199,7 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
                     pickable: node.pickable,
                     mode,
                     layer: node.layer,
+                    material: node.material.clone(),
                     hidden: false,
                     scene: if scene.is_some() {
                         SceneState::Applied
@@ -202,7 +213,7 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
                 pickable(node.pickable),
             ));
             looks.apply_mesh(&mut spawned, &node.geometry, mode);
-            looks.apply_material(&mut spawned, node, opacity, mode);
+            looks.sync_material(&mut spawned, None, node, opacity, mode);
             let entity = spawned.id();
             entities.0.insert(node.id.clone(), entity);
             if parent.is_some() {
@@ -981,5 +992,168 @@ mod tests {
         let aabb = app.world().get::<Aabb>(entity).expect("Aabb shrunk");
         assert!((aabb.half_extents.x - 0.5).abs() < 1e-4, "{aabb:?}");
         assert!(!cast_at(&mut app, 4.0));
+    }
+
+    #[derive(Asset, TypePath, bevy::render::render_resource::AsBindGroup, Debug, Clone)]
+    struct TestCustomMaterial {
+        #[uniform(0)]
+        tint: Vec4,
+    }
+
+    impl Material for TestCustomMaterial {}
+
+    #[test]
+    fn proxy_and_invisible_nodes_omit_materials_and_preserve_child_opacity() {
+        use bevy::camera::primitives::Aabb;
+        use bevy::light::NotShadowCaster;
+
+        fn view() -> View<()> {
+            View::new()
+                .with(
+                    ViewNode::proxy("proxy", Geometry::Rectangle)
+                        .scaled_xy(Vec2::splat(4.0)),
+                )
+                .with(
+                    ViewNode::sphere("anchor", 1.0)
+                        .invisible()
+                        .pickable(false),
+                )
+                .with(
+                    ViewNode::sdf(
+                        "gizmo-handle",
+                        SdfMaterial2d::disc(10.0).with_color(Color::srgba(1.0, 0.2, 0.2, 1.0)),
+                    )
+                    .with_parent("anchor"),
+                )
+        }
+
+        let mut app = app_with(Rendering::Spatial, view);
+
+        let proxy = entity_of(&mut app, "proxy");
+        let proxy_ref = app.world().entity(proxy);
+        assert!(proxy_ref.contains::<Mesh3d>());
+        assert!(proxy_ref.contains::<Aabb>());
+        assert!(proxy_ref.contains::<NotShadowCaster>());
+        assert_eq!(proxy_ref.get::<Pickable>(), Some(&Pickable::default()));
+        assert!(!proxy_ref.contains::<MeshMaterial3d<StandardMaterial>>());
+        assert!(!proxy_ref.contains::<MeshMaterial3d<GradMeshMaterial>>());
+
+        let anchor = entity_of(&mut app, "anchor");
+        let anchor_ref = app.world().entity(anchor);
+        assert!(anchor_ref.contains::<Mesh3d>());
+        assert!(anchor_ref.contains::<NotShadowCaster>());
+        assert_eq!(anchor_ref.get::<Pickable>(), Some(&Pickable::IGNORE));
+        assert!(!anchor_ref.contains::<MeshMaterial3d<StandardMaterial>>());
+        assert!(!anchor_ref.contains::<MeshMaterial3d<GradMeshMaterial>>());
+
+        // Child handle under invisible anchor keeps full 1.0 effective opacity!
+        let handle = sdf_material_of(&mut app, "gizmo-handle").uniform;
+        assert!((handle.color.w - 1.0).abs() < 1e-5, "{:?}", handle.color);
+    }
+
+    #[test]
+    fn custom_material_and_without_material_survive_sync_and_transitions() {
+        let mut app = scene_app();
+        app.init_asset::<TestCustomMaterial>();
+        let (mat_a, mat_b, mat_scene) = {
+            let mut custom = app.world_mut().resource_mut::<Assets<TestCustomMaterial>>();
+            (
+                custom.add(TestCustomMaterial { tint: Vec4::X }),
+                custom.add(TestCustomMaterial { tint: Vec4::Y }),
+                custom.add(TestCustomMaterial { tint: Vec4::Z }),
+            )
+        };
+        let (mat_a_view, mat_b_view, mat_scene_view) =
+            (mat_a.clone(), mat_b.clone(), mat_scene.clone());
+
+        app.insert_resource(DragModel::new(0_u32, move |step| {
+            let typed = match *step {
+                0 => ViewNode::sphere("typed", 0.5).with_material(mat_a_view.clone()),
+                1 => ViewNode::sphere("typed", 0.5).with_material(mat_b_view.clone()),
+                2 => ViewNode::sphere("typed", 0.5),
+                _ => ViewNode::sphere("typed", 0.5).invisible(),
+            };
+            let scene_handle = mat_scene_view.clone();
+            let external = ViewNode::sphere("external", 0.5)
+                .at(Vec3::X * *step as f32)
+                .without_material()
+                .with_scene(move || {
+                    type CustomMeshMat = MeshMaterial3d<TestCustomMaterial>;
+                    let h = scene_handle.clone();
+                    bsn! { CustomMeshMat({ h }) }
+                });
+            View::new().with(typed).with(external)
+        }));
+        app.update();
+
+        let typed = entity_of(&mut app, "typed");
+        let external = entity_of(&mut app, "external");
+        assert_eq!(
+            app.world()
+                .get::<MeshMaterial3d<TestCustomMaterial>>(typed)
+                .map(|m| m.0.id()),
+            Some(mat_a.id())
+        );
+        assert!(
+            !app.world()
+                .entity(typed)
+                .contains::<MeshMaterial3d<GradMeshMaterial>>()
+        );
+        assert_eq!(
+            app.world()
+                .get::<MeshMaterial3d<TestCustomMaterial>>(external)
+                .map(|m| m.0.id()),
+            Some(mat_scene.id())
+        );
+        assert!(
+            !app.world()
+                .entity(external)
+                .contains::<MeshMaterial3d<GradMeshMaterial>>()
+        );
+
+        // Step 1: typed custom material handle updates reactively; external scene material stays intact.
+        app.world_mut()
+            .resource_mut::<DragModel<u32>>()
+            .set_state(1);
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<MeshMaterial3d<TestCustomMaterial>>(typed)
+                .map(|m| m.0.id()),
+            Some(mat_b.id())
+        );
+        assert_eq!(
+            app.world()
+                .get::<MeshMaterial3d<TestCustomMaterial>>(external)
+                .map(|m| m.0.id()),
+            Some(mat_scene.id())
+        );
+
+        // Step 2: switching typed node back to engine-managed removes TestCustomMaterial.
+        app.world_mut()
+            .resource_mut::<DragModel<u32>>()
+            .set_state(2);
+        app.update();
+        assert!(
+            !app.world()
+                .entity(typed)
+                .contains::<MeshMaterial3d<TestCustomMaterial>>()
+        );
+        assert!(
+            app.world()
+                .entity(typed)
+                .contains::<MeshMaterial3d<GradMeshMaterial>>()
+        );
+
+        // Step 3: switching from Managed to invisible removes GradMeshMaterial cleanly.
+        app.world_mut()
+            .resource_mut::<DragModel<u32>>()
+            .set_state(3);
+        app.update();
+        assert!(
+            !app.world()
+                .entity(typed)
+                .contains::<MeshMaterial3d<GradMeshMaterial>>()
+        );
     }
 }

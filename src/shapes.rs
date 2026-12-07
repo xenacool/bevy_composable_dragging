@@ -11,7 +11,7 @@ use crate::geometry::Geometry;
 #[cfg(feature = "gradmesh")]
 use crate::geometry::RenderConfig;
 use crate::rendering::Rendering;
-use crate::view::ViewNode;
+use crate::view::{NodeMaterial, ViewNode};
 
 #[cfg(feature = "gradmesh")]
 use bevy::sprite_render::{AlphaMode2d, ColorMaterial, MeshMaterial2d};
@@ -179,6 +179,64 @@ impl Looks<'_> {
         entity.insert(Mesh3d(handle));
         #[cfg(feature = "gradmesh")]
         entity.remove::<Mesh2d>();
+    }
+
+    /// Removes all engine-managed material components from `entity`.
+    pub(crate) fn remove_managed_materials(entity: &mut EntityCommands) {
+        entity.remove::<MeshMaterial3d<StandardMaterial>>();
+        #[cfg(feature = "gradmesh")]
+        entity
+            .remove::<MeshMaterial3d<GradMeshMaterial>>()
+            .remove::<MeshMaterial2d<ColorMaterial>>()
+            .remove::<MeshMaterial2d<GradMeshMaterial2d>>()
+            .remove::<MeshMaterial2d<SdfMaterial2d>>();
+    }
+
+    /// Synchronizes the entity's material and shadow-casting state according to `node.material`.
+    ///
+    /// Proxy and invisible nodes attach no material component at all; `without_material` and
+    /// `with_material` nodes leave custom Bevy materials intact while cleaning up any previous
+    /// engine-managed material when `prev` transitions away from [`NodeMaterial::Managed`].
+    pub(crate) fn sync_material<S>(
+        &mut self,
+        entity: &mut EntityCommands,
+        prev: Option<&NodeMaterial>,
+        node: &ViewNode<S>,
+        opacity: f32,
+        mode: Rendering,
+    ) {
+        if let Some(prev) = prev {
+            if matches!(prev, NodeMaterial::Managed)
+                && !matches!(node.material, NodeMaterial::Managed)
+            {
+                Self::remove_managed_materials(entity);
+            }
+            if let NodeMaterial::Custom(prev_custom) = prev {
+                let same_type = match &node.material {
+                    NodeMaterial::Custom(next) => {
+                        prev_custom.component_type_id() == next.component_type_id()
+                    }
+                    _ => false,
+                };
+                if !same_type {
+                    prev_custom.remove(entity);
+                }
+            }
+        }
+        match &node.material {
+            NodeMaterial::Managed => {
+                self.apply_material(entity, node, opacity, mode);
+            }
+            NodeMaterial::None | NodeMaterial::External => {
+                set_shadow_casting(entity, node.casts_shadow);
+            }
+            NodeMaterial::Custom(custom) => {
+                set_shadow_casting(entity, node.casts_shadow);
+                if prev != Some(&node.material) {
+                    custom.apply(entity);
+                }
+            }
+        }
     }
 
     /// Gives the entity the material of `node`, drawn with `opacity` (the opacity of the node
