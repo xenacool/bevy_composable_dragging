@@ -56,6 +56,8 @@ struct PendingDrag {
     space: DragSpace,
     /// Where the press landed in the space.
     point: Vec3,
+    /// Whether releasing without moving promotes this press into a click-locked drag.
+    click_lock: bool,
 }
 
 /// A drag in progress.
@@ -67,6 +69,8 @@ struct Session<S> {
     gesture_start_state: S,
     /// Whether `follow_chains` followed at least one chain during this session.
     chained: bool,
+    /// Whether this session stays active without holding the pointer button until the next click.
+    click_locked: bool,
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     camera: Option<Entity>,
     behavior: DragBehavior<S>,
@@ -100,6 +104,10 @@ pub struct DragModel<S: Send + Sync + 'static> {
     transition_duration: f32,
     /// How many times one pointer position may chain into a new drag before the engine stops.
     max_chains: usize,
+    /// Default click-lock setting for nodes whose `click_lock` is `None`.
+    click_lock: bool,
+    /// Set on the frame a pending press or drag finishes or cancels; cleared in `Last`.
+    captured_this_frame: bool,
     events: Vec<DragLifecycleEvent<S>>,
 }
 
@@ -120,6 +128,8 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             transition: None,
             transition_duration: DEFAULT_DURATION,
             max_chains: DEFAULT_MAX_CHAINS,
+            click_lock: false,
+            captured_this_frame: false,
             events: Vec::new(),
         }
     }
@@ -130,6 +140,18 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         self.max_chains = max.max(1);
     }
 
+    /// Enables or disables optional-hold (click-lock) dragging by default for nodes that do not
+    /// override it via [`ViewNode::with_click_lock`](crate::ViewNode::with_click_lock).
+    pub fn set_click_lock(&mut self, enabled: bool) {
+        self.click_lock = enabled;
+    }
+
+    /// Whether optional-hold (click-lock) dragging is enabled by default on this model.
+    #[must_use]
+    pub fn click_lock(&self) -> bool {
+        self.click_lock
+    }
+
     /// The current state. While a drag is in progress this is the state the drag started from.
     pub fn state(&self) -> &S {
         &self.state
@@ -137,12 +159,18 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
 
     /// Replaces the state, cancelling any drag in progress.
     pub fn set_state(&mut self, state: S) {
-        self.pending = None;
-        if let Some(session) = self.session.take() {
+        let had_pending = self.pending.take().is_some();
+        let had_session = if let Some(session) = self.session.take() {
             self.events.push(DragLifecycleEvent::Cancelled {
                 node: session.start_node,
                 before: session.gesture_start_state,
             });
+            true
+        } else {
+            false
+        };
+        if had_pending || had_session {
+            self.captured_this_frame = true;
         }
         self.transition = None;
         self.shown = self.view_fn.call(&state);
@@ -283,6 +311,38 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         self.session.is_some()
     }
 
+    /// Whether an active drag is locked without holding the pointer button (click-to-grab →
+    /// move → click-to-drop).
+    #[must_use]
+    pub fn is_click_locked(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.click_locked)
+    }
+
+    /// Whether the drag system currently owns the pointer: during a pending press, throughout an
+    /// active held or click-locked drag, and on the frame a press or drag finishes or cancels.
+    ///
+    /// Camera controllers running alongside `DraggablePlugin` should check this so camera motion
+    /// never drifts during a drag or on its release frame.
+    #[must_use]
+    pub fn captures_pointer(&self) -> bool {
+        self.pending.is_some() || self.session.is_some() || self.captured_this_frame
+    }
+
+    /// Clears the per-frame release/cancel flag backing [`captures_pointer`](Self::captures_pointer).
+    ///
+    /// `DraggablePlugin` calls this automatically in `Last` each frame; standalone headless tests
+    /// can call it directly to advance past the release frame.
+    pub fn clear_pointer_capture(&mut self) {
+        self.captured_this_frame = false;
+    }
+
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    pub(crate) fn has_frame_capture(&self) -> bool {
+        self.captured_this_frame
+    }
+
     /// The id of the node being dragged.
     pub fn dragged_node(&self) -> Option<&str> {
         self.session.as_ref().map(|session| session.node.as_ref())
@@ -333,9 +393,22 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
                 point: space
                     .resolve(ray)
                     .unwrap_or_else(|| space.project_point(home)),
+                click_lock: node.click_lock.unwrap_or(self.click_lock),
             }
         });
         self.pending.is_some()
+    }
+
+    /// Clears any leftover pending press (for example when released off-entity or cancelled) and
+    /// marks the pointer as captured for the release frame.
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    pub(crate) fn cancel_pending(&mut self) -> bool {
+        if self.pending.take().is_some() {
+            self.captured_this_frame = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// The node of the pending press.
@@ -352,6 +425,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         camera: Option<Entity>,
         space: DragSpace,
         point: Vec3,
+        click_locked: bool,
     ) -> bool {
         if self.session.is_some() {
             return false;
@@ -383,6 +457,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             start_node: node,
             gesture_start_state: before.clone(),
             chained: false,
+            click_locked,
             camera,
             behavior,
             space,
@@ -400,13 +475,18 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn start_drag(&mut self) -> Option<Entity> {
         let pending = self.pending.take()?;
-        self.begin_session(
+        if self.begin_session(
             pending.node,
             Some(pending.camera),
             pending.space,
             pending.point,
-        )
-        .then_some(pending.camera)
+            false,
+        ) {
+            Some(pending.camera)
+        } else {
+            self.captured_this_frame = true;
+            None
+        }
     }
 
     /// Starts a headless drag on `node` (or its nearest draggable ancestor) at `space_point`,
@@ -451,7 +531,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         if !point.is_finite() {
             return false;
         }
-        if self.begin_session(picked_id, None, space, point) {
+        if self.begin_session(picked_id, None, space, point, false) {
             self.pending = None;
             true
         } else {
@@ -541,16 +621,28 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         };
     }
 
-    /// Completes a press that was released without moving, a click: the node is dragged and
-    /// dropped on the spot, so a button acts the same whether or not the pointer moved. Returns
-    /// whether a node was dropped.
+    /// Completes a press that was released without moving, a click: in standard mode the node is
+    /// dragged and dropped on the spot; in click-lock mode the press promotes into a click-locked
+    /// drag session that follows subsequent pointer moves until the next click.
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn tap(&mut self, ray: Ray3d) -> bool {
-        if self.start_drag().is_none() {
+        let Some(pending) = self.pending.take() else {
+            return false;
+        };
+        if !self.begin_session(
+            pending.node,
+            Some(pending.camera),
+            pending.space,
+            pending.point,
+            pending.click_lock,
+        ) {
+            self.captured_this_frame = true;
             return false;
         }
         self.drive(ray);
-        self.drop_drag();
+        if !pending.click_lock {
+            self.drop_drag();
+        }
         true
     }
 
@@ -562,6 +654,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     pub fn commit_drag(&mut self) -> Option<(S, S)> {
         let session = self.session.take()?;
         self.pending = None;
+        self.captured_this_frame = true;
         let before = session.gesture_start_state;
         let after = session.drop_state;
         self.state = after.clone();
@@ -595,6 +688,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         };
         self.pending = None;
         self.transition = None;
+        self.captured_this_frame = true;
         let before = session.gesture_start_state;
         self.state = before.clone();
         self.shown = self.view_fn.call(&self.state);
@@ -1761,6 +1855,160 @@ mod tests {
                 prop_assert_eq!(picking.drain_events(), headless.drain_events());
             }
         }
+
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        struct DualState {
+            cell: i32,
+            bg: i32,
+        }
+
+        fn dual_view(state: DualState) -> View<DualState> {
+            let step = move |delta: i32| DualState {
+                cell: (state.cell + delta).clamp(0, 3),
+                bg: state.bg,
+            };
+            View::new()
+                .with(
+                    ViewNode::circle("walker", 10.0)
+                        .at_xy(Vec2::new(state.cell as f32 * 100.0, 0.0))
+                        .with_click_lock(state.bg % 2 != 0)
+                        .draggable(move || {
+                            closest_states([step(-1), step(0), step(1)])
+                                .with_chaining()
+                                .with_drop_transition(0.0)
+                        }),
+                )
+                .with(ViewNode::circle("bg-marker", 5.0).at_xy(Vec2::new(0.0, state.bg as f32)))
+        }
+
+        #[derive(Clone, Debug)]
+        enum ExtendedOp {
+            Begin(f32),
+            Move(f32),
+            Commit,
+            Cancel,
+            PatchBg(i32),
+            Set(i32, i32),
+            TapAt(f32),
+            Advance(f32),
+            ClearCapture,
+        }
+
+        #[allow(clippy::disallowed_types)] // `prop_oneof!` expands to `std::sync::Arc` internally.
+        fn extended_op_strategy() -> impl Strategy<Value = ExtendedOp> {
+            prop_oneof![
+                (-50.0f32..350.0).prop_map(ExtendedOp::Begin),
+                (-50.0f32..350.0).prop_map(ExtendedOp::Move),
+                Just(ExtendedOp::Commit),
+                Just(ExtendedOp::Cancel),
+                (-20i32..20).prop_map(ExtendedOp::PatchBg),
+                (0i32..=3, -20i32..20).prop_map(|(c, b)| ExtendedOp::Set(c, b)),
+                (-50.0f32..350.0).prop_map(ExtendedOp::TapAt),
+                (0.0f32..0.5).prop_map(ExtendedOp::Advance),
+                Just(ExtendedOp::ClearCapture),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn patch_state_and_click_lock_preserve_invariants(
+                ops in prop::collection::vec(extended_op_strategy(), 1..60)
+            ) {
+                let mut model = DragModel::new(DualState { cell: 0, bg: 0 }, |s| dual_view(*s));
+                let mut bracket: Option<(NodeId, DualState)> = None;
+                let mut expected_bg = 0;
+
+                for op in ops {
+                    match op {
+                        ExtendedOp::Begin(x) => {
+                            let _ = model.begin_drag("walker", Vec3::new(x, 0.0, 0.0));
+                        }
+                        ExtendedOp::Move(x) => {
+                            let _ = model.update_drag(Vec3::new(x, 0.0, 0.0));
+                        }
+                        ExtendedOp::Commit => {
+                            if let Some((before, after)) = model.commit_drag() {
+                                prop_assert_eq!(before.bg, expected_bg);
+                                prop_assert_eq!(after.bg, expected_bg);
+                                prop_assert!(model.captures_pointer());
+                            }
+                        }
+                        ExtendedOp::Cancel => {
+                            if model.cancel_drag() {
+                                prop_assert_eq!(model.state().bg, expected_bg);
+                                prop_assert!(model.captures_pointer());
+                            }
+                        }
+                        ExtendedOp::PatchBg(new_bg) => {
+                            let was_dragging = model.is_dragging();
+                            let was_click_locked = model.is_click_locked();
+                            expected_bg = new_bg;
+                            model.patch_state(|s| s.bg = new_bg);
+                            prop_assert_eq!(model.is_dragging(), was_dragging);
+                            prop_assert_eq!(model.is_click_locked(), was_click_locked);
+                            prop_assert_eq!(model.state().bg, expected_bg);
+                            if let Some(preview) = model.preview_drop_state() {
+                                prop_assert_eq!(preview.bg, expected_bg);
+                            }
+                            let settled_y = model.settled_view().world_position("bg-marker").unwrap().y;
+                            prop_assert!((settled_y - expected_bg as f32).abs() < 1e-4);
+                            if !model.is_transitioning() {
+                                let marker_y = model.view().world_position("bg-marker").unwrap().y;
+                                prop_assert!((marker_y - expected_bg as f32).abs() < 1e-4);
+                            }
+                        }
+                        ExtendedOp::Set(c, b) => {
+                            expected_bg = b;
+                            model.set_state(DualState { cell: c, bg: b });
+                            prop_assert!(!model.is_dragging());
+                        }
+                        ExtendedOp::TapAt(x) => {
+                            if press_at(&mut model, "walker", Vec2::new(x, 0.0)) {
+                                prop_assert!(model.captures_pointer());
+                                prop_assert!(model.tap(ray_at(Vec2::new(x, 0.0))));
+                                prop_assert!(model.captures_pointer());
+                            }
+                        }
+                        ExtendedOp::Advance(dt) => {
+                            model.advance_transition(dt);
+                            if !model.is_transitioning() {
+                                let marker_y = model.view().world_position("bg-marker").unwrap().y;
+                                prop_assert!((marker_y - expected_bg as f32).abs() < 1e-4);
+                            }
+                        }
+                        ExtendedOp::ClearCapture => {
+                            model.clear_pointer_capture();
+                            prop_assert_eq!(model.captures_pointer(), model.is_dragging());
+                        }
+                    }
+
+                    for ev in model.drain_events() {
+                        match ev {
+                            DragLifecycleEvent::Started { node, before } => {
+                                prop_assert!(bracket.is_none());
+                                bracket = Some((node, before));
+                            }
+                            DragLifecycleEvent::Committed { node, before, after, .. } => {
+                                let (open_node, open_before) = bracket.take().expect("open bracket");
+                                prop_assert_eq!(node, open_node);
+                                prop_assert_eq!(before, open_before);
+                                prop_assert_eq!(after.bg, expected_bg);
+                            }
+                            DragLifecycleEvent::Cancelled { node, before } => {
+                                let (open_node, open_before) = bracket.take().expect("open bracket");
+                                prop_assert_eq!(node, open_node);
+                                prop_assert_eq!(before, open_before);
+                            }
+                        }
+                    }
+                    // Keep bracket's expected `before.bg` synced when `PatchBg` ran mid-drag.
+                    if let Some((_, ref mut b)) = bracket {
+                        b.bg = expected_bg;
+                    }
+                    prop_assert_eq!(bracket.is_some(), model.is_dragging());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1801,11 +2049,13 @@ mod tests {
         );
         model.set_transition_duration(0.0);
 
+        // Idle patch updates shown view without emitting events.
         model.patch_state(|s| s.hud_width = 1024);
         assert_eq!(model.state().hud_width, 1024);
         assert!((model.view().world_position("hud").unwrap().y - 1024.0).abs() < 1e-4);
         assert_eq!(model.drain_events(), Vec::new());
 
+        // Start drag and move toward +10; then patch hud_width mid-drag.
         assert!(model.begin_drag("knob", Vec3::new(-50.0, 0.0, 0.0)));
         assert!(model.update_drag(Vec3::new(10.0, 0.0, 0.0)));
         assert_eq!(
@@ -1821,6 +2071,7 @@ mod tests {
         assert_eq!(model.state().hud_width, 1440);
         assert!((model.view().world_position("hud").unwrap().y - 1440.0).abs() < 1e-4);
 
+        // Subsequent pointer move MUST NOT revert hud_width back to 1024!
         assert!(model.update_drag(Vec3::new(35.0, 0.0, 0.0)));
         assert_eq!(
             model.preview_drop_state(),
@@ -1886,12 +2137,14 @@ mod tests {
                 .with(ViewNode::circle("bg", 5.0).at_xy(Vec2::new(0.0, p.1 as f32)))
         });
 
+        // Patch during drag followed by cancel_drag preserves patched bg while rolling back knob.
         assert!(model.begin_drag("knob", Vec3::ZERO));
         assert!(model.update_drag(Vec3::new(40.0, 0.0, 0.0)));
         model.patch_state(|p| p.1 = 42);
         assert!(model.cancel_drag());
         assert_eq!(*model.state(), Pair(0, 42));
 
+        // Patch during active post-drop transition retargets transition without cancelling it.
         assert!(model.begin_drag("knob", Vec3::ZERO));
         assert!(model.update_drag(Vec3::new(40.0, 0.0, 0.0)));
         assert!(model.commit_drag().is_some());
@@ -1901,5 +2154,62 @@ mod tests {
         model.advance_transition(1.0);
         assert!(!model.is_transitioning());
         assert!((model.view().world_position("bg").unwrap().y - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn click_lock_and_captures_pointer_follow_gesture_lifecycle() {
+        let mut model = model();
+        model.set_transition_duration(0.0);
+        assert!(!model.click_lock());
+        assert!(!model.captures_pointer());
+
+        // Idle set_state never marks captures_pointer.
+        model.set_state(Switch::Off);
+        assert!(!model.captures_pointer());
+
+        // Pending press captures pointer; cancelling pending holds capture until clear_pointer_capture.
+        assert!(press_at(&mut model, "knob", Vec2::new(-50.0, 0.0)));
+        assert!(model.captures_pointer());
+        assert!(model.cancel_pending());
+        assert!(model.captures_pointer());
+        model.clear_pointer_capture();
+        assert!(!model.captures_pointer());
+
+        // Enable click_lock: press + tap promotes to click-locked drag instead of dropping!
+        model.set_click_lock(true);
+        assert!(model.click_lock());
+        assert!(press_at(&mut model, "knob", Vec2::new(-50.0, 0.0)));
+        assert!(model.tap(ray_at(Vec2::new(-50.0, 0.0))));
+        assert!(model.is_dragging());
+        assert!(model.is_click_locked());
+        assert!(model.captures_pointer());
+        assert_eq!(
+            model.drain_events(),
+            vec![DragLifecycleEvent::Started {
+                node: NodeId::from("knob"),
+                before: Switch::Off,
+            }]
+        );
+
+        // Unheld pointer movement updates preview; drop_drag commits and holds capture for release frame.
+        model.drive(ray_at(Vec2::new(40.0, 0.0)));
+        assert_eq!(model.preview_drop_state(), Some(&Switch::On));
+        model.drop_drag();
+        assert!(!model.is_dragging());
+        assert!(!model.is_click_locked());
+        assert!(model.captures_pointer());
+        assert_eq!(*model.state(), Switch::On);
+        assert_eq!(
+            model.drain_events(),
+            vec![DragLifecycleEvent::Committed {
+                node: NodeId::from("knob"),
+                before: Switch::Off,
+                after: Switch::On,
+                chained: false,
+            }]
+        );
+
+        model.clear_pointer_capture();
+        assert!(!model.captures_pointer());
     }
 }
