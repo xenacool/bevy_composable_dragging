@@ -205,6 +205,9 @@ pub struct ViewNode<S> {
     /// The space a drag of this node happens in. `None` uses the default space of the scene
     /// (see `DragPlane`).
     pub drag_space: Option<DragSpace>,
+    /// Whether clicking without holding locks a drag on this node until the next click. `None`
+    /// inherits the default of the model or plugin.
+    pub click_lock: Option<bool>,
     /// How the renderer manages material components on this node's entity.
     pub(crate) material: NodeMaterial,
     /// The scene of the app that goes on the entity of the node when the node first appears (see
@@ -238,6 +241,7 @@ impl<S> ViewNode<S> {
             layer: 0,
             drag: None,
             drag_space: None,
+            click_lock: None,
             material: NodeMaterial::Managed,
             scene: None,
         }
@@ -643,6 +647,13 @@ impl<S> ViewNode<S> {
         self
     }
 
+    /// Overrides whether clicking this node without holding locks the drag until the next click.
+    #[must_use]
+    pub fn with_click_lock(mut self, enabled: bool) -> Self {
+        self.click_lock = Some(enabled);
+        self
+    }
+
     /// The same node for another state type. A drag spec of one state type cannot drive another,
     /// so the new node is not draggable.
     fn rebind<U>(&self) -> ViewNode<U> {
@@ -663,6 +674,7 @@ impl<S> ViewNode<S> {
             layer: self.layer,
             drag: None,
             drag_space: self.drag_space,
+            click_lock: self.click_lock,
             material: self.material.clone(),
             scene: None,
         }

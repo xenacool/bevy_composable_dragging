@@ -1,14 +1,18 @@
 //! The Bevy plugin that wires everything together.
 
-use bevy::picking::PickingPlugin;
 use bevy::picking::input::PointerInputPlugin;
 use bevy::picking::mesh_picking::MeshPickingPlugin;
+use bevy::picking::{PickingPlugin, PickingSystems};
 use bevy::prelude::*;
 use bevy::scene::ScenePlugin;
 
 use crate::behavior::ViewFn;
+#[cfg(feature = "gradmesh")]
 use crate::geometry::RenderConfig;
-use crate::input::{DragPlane, on_click, on_drag, on_drag_end, on_drag_start, on_press};
+use crate::input::{
+    DragInputState, DragPlane, clear_frame_capture, drive_click_lock, finish_pointer_input,
+    on_click, on_drag, on_drag_end, on_drag_start, on_press,
+};
 use crate::model::DragModel;
 use crate::render::{NodeEntities, sync_nodes};
 use crate::rendering::Rendering;
@@ -28,6 +32,9 @@ pub struct DraggablePlugin<S> {
     view_fn: ViewFn<S>,
     transition_duration: Option<f32>,
     max_chains: Option<usize>,
+    click_lock: bool,
+    escape_cancel: bool,
+    #[cfg(feature = "gradmesh")]
     render_config: Option<RenderConfig>,
     rendering: Rendering,
 }
@@ -43,6 +50,9 @@ impl<S> DraggablePlugin<S> {
             view_fn: ViewFn::new(view_fn),
             transition_duration: None,
             max_chains: None,
+            click_lock: false,
+            escape_cancel: true,
+            #[cfg(feature = "gradmesh")]
             render_config: None,
             rendering: Rendering::default(),
         }
@@ -69,6 +79,23 @@ impl<S> DraggablePlugin<S> {
     #[must_use]
     pub fn with_max_chains(mut self, max: usize) -> Self {
         self.max_chains = Some(max.max(1));
+        self
+    }
+
+    /// Enables or disables optional-hold (click-lock) dragging by default (click-to-grab → move →
+    /// click-to-drop). Disabled (`false`) by default; individual nodes may override it with
+    /// [`ViewNode::with_click_lock`](crate::ViewNode::with_click_lock).
+    #[must_use]
+    pub fn with_click_lock(mut self, enabled: bool) -> Self {
+        self.click_lock = enabled;
+        self
+    }
+
+    /// Enables or disables cancelling an active drag when `KeyCode::Escape` is pressed. Enabled
+    /// (`true`) by default.
+    #[must_use]
+    pub fn with_escape_cancel(mut self, enabled: bool) -> Self {
+        self.escape_cancel = enabled;
         self
     }
 
@@ -115,6 +142,9 @@ impl<S: Clone + Send + Sync + 'static> Plugin for DraggablePlugin<S> {
         if !app.is_plugin_added::<ScenePlugin>() {
             app.add_plugins(ScenePlugin);
         }
+        if app.get_sub_app(bevy::render::RenderApp).is_none() {
+            app.init_asset::<Mesh>().init_asset::<StandardMaterial>();
+        }
         #[cfg(feature = "gradmesh")]
         if !app.is_plugin_added::<bevy_gradmesh::GradMeshPlugin>() {
             if app.get_sub_app(bevy::render::RenderApp).is_some() {
@@ -124,6 +154,7 @@ impl<S: Clone + Send + Sync + 'static> Plugin for DraggablePlugin<S> {
             }
         }
         let mut model = DragModel::from_view_fn(self.initial.clone(), self.view_fn.clone());
+        model.set_click_lock(self.click_lock);
         if let Some(seconds) = self.transition_duration {
             model.set_transition_duration(seconds);
         }
@@ -137,6 +168,7 @@ impl<S: Clone + Send + Sync + 'static> Plugin for DraggablePlugin<S> {
             app.init_resource::<RenderConfig>();
         }
         app.insert_resource(model)
+            .insert_resource(DragInputState::<S>::new(self.escape_cancel))
             .insert_resource(self.rendering)
             .init_resource::<DragPlane>()
             .init_resource::<ShapeMeshes>()
@@ -146,6 +178,16 @@ impl<S: Clone + Send + Sync + 'static> Plugin for DraggablePlugin<S> {
             .add_observer(on_drag_start::<S>)
             .add_observer(on_drag::<S>)
             .add_observer(on_drag_end::<S>)
-            .add_systems(Update, (advance_transitions::<S>, sync_nodes::<S>).chain());
+            .add_systems(
+                PreUpdate,
+                (
+                    drive_click_lock::<S>.before(PickingSystems::Hover),
+                    finish_pointer_input::<S>
+                        .after(PickingSystems::Hover)
+                        .after(bevy::input::InputSystems),
+                ),
+            )
+            .add_systems(Update, (advance_transitions::<S>, sync_nodes::<S>).chain())
+            .add_systems(Last, clear_frame_capture::<S>);
     }
 }
