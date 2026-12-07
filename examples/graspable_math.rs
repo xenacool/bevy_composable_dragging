@@ -322,13 +322,17 @@ fn term_merges(eq: &Equation, side: usize, index: usize) -> Vec<(usize, Equation
             let (number, rest) = combined(&eq.graph, terms[index], terms[at])?;
             let merged = eq.edited(|graph, sides| {
                 let mut kept = terms.clone();
-                match from_coefficient(graph, number, rest) {
-                    Some(sum) => kept[at] = sum,
+                let remove_index = match from_coefficient(graph, number, rest) {
+                    Some(sum) => {
+                        kept[at] = sum;
+                        index
+                    }
                     None => {
                         kept.remove(at);
+                        if at < index { index - 1 } else { index }
                     }
-                }
-                sides[side] = graph.intern(Expr::Sum(without(&kept, index)));
+                };
+                sides[side] = graph.intern(Expr::Sum(without(&kept, remove_index)));
             });
             Some((at, merged))
         })
@@ -1177,5 +1181,23 @@ mod tests {
                 t
             );
         });
+    }
+
+    #[test]
+    fn cancelling_like_terms_when_target_precedes_dragged_term() {
+        let eq = initial();
+        let left = eq.terms(0);
+        let right = eq.terms(1);
+        let (pos_2x, four, neg_2x) = (left[0], left[1], right[1]);
+
+        // 2-term sum: `2x-2x=12-2x`, dragging `-2x` (index 1) onto `2x` (index 0)
+        let two_term = eq.edited(|g, s| s[0] = g.intern(Expr::Sum(vec![pos_2x, neg_2x])));
+        let cancelled = pick(merged(term_merges(&two_term, 0, 1)), "0=12-2x");
+        assert_eq!(show(&cancelled), "0=12-2x");
+
+        // 3-term sum: `2x-2x+4=12-2x`, dragging `-2x` (index 1) onto `2x` (index 0)
+        let three_term = eq.edited(|g, s| s[0] = g.intern(Expr::Sum(vec![pos_2x, neg_2x, four])));
+        let kept_four = pick(merged(term_merges(&three_term, 0, 1)), "4=12-2x");
+        assert_eq!(show(&kept_four), "4=12-2x");
     }
 }

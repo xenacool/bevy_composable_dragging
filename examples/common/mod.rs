@@ -35,6 +35,8 @@ pub fn default_plugins(title: &str) -> impl PluginGroup {
                 title: format!("bevy_composable_dragging: {title}"),
                 #[cfg(not(target_arch = "wasm32"))]
                 resolution: (1280, 720).into(),
+                #[cfg(target_arch = "wasm32")]
+                fit_canvas_to_parent: true,
                 ..default()
             }),
             ..default()
