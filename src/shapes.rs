@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use bevy::camera::primitives::{Aabb, MeshAabb};
 use bevy::color::LinearRgba;
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
@@ -152,16 +153,26 @@ impl Looks<'_> {
     }
 
     /// Gives the entity the mesh of `geometry`, as `Mesh2d` or `Mesh3d` depending on the
-    /// rendering `mode`, replacing the other kind.
+    /// rendering `mode`, replacing the other kind and immediately updating its [`Aabb`] so
+    /// frustum culling and mesh picking never retain stale bounds.
     pub(crate) fn apply_mesh(
         &mut self,
         entity: &mut EntityCommands,
         geometry: &Geometry,
         mode: Rendering,
     ) {
-        let handle = self.shapes.get(geometry, is_flat(mode), &mut self.meshes);
+        let flat = is_flat(mode);
+        let handle = self.shapes.get(geometry, flat, &mut self.meshes);
+        match self.meshes.get(&handle).and_then(MeshAabb::get_aabb) {
+            Some(aabb) => {
+                entity.insert(aabb);
+            }
+            None => {
+                entity.remove::<Aabb>();
+            }
+        }
         #[cfg(feature = "gradmesh")]
-        if is_flat(mode) {
+        if flat {
             entity.insert(Mesh2d(handle)).remove::<Mesh3d>();
             return;
         }
