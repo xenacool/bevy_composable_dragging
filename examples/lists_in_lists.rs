@@ -20,7 +20,7 @@ use bevy_composable_dragging::{DragSpec, DraggablePlugin, View, ViewNode, param}
 
 mod common;
 use common::screenshot::AutoScreenshotPlugin;
-use common::script::ScriptedDragPlugin;
+use common::tour::{self, Tour, TourPlugin};
 
 const TILE: f32 = 0.9;
 const GAP: f32 = 0.15;
@@ -195,25 +195,17 @@ fn item_spec(canvas: &Canvas, id: &str) -> DragSpec<Canvas> {
         ),
     };
     let free_base = base.clone();
-    let free_index = {
-        let mut free = free_base.clone();
-        free.rows.push(Placed {
-            row: row.clone(),
-            x: at.x,
-            y: at.y,
-        });
-        free.rows.len() - 1
-    };
+    let free_row = row.clone();
     let pos_lens = Lens::new(
-        move |c: &Canvas| FreePos {
-            x: c.rows[free_index].x,
-            y: c.rows[free_index].y,
-        },
-        move |c: &Canvas, pos| {
-            let mut c = c.clone();
-            c.rows[free_index].x = pos.x;
-            c.rows[free_index].y = pos.y;
-            c
+        move |_c: &Canvas| FreePos { x: at.x, y: at.y },
+        move |_c: &Canvas, pos| {
+            let mut free = free_base.clone();
+            free.rows.push(Placed {
+                row: free_row.clone(),
+                x: pos.x,
+                y: pos.y,
+            });
+            free
         },
     );
     let free_spec = substate(
@@ -385,14 +377,33 @@ fn initial_canvas() -> Canvas {
     }
 }
 
+fn tour() -> Tour {
+    let at = |x: f32, y: f32| {
+        tour::through_camera::<common::SceneCamera>(move |_| Some(Vec3::new(x, y, 0.0)))
+    };
+    let node = |id: &'static str| tour::node::<Canvas, common::SceneCamera>(id);
+
+    Tour::new()
+        .wait(0.35)
+        // 1. Pull a nested tile out of `row-10` into free space on the canvas.
+        .drag(node("tile-3"), [at(-3.5, -1.5)])
+        .wait(0.45)
+        // 2. Nest the standalone tile into `row-2` (its emptied wrapper row disappears).
+        .drag(node("tile-8"), [node("tile-6")])
+        .wait(0.45)
+        // 3. Drag the nested row `row-10` by its grip out of `row-1` and nest it into `row-2`.
+        .drag(node("row-10-grip"), [node("tile-5")])
+        .wait(0.45)
+        // 4. Move the top-level `row-1` freely across the canvas.
+        .drag(node("row-1-grip"), [at(1.25, 1.75)])
+        .wait(0.5)
+}
+
 /// Run this example. Called by the WASM runner.
 pub fn run(app: &mut App) {
     app.add_plugins(common::default_plugins("lists_in_lists"))
         .add_plugins(DraggablePlugin::new(initial_canvas(), view))
-        .add_plugins(ScriptedDragPlugin::straight(
-            Vec2::new(-4.2, 1.5),
-            Vec2::new(-1.7, 1.45),
-        ))
+        .add_plugins(TourPlugin::new(tour))
         .add_plugins(
             AutoScreenshotPlugin::new("screenshot_lists_in_lists.gif")
                 .with_title("lists_in_lists")
@@ -508,5 +519,26 @@ mod tests {
         let inner = row_size(&row_of(&canvas, "row-10").unwrap());
         assert!(outer.x > inner.x + 2.0 * TILE);
         assert!(outer.y > inner.y);
+    }
+
+    #[test]
+    fn dragging_nested_tile_nested_row_and_top_row_to_free_space_does_not_panic() {
+        use bevy_composable_dragging::DragModel;
+
+        for (node_id, expected_rows) in [("tile-3", 4), ("row-10", 4), ("row-1", 3)] {
+            let mut model = DragModel::new(initial_canvas(), view);
+            model.set_transition_duration(0.0);
+            let start = model.view().world_position(node_id).unwrap();
+            assert!(model.begin_drag(node_id, start), "begin_drag {node_id}");
+            // Drag far away from all existing rows so `when_far` enters `free_spec`.
+            assert!(model.update_drag(Vec3::new(8.0, 5.0, 0.0)));
+            let (_, after) = model.commit_drag().expect("commit_drag");
+            assert_eq!(after.rows.len(), expected_rows, "{node_id}");
+            let dropped = model.view().world_position(node_id).unwrap();
+            assert!(
+                dropped.x > 4.0 && dropped.y > 2.0,
+                "{node_id} should settle near free drop target: {dropped}"
+            );
+        }
     }
 }
