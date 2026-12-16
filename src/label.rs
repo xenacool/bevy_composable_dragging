@@ -110,6 +110,9 @@ pub struct Label {
     pub font_size: f32,
     /// The render layer of the label.
     pub layer: usize,
+    /// Optional viewport edge margin (in logical pixels) to clamp the projected label inside the
+    /// scene camera viewport. `None` leaves off-screen labels unclamped.
+    pub clamp_margin: Option<Vec2>,
 }
 
 impl Label {
@@ -125,6 +128,7 @@ impl Label {
             color: Color::WHITE,
             font_size: DEFAULT_LABEL_SIZE,
             layer: 0,
+            clamp_margin: None,
         }
     }
 
@@ -140,6 +144,7 @@ impl Label {
             color: Color::WHITE,
             font_size: DEFAULT_LABEL_SIZE,
             layer: 0,
+            clamp_margin: None,
         }
     }
 
@@ -168,6 +173,14 @@ impl Label {
     #[must_use]
     pub fn on_layer(mut self, layer: usize) -> Self {
         self.layer = layer;
+        self
+    }
+
+    /// Clamps the projected label pixel to stay at least `margin` logical pixels inside the scene
+    /// camera's viewport edges.
+    #[must_use]
+    pub fn clamped(mut self, margin: Vec2) -> Self {
+        self.clamp_margin = Some(margin.max(Vec2::ZERO));
         self
     }
 }
@@ -222,6 +235,8 @@ pub struct LabelsResource<S> {
     /// The render layer of the labels and of the camera that draws them. No scene camera may
     /// render it, or the text would be drawn a second time at the wrong size.
     pub layer: usize,
+    /// The render layer of the scene camera used to project labels into screen space. Default is `0`.
+    pub scene_layer: usize,
     /// The depth of labels along the camera view direction. Positive values place labels in front
     /// of the scene; negative values behind. Default is 1.0.
     pub depth: f32,
@@ -240,10 +255,18 @@ impl<S> LabelsResource<S> {
         Self {
             labels_fn: Box::new(labels_fn),
             layer,
+            scene_layer: 0,
             depth: DEFAULT_LABEL_DEPTH,
             camera_order: DEFAULT_LABEL_CAMERA_ORDER,
             _marker: PhantomData,
         }
+    }
+
+    /// Sets the render layer of the scene camera to project labels through (`0` by default).
+    #[must_use]
+    pub fn with_scene_layer(mut self, layer: usize) -> Self {
+        self.scene_layer = layer;
+        self
     }
 
     /// Sets the depth of labels along the camera view direction.
@@ -281,15 +304,17 @@ impl SceneView {
 }
 
 /// Finds the camera that draws the scene: the active one with the highest order that renders
-/// layer 0.
+/// `scene_layer`.
 fn find_scene_view(
     cameras: &SceneCameras,
     windows: &Query<&Window, With<PrimaryWindow>>,
+    scene_layer: usize,
 ) -> Option<SceneView> {
+    let target_layer = RenderLayers::layer(scene_layer);
     let (camera, projection, transform, _) = cameras
         .iter()
         .filter(|(camera, _, _, layers)| {
-            camera.is_active && layers.is_none_or(|l| l.intersects(&RenderLayers::layer(0)))
+            camera.is_active && layers.map_or(scene_layer == 0, |l| l.intersects(&target_layer))
         })
         .max_by_key(|(camera, _, _, _)| camera.order)?;
     let viewport = camera
@@ -316,7 +341,14 @@ fn label_world_position(worlds: &HashMap<&str, Transform>, label: &Label) -> Opt
 
 /// The pixel a label is drawn at, or `None` when it cannot be seen.
 fn label_pixel(world: Option<Vec3>, label: &Label, scene: Option<&SceneView>) -> Option<Vec2> {
-    Some(scene?.project(world?)? + label.offset)
+    let scene = scene?;
+    let mut pixel = scene.project(world?)? + label.offset;
+    if let Some(margin) = label.clamp_margin {
+        let half = scene.viewport * 0.5;
+        let limit = (half - margin.max(Vec2::ZERO)).max(Vec2::ZERO);
+        pixel = pixel.clamp(-limit, limit);
+    }
+    Some(pixel)
 }
 
 /// What the sync system remembers from one frame to the next, so that a frame in which neither
@@ -370,16 +402,14 @@ fn sync_labels_system<S: Clone + Send + Sync + 'static>(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut cache: Local<LabelCache>,
 ) {
-    let scene = find_scene_view(&cameras, &windows);
+    let scene = find_scene_view(&cameras, &windows, labels_res.scene_layer);
     let rebuilt = model.is_changed() || labels_res.is_changed();
     if !rebuilt && scene == cache.scene && existing.iter().len() == cache.index.len() {
         return;
     }
     if rebuilt {
-        cache.rebuild(
-            (labels_res.labels_fn)(model.state(), model.view()),
-            model.view(),
-        );
+        let state = model.preview_drop_state().unwrap_or_else(|| model.state());
+        cache.rebuild((labels_res.labels_fn)(state, model.view()), model.view());
     }
     cache.scene = scene;
 
@@ -448,6 +478,7 @@ fn sync_labels_system<S: Clone + Send + Sync + 'static>(
             RenderLayers::layer(label.layer.max(layer)),
             Transform::from_translation(translation),
             visibility,
+            Pickable::IGNORE,
         ));
     }
 }
@@ -954,5 +985,145 @@ mod tests {
         );
         // The camera at z = 10 looks down -Z, so a node at z = 20 is behind it.
         assert_eq!(the_label(&mut app).1, Visibility::Hidden);
+    }
+
+    #[test]
+    fn label_uses_configured_scene_layer_and_sets_pickable_ignore() {
+        let mut app = App::new();
+        app.add_plugins((
+            WindowPlugin {
+                primary_window: Some(Window {
+                    resolution: (1280, 720).into(),
+                    ..default()
+                }),
+                ..default()
+            },
+            TransformPlugin,
+        ));
+        app.add_systems(Startup, |mut commands: Commands| {
+            // Layer 0 camera offset far away (higher order) — must NOT be chosen when scene_layer == 5.
+            commands.spawn((
+                Camera3d::default(),
+                Camera {
+                    order: 10,
+                    ..default()
+                },
+                fit_8_units(),
+                Transform::from_xyz(50.0, 0.0, 10.0),
+            ));
+            // Target scene camera on layer 5.
+            commands.spawn((
+                Camera3d::default(),
+                RenderLayers::layer(5),
+                Camera {
+                    order: 1,
+                    clear_color: ClearColorConfig::None,
+                    ..default()
+                },
+                fit_8_units(),
+                Transform::from_xyz(0.0, 0.0, 10.0),
+            ));
+        });
+        app.insert_resource(DragModel::new(demo(0), view_at))
+            .insert_resource(LabelsResource::<Demo>::new(one_label, 3).with_scene_layer(5))
+            .add_plugins(LabelPlugin::<Demo>::default());
+        app.update();
+        app.update();
+
+        let (translation, visibility) = the_label(&mut app);
+        assert_ne!(visibility, Visibility::Hidden);
+        assert_pixel(translation, Vec2::new(-360.0, 180.0));
+
+        // Verify spawned label carries `Pickable::IGNORE`.
+        let mut query = app.world_mut().query::<(&LabelMarker, &Pickable)>();
+        let pickables: Vec<_> = query.iter(app.world()).collect();
+        assert_eq!(pickables.len(), 1);
+        assert_eq!(*pickables[0].1, Pickable::IGNORE);
+    }
+
+    #[test]
+    fn label_text_updates_live_from_preview_drop_state_during_drag() {
+        use crate::ops::between;
+
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Mode {
+            Left,
+            Right,
+        }
+
+        let view = |mode: &Mode| {
+            let x = match mode {
+                Mode::Left => -2.0,
+                Mode::Right => 2.0,
+            };
+            View::new().with(
+                ViewNode::rectangle("knob", Vec2::ONE)
+                    .at_xy(Vec2::new(x, 0.0))
+                    .draggable(|| between([Mode::Left, Mode::Right])),
+            )
+        };
+        let labels = |mode: &Mode, _: &View<Mode>| {
+            let text = match mode {
+                Mode::Left => "LEFT",
+                Mode::Right => "RIGHT",
+            };
+            vec![Label::new("mode", text, "knob")]
+        };
+
+        let mut app = App::new();
+        let mut model = DragModel::new(Mode::Left, view);
+        model.set_transition_duration(0.0);
+        app.insert_resource(model)
+            .insert_resource(LabelsResource::<Mode>::new(labels, 3))
+            .add_plugins(LabelPlugin::<Mode>::default());
+        app.update();
+        app.update();
+
+        let read_text = |app: &mut App| -> String {
+            app.world_mut()
+                .query::<(&LabelMarker, &Text2d)>()
+                .single(app.world())
+                .unwrap()
+                .1
+                .0
+                .clone()
+        };
+        assert_eq!(read_text(&mut app), "LEFT");
+
+        // Start drag and move toward Right WITHOUT dropping: state() is still Left, but preview is Right.
+        {
+            let mut model = app.world_mut().resource_mut::<DragModel<Mode>>();
+            assert!(model.begin_drag("knob", Vec3::new(-2.0, 0.0, 0.0)));
+            assert!(model.update_drag(Vec3::new(2.0, 0.0, 0.0)));
+            assert_eq!(*model.state(), Mode::Left);
+            assert_eq!(model.preview_drop_state(), Some(&Mode::Right));
+        }
+        app.update();
+        assert_eq!(read_text(&mut app), "RIGHT");
+
+        // Cancel drag: label reverts to LEFT.
+        app.world_mut()
+            .resource_mut::<DragModel<Mode>>()
+            .cancel_drag();
+        app.update();
+        assert_eq!(read_text(&mut app), "LEFT");
+    }
+
+    #[test]
+    fn clamped_label_stays_within_viewport_margin_and_handles_tiny_viewports() {
+        fn clamped_label(_: &Demo, _: &View<Demo>) -> Vec<Label> {
+            vec![
+                Label::at("edge", "Edge", Vec3::new(100.0, -100.0, 0.0))
+                    .clamped(Vec2::new(40.0, 20.0)),
+            ]
+        }
+
+        let mut app = scene_app((1280, 720), flat_camera, demo(0), view_at, clamped_label);
+        // Half viewport is (640, 360); with margin (40, 20), limit is (600, 340).
+        assert_pixel(the_label(&mut app).0, Vec2::new(600.0, -340.0));
+
+        // Tiny viewport smaller than 2 * margin clamps safely to (0, 0) without panicking.
+        let mut tiny = scene_app((30, 20), flat_camera, demo(0), view_at, clamped_label);
+        assert_pixel(the_label(&mut tiny).0, Vec2::ZERO);
     }
 }

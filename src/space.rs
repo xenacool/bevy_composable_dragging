@@ -97,7 +97,8 @@ impl DragSpace {
                 (distance >= 0.0).then(|| ray.get_point(distance))
             }
             Self::Axis { origin, direction } => {
-                // The nearest points of two skew lines: solve for the parameter along the axis.
+                // The nearest points of two skew lines: reject rays whose closest approach falls
+                // behind the ray origin (`ray_distance < 0`), matching `Plane::resolve`.
                 let along = *direction;
                 let toward = *ray.direction;
                 let offset = origin - ray.origin;
@@ -106,7 +107,13 @@ impl DragSpace {
                 if denominator < PARALLEL_LIMIT * PARALLEL_LIMIT {
                     return None;
                 }
-                let distance = (cosine * toward.dot(offset) - along.dot(offset)) / denominator;
+                let ray_dot = toward.dot(offset);
+                let axis_dot = along.dot(offset);
+                let ray_distance = (ray_dot - cosine * axis_dot) / denominator;
+                if !ray_distance.is_finite() || ray_distance < 0.0 {
+                    return None;
+                }
+                let distance = (cosine * ray_dot - axis_dot) / denominator;
                 Some(origin + along * distance)
             }
             Self::Screen => None,
@@ -365,6 +372,81 @@ mod tests {
         let a = space.from_local(Vec2::new(0.5, 1.0));
         let b = space.from_local(Vec2::new(-2.0, 3.0));
         assert!((space.local(a).distance(space.local(b)) - a.distance(b)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn an_axis_rejects_rays_whose_closest_point_lies_behind_the_origin() {
+        let space = DragSpace::axis(Vec3::ZERO, Dir3::X);
+        // Ray pointing straight away from the axis.
+        let away = Ray3d::new(Vec3::new(4.0, 3.0, 10.0), Dir3::Z);
+        assert!(space.resolve(away).is_none());
+
+        // Diverging horizon ray from a camera above and in front of the axis: skew-line closest
+        // approach is behind the camera (`t_ray < 0`).
+        let diverging = Ray3d::new(
+            Vec3::new(0.0, 1.0, 5.0),
+            Dir3::new(Vec3::new(1.0, 0.2, 0.0)).unwrap(),
+        );
+        assert!(space.resolve(diverging).is_none());
+
+        // Ray starting right on the axis pointing perpendicularly (`t_ray == 0`) still resolves.
+        let on_axis = Ray3d::new(Vec3::new(2.5, 0.0, 0.0), Dir3::Y);
+        let hit = space.resolve(on_axis).expect("t_ray == 0 should resolve");
+        assert!(hit.distance(Vec3::new(2.5, 0.0, 0.0)) < 1e-5);
+    }
+
+    mod props {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn unit_dir() -> impl Strategy<Value = Dir3> {
+            (-10.0_f32..10.0, -10.0_f32..10.0, -10.0_f32..10.0)
+                .prop_filter_map("non-zero direction", |(x, y, z)| {
+                    Dir3::new(Vec3::new(x, y, z)).ok()
+                })
+        }
+
+        fn vec3_range() -> impl Strategy<Value = Vec3> {
+            (-20.0_f32..20.0, -20.0_f32..20.0, -20.0_f32..20.0)
+                .prop_map(|(x, y, z)| Vec3::new(x, y, z))
+        }
+
+        proptest! {
+            #[test]
+            fn axis_resolve_only_accepts_forward_rays_and_lands_on_the_axis(
+                axis_origin in vec3_range(),
+                axis_dir in unit_dir(),
+                ray_origin in vec3_range(),
+                ray_dir in unit_dir(),
+            ) {
+                let space = DragSpace::axis(axis_origin, axis_dir);
+                let ray = Ray3d::new(ray_origin, ray_dir);
+                let offset = axis_origin - ray_origin;
+                let cosine = axis_dir.dot(*ray_dir);
+                let denom = 1.0 - cosine * cosine;
+                let resolved = space.resolve(ray);
+                if denom < PARALLEL_LIMIT * PARALLEL_LIMIT {
+                    prop_assert!(resolved.is_none());
+                } else {
+                    let ray_dot = ray_dir.dot(offset);
+                    let axis_dot = axis_dir.dot(offset);
+                    let t_ray = (ray_dot - cosine * axis_dot) / denom;
+                    if t_ray < 0.0 {
+                        prop_assert!(resolved.is_none());
+                    } else {
+                        let p = resolved.expect("forward non-parallel ray must resolve");
+                        prop_assert!(p.is_finite());
+                        // Point must lie on the axis line.
+                        let perp = (p - axis_origin).cross(*axis_dir).length();
+                        prop_assert!(perp < 1e-3 * (1.0 + p.length()), "off-axis: {perp}");
+                        // Closest point on the ray to `p` has non-negative parameter.
+                        let t_check = (p - ray_origin).dot(*ray_dir);
+                        prop_assert!(t_check >= -1e-2 * (1.0 + p.length()), "behind ray: {t_check}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

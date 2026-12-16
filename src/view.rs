@@ -195,6 +195,10 @@ pub struct ViewNode<S> {
     /// Whether the pointer can hit the node. A node that it cannot hit never takes a press and
     /// never covers the nodes behind it, so decorations such as labels let presses through.
     pub pickable: bool,
+    /// Whether the node (and its descendants) is visible. Setting this to `false` hides the
+    /// entity via `Visibility::Hidden` without despawning it or losing `with_scene` state, and
+    /// excludes it from [`View::hit_test_in`] and [`View::world_bounds`].
+    pub visible: bool,
     /// How the node is drawn, or `None` for the default of the plugin (see [`Rendering`]).
     pub rendering: Option<Rendering>,
     /// The render layer of the node. A camera only draws, and a press from it only picks, the
@@ -237,6 +241,7 @@ impl<S> ViewNode<S> {
             overshoot: 0.0,
             casts_shadow: true,
             pickable: true,
+            visible: true,
             rendering: None,
             layer: 0,
             drag: None,
@@ -559,6 +564,14 @@ impl<S> ViewNode<S> {
         self
     }
 
+    /// Sets whether the node is visible. Hiding a node with `visible(false)` sets
+    /// `Visibility::Hidden` without despawning its entity or discarding `with_scene` components.
+    #[must_use]
+    pub fn visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+
     /// Sets the opacity of the node, clamped to `0.0..=1.0`.
     #[must_use]
     pub fn with_opacity(mut self, opacity: f32) -> Self {
@@ -670,6 +683,7 @@ impl<S> ViewNode<S> {
             overshoot: self.overshoot,
             casts_shadow: self.casts_shadow,
             pickable: self.pickable,
+            visible: self.visible,
             rendering: self.rendering,
             layer: self.layer,
             drag: None,
@@ -827,12 +841,13 @@ impl<S> View<S> {
     #[must_use]
     pub fn hit_test_in(&self, ray: Ray3d, visible: impl Fn(usize) -> bool) -> Option<Hit> {
         let worlds = self.world_transforms();
+        let visibilities = self.effective_visibilities();
         let mut best: Option<Hit> = None;
-        for node in self
-            .nodes
-            .iter()
-            .filter(|node| node.pickable && (visible(node.layer) || node.layer == GIZMO_LAYER))
-        {
+        for node in self.nodes.iter().filter(|node| {
+            node.pickable
+                && visibilities.get(node.id.as_ref()).copied().unwrap_or(true)
+                && (visible(node.layer) || node.layer == GIZMO_LAYER)
+        }) {
             let Some(world) = worlds.get(node.id.as_ref()) else {
                 continue;
             };
@@ -875,6 +890,84 @@ impl<S> View<S> {
             current = self.get(current.parent.as_deref()?)?;
         }
         None
+    }
+
+    /// Whether each node is visible after inheriting `visible == false` from any ancestor.
+    #[must_use]
+    pub(crate) fn effective_visibilities(&self) -> HashMap<&str, bool> {
+        let index: HashMap<&str, &ViewNode<S>> = self
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_ref(), node))
+            .collect();
+        self.nodes
+            .iter()
+            .map(|node| {
+                let mut visible = node.visible;
+                let mut current = node;
+                for _ in 0..self.nodes.len() {
+                    if !visible {
+                        break;
+                    }
+                    let Some(parent) = current
+                        .parent
+                        .as_deref()
+                        .and_then(|parent| index.get(parent))
+                    else {
+                        break;
+                    };
+                    visible &= parent.visible;
+                    current = parent;
+                }
+                (node.id.as_ref(), visible)
+            })
+            .collect()
+    }
+
+    /// World-space axis-aligned bounding box `(min, max)` covering all visible nodes with finite
+    /// transforms and geometry bounds, accounting for parent hierarchies, rotations, and scales.
+    ///
+    /// Returns `None` when the view contains no visible finite nodes.
+    #[must_use]
+    pub fn world_bounds(&self) -> Option<(Vec3, Vec3)> {
+        let worlds = self.world_transforms();
+        let visibilities = self.effective_visibilities();
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        let mut any = false;
+        for node in &self.nodes {
+            if !visibilities.get(node.id.as_ref()).copied().unwrap_or(true) {
+                continue;
+            }
+            let Some(world) = worlds.get(node.id.as_ref()) else {
+                continue;
+            };
+            if !world.translation.is_finite()
+                || !world.scale.is_finite()
+                || !world.rotation.is_finite()
+            {
+                continue;
+            }
+            let bounds = node.geometry.bounds();
+            if !bounds.center.is_finite() || !bounds.half_extents.is_finite() {
+                continue;
+            }
+            let h = bounds.half_extents;
+            for sx in [-1.0_f32, 1.0] {
+                for sy in [-1.0_f32, 1.0] {
+                    for sz in [-1.0_f32, 1.0] {
+                        let corner = bounds.center + Vec3::new(sx * h.x, sy * h.y, sz * h.z);
+                        let p = world.transform_point(corner);
+                        if p.is_finite() {
+                            min = min.min(p);
+                            max = max.max(p);
+                            any = true;
+                        }
+                    }
+                }
+            }
+        }
+        any.then_some((min, max))
     }
 
     /// The opacity of every node multiplied by the opacities of its ancestors, as in SVG.
@@ -1358,5 +1451,125 @@ mod tests {
         );
         let side = Ray3d::new(Vec3::new(-10.0, 0.0, 0.0), Dir3::X);
         assert!((tilted.hit_test(side).unwrap().distance - 9.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn hidden_nodes_and_their_children_are_excluded_from_hit_test_and_world_bounds() {
+        let view: TestView = View::new()
+            .with(ViewNode::rectangle("visible", Vec2::new(2.0, 4.0)).at_xy(Vec2::new(1.0, 2.0)))
+            .with(
+                ViewNode::rectangle("hidden_parent", Vec2::new(10.0, 10.0))
+                    .at_xy(Vec2::new(100.0, 0.0))
+                    .visible(false),
+            )
+            .with(
+                ViewNode::rectangle("hidden_child", Vec2::new(2.0, 2.0))
+                    .with_parent("hidden_parent")
+                    .at_xy(Vec2::new(50.0, 0.0)),
+            );
+
+        assert!(view.hit_test(down_at(100.0, 0.0)).is_none());
+        assert!(view.hit_test(down_at(150.0, 0.0)).is_none());
+        assert_eq!(view.hit_test(down_at(1.0, 2.0)).unwrap().id, "visible");
+
+        let hz = Geometry::Rectangle.bounds().half_extents.z;
+        let (min, max) = view.world_bounds().expect("visible node has bounds");
+        assert!(min.distance(Vec3::new(0.0, 0.0, -hz)) < 1e-4, "{min}");
+        assert!(max.distance(Vec3::new(2.0, 4.0, hz)) < 1e-4, "{max}");
+
+        // Empty or all-hidden views return None.
+        let none_view: TestView = View::new().with(ViewNode::rectangle("h", Vec2::ONE).visible(false));
+        assert!(none_view.world_bounds().is_none());
+        assert!(TestView::new().world_bounds().is_none());
+
+        // Non-finite transforms are skipped safely without poisoning bounds.
+        let mixed: TestView = View::new()
+            .with(ViewNode::rectangle("good", Vec2::splat(2.0)).at_xy(Vec2::new(3.0, -1.0)))
+            .with(ViewNode::rectangle("nan", Vec2::ONE).at(Vec3::NAN));
+        let (min, max) = mixed.world_bounds().unwrap();
+        assert!(min.distance(Vec3::new(2.0, -2.0, -hz)) < 1e-4);
+        assert!(max.distance(Vec3::new(4.0, 0.0, hz)) < 1e-4);
+    }
+
+    #[test]
+    fn world_bounds_accounts_for_parent_hierarchy_rotation_and_scale() {
+        let view: TestView = View::new()
+            .with(
+                ViewNode::rectangle("parent", Vec2::splat(2.0))
+                    .at(Vec3::new(5.0, 0.0, 0.0))
+                    .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
+            )
+            .with(
+                // Local (2, 0) rotated 90 deg around parent (scale 2) lands at (5, 4).
+                ViewNode::rectangle("child", Vec2::splat(1.0))
+                    .with_parent("parent")
+                    .at(Vec3::new(2.0, 0.0, 0.0)),
+            );
+        let hz = Geometry::Rectangle.bounds().half_extents.z;
+        let (min, max) = view.world_bounds().unwrap();
+        // Parent occupies x in [4, 6], y in [-1, 1]; child scaled by parent (2x2) at (5, 4) occupies x in [4, 6], y in [3, 5].
+        assert!(min.distance(Vec3::new(4.0, -1.0, -hz)) < 1e-4, "{min}");
+        assert!(max.distance(Vec3::new(6.0, 5.0, hz)) < 1e-4, "{max}");
+    }
+
+    mod bounds_props {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn world_bounds_contains_all_transformed_corners_of_visible_nodes(
+                tx in -20.0_f32..20.0,
+                ty in -20.0_f32..20.0,
+                tz in -20.0_f32..20.0,
+                rx in -std::f32::consts::PI..std::f32::consts::PI,
+                ry in -std::f32::consts::PI..std::f32::consts::PI,
+                rz in -std::f32::consts::PI..std::f32::consts::PI,
+                sx in 0.1_f32..5.0,
+                sy in 0.1_f32..5.0,
+                sz in 0.1_f32..5.0,
+                cx in -10.0_f32..10.0,
+                cy in -10.0_f32..10.0,
+                visible_child in any::<bool>(),
+            ) {
+                let parent_t = Transform {
+                    translation: Vec3::new(tx, ty, tz),
+                    rotation: Quat::from_euler(bevy::math::EulerRot::XYZ, rx, ry, rz),
+                    scale: Vec3::new(sx, sy, sz),
+                };
+                let child_t = Transform::from_translation(Vec3::new(cx, cy, 0.0));
+                let mut parent = ViewNode::<()>::rectangle("p", Vec2::ONE);
+                parent.transform = parent_t;
+                let mut child = ViewNode::<()>::rectangle("c", Vec2::ONE)
+                    .with_parent("p")
+                    .visible(visible_child);
+                child.transform = child_t;
+
+                let view: TestView = View::new().with(parent).with(child);
+                let (min, max) = view.world_bounds().expect("parent is visible");
+                prop_assert!(min.cmple(max + Vec3::splat(1e-4)).all());
+
+                let worlds = view.world_transforms();
+                for node in view.nodes() {
+                    if !node.visible {
+                        continue;
+                    }
+                    let world = worlds[node.id.as_ref()];
+                    let b = node.geometry.bounds();
+                    for ix in [-1.0_f32, 1.0] {
+                        for iy in [-1.0_f32, 1.0] {
+                            for iz in [-1.0_f32, 1.0] {
+                                let p = world.transform_point(
+                                    b.center + Vec3::new(ix * b.half_extents.x, iy * b.half_extents.y, iz * b.half_extents.z)
+                                );
+                                prop_assert!(p.cmpge(min - Vec3::splat(1e-3)).all(), "{p} < {min}");
+                                prop_assert!(p.cmple(max + Vec3::splat(1e-3)).all(), "{p} > {max}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

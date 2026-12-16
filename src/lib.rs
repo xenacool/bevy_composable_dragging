@@ -64,7 +64,9 @@ pub use lerp::{blend_views, lerp_transform, lerp_views};
 pub use model::{DragLifecycleEvent, DragModel};
 pub use param::Param;
 #[cfg(feature = "pbr")]
-pub use plugin::DraggablePlugin;
+pub use plugin::{DraggableActive, DraggablePlugin};
+#[cfg(feature = "pbr")]
+pub use render::{DragNode, NodeEntities};
 pub use rendering::Rendering;
 #[cfg(feature = "gradmesh")]
 pub use sdf::SdfShape;

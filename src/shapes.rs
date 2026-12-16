@@ -1,6 +1,9 @@
 //! Meshes and materials for the shape keys.
 
 use std::collections::HashMap;
+use std::hash::Hash;
+#[cfg(feature = "gradmesh")]
+use std::hash::Hasher;
 
 use bevy::camera::primitives::{Aabb, MeshAabb};
 use bevy::color::LinearRgba;
@@ -75,6 +78,204 @@ impl ShapeMeshes {
     }
 }
 
+fn canonical_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+fn color_key(color: LinearRgba) -> [u32; 4] {
+    [
+        canonical_bits(color.red),
+        canonical_bits(color.green),
+        canonical_bits(color.blue),
+        canonical_bits(color.alpha),
+    ]
+}
+
+#[cfg(feature = "gradmesh")]
+fn vec4_bits(v: Vec4) -> [u32; 4] {
+    [
+        canonical_bits(v.x),
+        canonical_bits(v.y),
+        canonical_bits(v.z),
+        canonical_bits(v.w),
+    ]
+}
+
+#[cfg(feature = "gradmesh")]
+fn sdf_key(material: &SdfMaterial2d) -> [[u32; 4]; 6] {
+    let u = &material.uniform;
+    [
+        vec4_bits(u.color),
+        vec4_bits(u.secondary_color),
+        vec4_bits(u.shape),
+        vec4_bits(u.size),
+        vec4_bits(u.gradient),
+        vec4_bits(u.dash),
+    ]
+}
+
+#[cfg(feature = "gradmesh")]
+fn style_2d_bucket_hash(style: &Style) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    style.blend_mode.hash(&mut h);
+    std::mem::discriminant(&style.color_mode).hash(&mut h);
+    let mut hash_color = |c: Color| {
+        let s = c.to_srgba();
+        for v in [s.red, s.green, s.blue, s.alpha] {
+            canonical_bits(v).hash(&mut h);
+        }
+    };
+    hash_color(style.color);
+    hash_color(style.secondary_color.unwrap_or(Color::NONE));
+    for v in [style.direction.x, style.direction.y, style.direction.z] {
+        canonical_bits(v).hash(&mut h);
+    }
+    style.space.hash(&mut h);
+    std::mem::discriminant(&style.shape_type).hash(&mut h);
+    if let Some(d) = &style.dash {
+        std::mem::discriminant(&d.style).hash(&mut h);
+        d.count.hash(&mut h);
+        for v in [d.spacing, d.offset] {
+            canonical_bits(v).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Weak-`AssetId` cache for engine-managed materials that are not already pooled by
+/// `GradMeshMaterialPool` (`StandardMaterial`, `ColorMaterial`, `GradMeshMaterial2d`, and
+/// `SdfMaterial2d`).
+///
+/// Entities hold the only strong handles, so unused materials are still automatically freed by
+/// Bevy and dead ids are pruned as caches grow.
+#[derive(Resource, Default)]
+pub(crate) struct MaterialCache {
+    flat_3d: HashMap<[u32; 4], AssetId<StandardMaterial>>,
+    flat_3d_prune_at: usize,
+    #[cfg(feature = "gradmesh")]
+    flat_2d: HashMap<[u32; 4], AssetId<ColorMaterial>>,
+    #[cfg(feature = "gradmesh")]
+    flat_2d_prune_at: usize,
+    #[cfg(feature = "gradmesh")]
+    gradient_2d: HashMap<u64, Vec<(Style, AssetId<GradMeshMaterial2d>)>>,
+    #[cfg(feature = "gradmesh")]
+    gradient_2d_prune_at: usize,
+    #[cfg(feature = "gradmesh")]
+    sdf_2d: HashMap<[[u32; 4]; 6], AssetId<SdfMaterial2d>>,
+    #[cfg(feature = "gradmesh")]
+    sdf_2d_prune_at: usize,
+}
+
+impl MaterialCache {
+    fn get_or_insert<K: Eq + Hash, A: Asset>(
+        cache: &mut HashMap<K, AssetId<A>>,
+        prune_at: &mut usize,
+        key: K,
+        assets: &mut Assets<A>,
+        build: impl FnOnce() -> A,
+    ) -> Handle<A> {
+        if let Some(handle) = cache
+            .get(&key)
+            .and_then(|id| assets.get_strong_handle(*id))
+        {
+            return handle;
+        }
+        let handle = assets.add(build());
+        cache.insert(key, handle.id());
+        if cache.len() >= (*prune_at).max(64) {
+            cache.retain(|_, id| assets.contains(*id));
+            *prune_at = cache.len() * 2;
+        }
+        handle
+    }
+
+    pub(crate) fn flat_3d(
+        &mut self,
+        color: LinearRgba,
+        assets: &mut Assets<StandardMaterial>,
+    ) -> Handle<StandardMaterial> {
+        Self::get_or_insert(
+            &mut self.flat_3d,
+            &mut self.flat_3d_prune_at,
+            color_key(color),
+            assets,
+            || flat_material(color),
+        )
+    }
+
+    #[cfg(feature = "gradmesh")]
+    pub(crate) fn flat_2d(
+        &mut self,
+        color: LinearRgba,
+        assets: &mut Assets<ColorMaterial>,
+    ) -> Handle<ColorMaterial> {
+        Self::get_or_insert(
+            &mut self.flat_2d,
+            &mut self.flat_2d_prune_at,
+            color_key(color),
+            assets,
+            || ColorMaterial {
+                color: color.into(),
+                alpha_mode: if color.alpha < 1.0 {
+                    AlphaMode2d::Blend
+                } else {
+                    AlphaMode2d::Opaque
+                },
+                ..default()
+            },
+        )
+    }
+
+    #[cfg(feature = "gradmesh")]
+    pub(crate) fn sdf_2d(
+        &mut self,
+        material: SdfMaterial2d,
+        assets: &mut Assets<SdfMaterial2d>,
+    ) -> Handle<SdfMaterial2d> {
+        let key = sdf_key(&material);
+        Self::get_or_insert(
+            &mut self.sdf_2d,
+            &mut self.sdf_2d_prune_at,
+            key,
+            assets,
+            || material,
+        )
+    }
+
+    #[cfg(feature = "gradmesh")]
+    pub(crate) fn gradient_2d(
+        &mut self,
+        style: &Style,
+        assets: &mut Assets<GradMeshMaterial2d>,
+    ) -> Handle<GradMeshMaterial2d> {
+        let hash = style_2d_bucket_hash(style);
+        let bucket = self.gradient_2d.entry(hash).or_default();
+        bucket.retain(|(_, id)| assets.contains(*id));
+        if let Some(handle) = bucket
+            .iter()
+            .find(|(existing, _)| existing == style)
+            .and_then(|(_, id)| assets.get_strong_handle(*id))
+        {
+            return handle;
+        }
+        let handle = assets.add(style.build_2d());
+        bucket.push((style.clone(), handle.id()));
+        let total: usize = self.gradient_2d.values().map(Vec::len).sum();
+        if total >= self.gradient_2d_prune_at.max(64) {
+            for b in self.gradient_2d.values_mut() {
+                b.retain(|(_, id)| assets.contains(*id));
+            }
+            self.gradient_2d.retain(|_, b| !b.is_empty());
+            self.gradient_2d_prune_at = self.gradient_2d.values().map(Vec::len).sum::<usize>() * 2;
+        }
+        handle
+    }
+}
+
 fn flat_material(color: LinearRgba) -> StandardMaterial {
     StandardMaterial {
         base_color: color.into(),
@@ -120,6 +321,7 @@ fn set_shadow_casting(entity: &mut EntityCommands, casts: bool) {
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct Looks<'w> {
     shapes: ResMut<'w, ShapeMeshes>,
+    materials: ResMut<'w, MaterialCache>,
     meshes: ResMut<'w, Assets<Mesh>>,
     flat: ResMut<'w, Assets<StandardMaterial>>,
     #[cfg(feature = "gradmesh")]
@@ -288,7 +490,8 @@ impl Looks<'_> {
         set_shadow_casting(entity, node.casts_shadow);
         let mut color = node.color;
         color.alpha *= opacity;
-        entity.insert(MeshMaterial3d(self.flat.add(flat_material(color))));
+        let handle = self.materials.flat_3d(color, &mut self.flat);
+        entity.insert(MeshMaterial3d(handle));
         #[cfg(feature = "gradmesh")]
         entity.remove::<MeshMaterial3d<GradMeshMaterial>>();
     }
@@ -309,8 +512,9 @@ impl Looks<'_> {
             let mut material = base.clone();
             material.uniform.color.w *= opacity;
             material.uniform.secondary_color.w *= opacity;
+            let handle = self.materials.sdf_2d(material, sdf);
             entity
-                .insert(MeshMaterial2d(sdf.add(material)))
+                .insert(MeshMaterial2d(handle))
                 .remove::<MeshMaterial2d<ColorMaterial>>()
                 .remove::<MeshMaterial2d<GradMeshMaterial2d>>();
             return;
@@ -329,23 +533,17 @@ impl Looks<'_> {
                 style =
                     style.with_alpha((opacity * config.alpha_steps).round() / config.alpha_steps);
             }
+            let handle = self.materials.gradient_2d(&style, gradient);
             entity
-                .insert(MeshMaterial2d(gradient.add(style.build_2d())))
+                .insert(MeshMaterial2d(handle))
                 .remove::<MeshMaterial2d<ColorMaterial>>()
                 .remove::<MeshMaterial2d<SdfMaterial2d>>();
         } else {
             let mut color = node.color;
             color.alpha *= opacity;
+            let handle = self.materials.flat_2d(color, flat);
             entity
-                .insert(MeshMaterial2d(flat.add(ColorMaterial {
-                    color: color.into(),
-                    alpha_mode: if color.alpha < 1.0 {
-                        AlphaMode2d::Blend
-                    } else {
-                        AlphaMode2d::Opaque
-                    },
-                    ..default()
-                })))
+                .insert(MeshMaterial2d(handle))
                 .remove::<MeshMaterial2d<GradMeshMaterial2d>>()
                 .remove::<MeshMaterial2d<SdfMaterial2d>>();
         }

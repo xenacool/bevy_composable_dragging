@@ -43,5 +43,8 @@ pub use react_to::react_to;
 pub use snap::SnapOptions;
 pub use state::state;
 pub use substate::{Lens, substate};
-pub use value::{Snap, Tracked, across_plane, along_axis, around_axis};
+pub use value::{
+    Snap, Tracked, across_plane, along_axis, around_axis, try_across_plane, try_along_axis,
+    try_around_axis,
+};
 pub use vary::{VaryOptions, vary, vary_constrained, vary_func, vary_with};

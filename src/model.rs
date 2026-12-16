@@ -87,6 +87,26 @@ struct Session<S> {
     blend: Option<Transition<S>>,
 }
 
+/// Per-frame capture and cancellation flags cleared at the end of the frame in `Last`.
+#[derive(Default)]
+struct FrameCapture {
+    pointer: bool,
+    cancelled: bool,
+    escape: bool,
+}
+
+impl FrameCapture {
+    fn any(&self) -> bool {
+        self.pointer || self.cancelled || self.escape
+    }
+
+    fn clear(&mut self) {
+        self.pointer = false;
+        self.cancelled = false;
+        self.escape = false;
+    }
+}
+
 /// The state of a draggable interface, the view that is currently shown, and the drag in
 /// progress, if any.
 ///
@@ -106,8 +126,8 @@ pub struct DragModel<S: Send + Sync + 'static> {
     max_chains: usize,
     /// Default click-lock setting for nodes whose `click_lock` is `None`.
     click_lock: bool,
-    /// Set on the frame a pending press or drag finishes or cancels; cleared in `Last`.
-    captured_this_frame: bool,
+    /// Per-frame pointer/cancel/escape flags; cleared in `Last`.
+    frame_capture: FrameCapture,
     events: Vec<DragLifecycleEvent<S>>,
 }
 
@@ -129,7 +149,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             transition_duration: DEFAULT_DURATION,
             max_chains: DEFAULT_MAX_CHAINS,
             click_lock: false,
-            captured_this_frame: false,
+            frame_capture: FrameCapture::default(),
             events: Vec::new(),
         }
     }
@@ -170,7 +190,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             false
         };
         if had_pending || had_session {
-            self.captured_this_frame = true;
+            self.frame_capture.pointer = true;
         }
         self.transition = None;
         self.shown = self.view_fn.call(&state);
@@ -327,20 +347,110 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     /// never drifts during a drag or on its release frame.
     #[must_use]
     pub fn captures_pointer(&self) -> bool {
-        self.pending.is_some() || self.session.is_some() || self.captured_this_frame
+        self.pending.is_some() || self.session.is_some() || self.frame_capture.pointer
     }
 
-    /// Clears the per-frame release/cancel flag backing [`captures_pointer`](Self::captures_pointer).
+    /// Whether an active drag was cancelled on the current frame (either programmatically via
+    /// [`cancel_drag`](Self::cancel_drag) or via `Escape`). Cleared in `Last` without waking
+    /// change detection.
+    #[must_use]
+    pub fn cancelled_this_frame(&self) -> bool {
+        self.frame_capture.cancelled
+    }
+
+    /// Whether `KeyCode::Escape` was consumed to cancel an active drag on the current frame.
+    ///
+    /// Layered `Escape` handlers in `Update` (e.g., cancel drag → close overlay → clear selection)
+    /// should check this flag and skip handling `Escape` when it returns `true`. Cleared in `Last`
+    /// without waking `DragModel` change detection.
+    #[must_use]
+    pub fn consumed_escape(&self) -> bool {
+        self.frame_capture.escape
+    }
+
+    /// Clears the per-frame release/cancel flags backing [`captures_pointer`](Self::captures_pointer),
+    /// [`cancelled_this_frame`](Self::cancelled_this_frame), and
+    /// [`consumed_escape`](Self::consumed_escape).
     ///
     /// `DraggablePlugin` calls this automatically in `Last` each frame; standalone headless tests
-    /// can call it directly to advance past the release frame.
+    /// can call it directly to advance past the release/cancel frame.
     pub fn clear_pointer_capture(&mut self) {
-        self.captured_this_frame = false;
+        self.frame_capture.clear();
     }
 
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn has_frame_capture(&self) -> bool {
-        self.captured_this_frame
+        self.frame_capture.any()
+    }
+
+    /// The [`DragSpace`] of the active drag session, or `None` when idle.
+    #[must_use]
+    pub fn active_space(&self) -> Option<DragSpace> {
+        self.session.as_ref().map(|session| session.space)
+    }
+
+    /// Updates the [`DragSpace`] of the active drag mid-session (for example, locking a planar
+    /// drag onto an axis when a modifier key is held and releasing back to the plane).
+    ///
+    /// Re-projects `grab_offset` so the dragged target stays continuous at the current pointer
+    /// without jumping or dropping the session, and re-evaluates `last_pointer` if present.
+    ///
+    /// Returns `false` without mutating state when idle, when `space` is [`DragSpace::Screen`]
+    /// (which must be fixed to a plane first), or when the projected point is non-finite.
+    pub fn set_active_space(&mut self, space: DragSpace) -> bool {
+        if matches!(space, DragSpace::Screen) || !space.origin().is_finite() {
+            return false;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        let last_pointer = session.last_pointer;
+        let old_grab_offset = session.grab_offset;
+        let node = session.node.clone();
+
+        if let Some(last) = last_pointer {
+            let old_target = last.point - old_grab_offset;
+            let new_point = space
+                .resolve(last.ray)
+                .unwrap_or_else(|| space.project_point(last.point));
+            if !new_point.is_finite() {
+                return false;
+            }
+            let new_grab_offset = new_point - old_target;
+            if !new_grab_offset.is_finite() {
+                return false;
+            }
+            let session = self.session.as_mut().expect("session checked above");
+            session.space = space;
+            session.grab_offset = new_grab_offset;
+            self.drive_pointer(Pointer {
+                ray: last.ray,
+                point: new_point,
+            });
+            return true;
+        }
+
+        let anchor = self
+            .shown
+            .world_position(&node)
+            .or_else(|| self.view_fn.call(&self.state).world_position(&node));
+        let new_grab_offset = if let Some(anchor) = anchor {
+            let old_point = anchor + old_grab_offset;
+            let projected = space.project_point(old_point);
+            if !projected.is_finite() {
+                return false;
+            }
+            projected - anchor
+        } else {
+            old_grab_offset
+        };
+        if !new_grab_offset.is_finite() {
+            return false;
+        }
+        let session = self.session.as_mut().expect("session checked above");
+        session.space = space;
+        session.grab_offset = new_grab_offset;
+        true
     }
 
     /// The id of the node being dragged.
@@ -404,7 +514,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn cancel_pending(&mut self) -> bool {
         if self.pending.take().is_some() {
-            self.captured_this_frame = true;
+            self.frame_capture.pointer = true;
             true
         } else {
             false
@@ -484,7 +594,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         ) {
             Some(pending.camera)
         } else {
-            self.captured_this_frame = true;
+            self.frame_capture.pointer = true;
             None
         }
     }
@@ -636,7 +746,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             pending.point,
             pending.click_lock,
         ) {
-            self.captured_this_frame = true;
+            self.frame_capture.pointer = true;
             return false;
         }
         self.drive(ray);
@@ -654,7 +764,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     pub fn commit_drag(&mut self) -> Option<(S, S)> {
         let session = self.session.take()?;
         self.pending = None;
-        self.captured_this_frame = true;
+        self.frame_capture.pointer = true;
         let before = session.gesture_start_state;
         let after = session.drop_state;
         self.state = after.clone();
@@ -688,7 +798,8 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         };
         self.pending = None;
         self.transition = None;
-        self.captured_this_frame = true;
+        self.frame_capture.pointer = true;
+        self.frame_capture.cancelled = true;
         let before = session.gesture_start_state;
         self.state = before.clone();
         self.shown = self.view_fn.call(&self.state);
@@ -697,6 +808,17 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             before,
         });
         true
+    }
+
+    /// Cancels the active drag due to an `Escape` press, setting [`consumed_escape`](Self::consumed_escape).
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    pub(crate) fn cancel_drag_from_escape(&mut self) -> bool {
+        if self.cancel_drag() {
+            self.frame_capture.escape = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// Ends the drag by switching to the state the last preview pointed at.
@@ -2211,5 +2333,72 @@ mod tests {
 
         model.clear_pointer_capture();
         assert!(!model.captures_pointer());
+    }
+
+    #[test]
+    fn set_active_space_switches_plane_axis_plane_smoothly_without_jumping() {
+        use crate::ops::across_plane;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        struct Pos(Vec3);
+
+        let view = |pos: &Pos| {
+            View::new().with(
+                ViewNode::rectangle("box", Vec2::ONE)
+                    .at(pos.0)
+                    .in_space(DragSpace::world_plane(0.0))
+                    .draggable(|| across_plane(|p: &Pos, delta| Pos(p.0 + delta)).into()),
+            )
+        };
+
+        let mut model = DragModel::new(Pos(Vec3::ZERO), view);
+        model.set_transition_duration(0.0);
+
+        // Idle set_active_space fails without mutating.
+        assert_eq!(model.active_space(), None);
+        assert!(!model.set_active_space(DragSpace::axis(Vec3::ZERO, Dir3::X)));
+
+        // Start drag with an off-center grab offset of (0.25, 0.5, 0).
+        assert!(model.begin_drag("box", Vec3::new(0.25, 0.5, 0.0)));
+        assert_eq!(model.active_space(), Some(DragSpace::world_plane(0.0)));
+
+        // Screen space is rejected without mutating active space.
+        assert!(!model.set_active_space(DragSpace::Screen));
+        assert_eq!(model.active_space(), Some(DragSpace::world_plane(0.0)));
+
+        // Drag in plane to pointer (3.25, 2.5, 0) -> node lands at (3.0, 2.0, 0).
+        model.drive(Ray3d::new(Vec3::new(3.25, 2.5, 10.0), Dir3::NEG_Z));
+        let before_lock = model.view().world_position("box").unwrap();
+        assert!(before_lock.distance(Vec3::new(3.0, 2.0, 0.0)) < 1e-4, "{before_lock}");
+
+        // Lock to X axis mid-drag: must stay at (3.0, 2.0, 0) with zero jump.
+        let x_axis = DragSpace::axis(Vec3::ZERO, Dir3::X);
+        assert!(model.set_active_space(x_axis));
+        assert_eq!(model.active_space(), Some(x_axis));
+        assert!(model.is_dragging());
+        let at_lock = model.view().world_position("box").unwrap();
+        assert!(at_lock.distance(before_lock) < 1e-4, "jumped from {before_lock} to {at_lock}");
+
+        // Move pointer diagonally to (6.25, 9.0, 0): locked axis slides purely along X to (6.0, 2.0, 0).
+        model.drive(Ray3d::new(Vec3::new(6.25, 9.0, 10.0), Dir3::NEG_Z));
+        let along_axis = model.view().world_position("box").unwrap();
+        assert!(along_axis.distance(Vec3::new(6.0, 2.0, 0.0)) < 1e-4, "{along_axis}");
+
+        // Release back to XY plane: must stay at (6.0, 2.0, 0) with zero jump.
+        assert!(model.set_active_space(DragSpace::world_plane(0.0)));
+        let after_unlock = model.view().world_position("box").unwrap();
+        assert!(
+            after_unlock.distance(along_axis) < 1e-4,
+            "jumped from {along_axis} to {after_unlock}"
+        );
+
+        // Next plane move by (+1, -1) from (6.25, 9.0) -> (7.25, 8.0) moves node to (7.0, 1.0, 0).
+        model.drive(Ray3d::new(Vec3::new(7.25, 8.0, 10.0), Dir3::NEG_Z));
+        let resumed = model.view().world_position("box").unwrap();
+        assert!(resumed.distance(Vec3::new(7.0, 1.0, 0.0)) < 1e-4, "{resumed}");
+
+        let (before, after) = model.commit_drag().expect("commit after space switches");
+        assert_eq!(before, Pos(Vec3::ZERO));
+        assert!(after.0.distance(Vec3::new(7.0, 1.0, 0.0)) < 1e-4);
     }
 }

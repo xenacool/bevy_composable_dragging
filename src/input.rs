@@ -6,10 +6,12 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::picking::events::{
     PointerClick, PointerDrag, PointerDragEnd, PointerDragStart, PointerPress,
 };
+use bevy::picking::hover::HoverMap;
 use bevy::picking::pointer::{PointerAction, PointerButton, PointerId, PointerInput};
 use bevy::prelude::*;
 
 use crate::model::DragModel;
+use crate::plugin::{DraggableActive, is_plugin_active};
 use crate::render::DragNode;
 use crate::space::DragSpace;
 
@@ -67,12 +69,19 @@ fn pointer_ray(
     camera.viewport_to_world(transform, position).ok()
 }
 
-/// Drives an active click-locked session from raw [`PointerInput`] messages before
-/// `PickingSystems::Hover` runs, so moving over empty space and clicking anywhere to drop both
-/// work even when `HoverMap` has no hovered entity.
+/// Entities that may be clicked to drop an active click-locked drag: managed nodes of `S` and
+/// the background `Window` hit emitted over empty space.
+type DropTargetFilter<S> = Or<(With<DragNode<S>>, With<Window>)>;
+
+/// Drives an active click-locked session from raw [`PointerInput`] messages after
+/// `generate_hovermap` and before `pointer_events`, so moving over empty space works while
+/// clicking a pickable non-[`DragNode<S>`] entity (such as an overlay button or UI widget) does
+/// not drop the drag onto the scene behind it.
 pub(crate) fn drive_click_lock<S: Clone + Send + Sync + 'static>(
     mut events: MessageReader<PointerInput>,
     cameras: Query<(&Camera, &GlobalTransform)>,
+    drop_targets: Query<(), DropTargetFilter<S>>,
+    hover_map: Option<Res<HoverMap>>,
     mut input_state: ResMut<DragInputState<S>>,
     mut model: ResMut<DragModel<S>>,
 ) {
@@ -98,6 +107,16 @@ pub(crate) fn drive_click_lock<S: Clone + Send + Sync + 'static>(
                 }
             }
             PointerAction::Press(PointerButton::Primary) => {
+                // Clicking an external pickable target (neither a `DragNode<S>` nor the background
+                // `Window` hit emitted over empty space) must not drop through onto the scene
+                // behind it; clicking empty space or any `DragNode<S>` drops normally.
+                let hit_external = hover_map
+                    .as_ref()
+                    .and_then(|map| map.get(&event.pointer_id))
+                    .is_some_and(|hits| hits.keys().any(|entity| drop_targets.get(*entity).is_err()));
+                if hit_external {
+                    continue;
+                }
                 if let Some(camera) = model.drag_camera()
                     && let Some(ray) = pointer_ray(&cameras, camera, event.location.position)
                 {
@@ -151,8 +170,28 @@ pub(crate) fn finish_pointer_input<S: Clone + Send + Sync + 'static>(
             .as_ref()
             .is_some_and(|keys| keys.just_pressed(KeyCode::Escape))
     {
-        model.cancel_drag();
+        model.cancel_drag_from_escape();
         input_state.active_pointer = None;
+    }
+}
+
+/// Cancels any active or pending drag when [`DraggableActive<S>`] is paused so paused plugins
+/// never leave stale pointer capture or sessions behind.
+pub(crate) fn deactivate_if_inactive<S: Clone + Send + Sync + 'static>(
+    mut input_state: ResMut<DragInputState<S>>,
+    mut model: ResMut<DragModel<S>>,
+) {
+    if model.is_dragging() {
+        model.cancel_drag();
+    }
+    if model.pending_node().is_some() {
+        model.cancel_pending();
+    }
+    if input_state.active_pointer.is_some() {
+        input_state.active_pointer = None;
+    }
+    if input_state.suppressed_pointer.is_some() {
+        input_state.suppressed_pointer = None;
     }
 }
 
@@ -171,6 +210,7 @@ pub(crate) fn clear_frame_capture<S: Clone + Send + Sync + 'static>(
 /// Remembers a press on a draggable node.
 pub(crate) fn on_press<S: Clone + Send + Sync + 'static>(
     mut press: On<PointerPress>,
+    active: Option<Res<DraggableActive<S>>>,
     nodes: Query<&DragNode<S>>,
     cameras: Query<(&Camera, &GlobalTransform)>,
     camera_layers: Query<&RenderLayers, With<Camera>>,
@@ -178,6 +218,9 @@ pub(crate) fn on_press<S: Clone + Send + Sync + 'static>(
     mut input_state: ResMut<DragInputState<S>>,
     mut model: ResMut<DragModel<S>>,
 ) {
+    if !is_plugin_active(active) {
+        return;
+    }
     if press.button != PointerButton::Primary {
         return;
     }
@@ -216,11 +259,15 @@ pub(crate) fn on_press<S: Clone + Send + Sync + 'static>(
 /// turned into a drag has no pending press left.
 pub(crate) fn on_click<S: Clone + Send + Sync + 'static>(
     mut click: On<PointerClick>,
+    active: Option<Res<DraggableActive<S>>>,
     nodes: Query<&DragNode<S>>,
     cameras: Query<(&Camera, &GlobalTransform)>,
     mut input_state: ResMut<DragInputState<S>>,
     mut model: ResMut<DragModel<S>>,
 ) {
+    if !is_plugin_active(active) {
+        return;
+    }
     if click.button != PointerButton::Primary {
         return;
     }
@@ -245,10 +292,14 @@ pub(crate) fn on_click<S: Clone + Send + Sync + 'static>(
 /// Starts the drag once the pointer moves after a press.
 pub(crate) fn on_drag_start<S: Clone + Send + Sync + 'static>(
     mut start: On<PointerDragStart>,
+    active: Option<Res<DraggableActive<S>>>,
     nodes: Query<&DragNode<S>>,
     cameras: Query<(&Camera, &GlobalTransform)>,
     mut model: ResMut<DragModel<S>>,
 ) {
+    if !is_plugin_active(active) {
+        return;
+    }
     let Ok(node) = nodes.get(start.entity) else {
         return;
     };
@@ -267,10 +318,14 @@ pub(crate) fn on_drag_start<S: Clone + Send + Sync + 'static>(
 /// Updates the preview while the pointer moves.
 pub(crate) fn on_drag<S: Clone + Send + Sync + 'static>(
     mut drag: On<PointerDrag>,
+    active: Option<Res<DraggableActive<S>>>,
     nodes: Query<&DragNode<S>>,
     cameras: Query<(&Camera, &GlobalTransform)>,
     mut model: ResMut<DragModel<S>>,
 ) {
+    if !is_plugin_active(active) {
+        return;
+    }
     let Ok(node) = nodes.get(drag.entity) else {
         return;
     };
@@ -289,10 +344,14 @@ pub(crate) fn on_drag<S: Clone + Send + Sync + 'static>(
 /// Drops the dragged node on release.
 pub(crate) fn on_drag_end<S: Clone + Send + Sync + 'static>(
     mut end: On<PointerDragEnd>,
+    active: Option<Res<DraggableActive<S>>>,
     nodes: Query<&DragNode<S>>,
     mut input_state: ResMut<DragInputState<S>>,
     mut model: ResMut<DragModel<S>>,
 ) {
+    if !is_plugin_active(active) {
+        return;
+    }
     let Ok(node) = nodes.get(end.entity) else {
         return;
     };
@@ -331,13 +390,22 @@ mod tests {
     }
 
     #[derive(Resource, Default)]
-    struct SawCaptureInUpdate(bool);
+    #[allow(clippy::struct_excessive_bools)]
+    struct SawCaptureInUpdate {
+        captures: bool,
+        cancelled: bool,
+        consumed_escape: bool,
+        model_changed: bool,
+    }
 
     fn observe_capture_in_update(
         model: Res<DragModel<Switch>>,
         mut saw: ResMut<SawCaptureInUpdate>,
     ) {
-        saw.0 = model.captures_pointer();
+        saw.captures = model.captures_pointer();
+        saw.cancelled = model.cancelled_this_frame();
+        saw.consumed_escape = model.consumed_escape();
+        saw.model_changed = model.is_changed();
     }
 
     fn headless_drag_app(click_lock: bool, use_proxy: bool) -> App {
@@ -427,7 +495,7 @@ mod tests {
         // Move onto proxy knob, then click (press + release) to enter click-lock.
         send_pointer(&mut app, start_px, PointerAction::Move { delta: start_px });
         send_pointer(&mut app, start_px, PointerAction::Press(PointerButton::Primary));
-        assert!(app.world().resource::<SawCaptureInUpdate>().0);
+        assert!(app.world().resource::<SawCaptureInUpdate>().captures);
         send_pointer(
             &mut app,
             start_px,
@@ -471,7 +539,10 @@ mod tests {
             PointerAction::Press(PointerButton::Primary),
         );
         // On the drop-press frame, Update systems still see captures_pointer() == true, then Last clears it!
-        assert!(app.world().resource::<SawCaptureInUpdate>().0);
+        let saw = app.world().resource::<SawCaptureInUpdate>();
+        assert!(saw.captures);
+        assert!(!saw.cancelled);
+        assert!(!saw.consumed_escape);
         assert!(!app.world().resource::<DragModel<Switch>>().is_dragging());
         assert_eq!(
             *app.world().resource::<DragModel<Switch>>().state(),
@@ -489,7 +560,7 @@ mod tests {
 
         // Next idle frame: captures_pointer is false in Update.
         app.update();
-        assert!(!app.world().resource::<SawCaptureInUpdate>().0);
+        assert!(!app.world().resource::<SawCaptureInUpdate>().captures);
         assert_eq!(
             app.world_mut()
                 .resource_mut::<DragModel<Switch>>()
@@ -552,7 +623,10 @@ mod tests {
             window,
         });
         app.update();
-        assert!(app.world().resource::<SawCaptureInUpdate>().0);
+        let saw = app.world().resource::<SawCaptureInUpdate>();
+        assert!(saw.captures);
+        assert!(saw.cancelled);
+        assert!(saw.consumed_escape);
         assert!(!app.world().resource::<DragModel<Switch>>().is_dragging());
         assert_eq!(
             *app.world().resource::<DragModel<Switch>>().state(),
@@ -568,7 +642,14 @@ mod tests {
             window,
         });
         app.update();
-        assert!(!app.world().resource::<SawCaptureInUpdate>().0);
+        let saw = app.world().resource::<SawCaptureInUpdate>();
+        assert!(!saw.captures);
+        assert!(!saw.cancelled);
+        assert!(!saw.consumed_escape);
+        assert!(
+            !saw.model_changed,
+            "Last clearing capture/escape flags must bypass change detection"
+        );
         assert_eq!(
             app.world_mut()
                 .resource_mut::<DragModel<Switch>>()
@@ -593,14 +674,149 @@ mod tests {
 
         send_pointer(&mut app, start_px, PointerAction::Move { delta: start_px });
         send_pointer(&mut app, start_px, PointerAction::Press(PointerButton::Primary));
-        assert!(app.world().resource::<SawCaptureInUpdate>().0);
+        assert!(app.world().resource::<SawCaptureInUpdate>().captures);
 
         // Touch/OS pointer cancel without movement clears pending press cleanly.
         send_pointer(&mut app, start_px, PointerAction::Cancel);
-        assert!(app.world().resource::<SawCaptureInUpdate>().0);
+        assert!(app.world().resource::<SawCaptureInUpdate>().captures);
 
         app.update();
-        assert!(!app.world().resource::<SawCaptureInUpdate>().0);
+        assert!(!app.world().resource::<SawCaptureInUpdate>().captures);
+        assert!(!app.world().resource::<DragModel<Switch>>().captures_pointer());
+    }
+
+    #[derive(Resource, Default)]
+    struct ExternalButtonClicks(u32);
+
+    #[test]
+    fn click_lock_ignores_press_on_non_drag_node_pickable_entity() {
+        let mut app = headless_drag_app(true, false);
+        app.init_resource::<ExternalButtonClicks>();
+
+        // Spawn a pickable external mesh (not a `DragNode<Switch>`) in front of the scene at (0, 2, 1).
+        let mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Rectangle::new(2.0, 2.0));
+        let button_entity = app
+            .world_mut()
+            .spawn((
+                Mesh3d(mesh),
+                Transform::from_xyz(0.0, 2.0, 1.0),
+                Visibility::Inherited,
+                Pickable::default(),
+            ))
+            .id();
+        app.world_mut().entity_mut(button_entity).observe(
+            |_press: On<PointerPress>, mut clicks: ResMut<ExternalButtonClicks>| {
+                clicks.0 += 1;
+            },
+        );
+        app.update();
+        app.update();
+
+        let start_px = screen_pos_of(&mut app, Vec3::new(-2.0, 0.0, 0.0));
+        let button_px = screen_pos_of(&mut app, Vec3::new(0.0, 2.0, 1.0));
+        let empty_right_px = screen_pos_of(&mut app, Vec3::new(3.5, -2.5, 0.0));
+
+        // Click knob to enter click-lock drag.
+        send_pointer(&mut app, start_px, PointerAction::Move { delta: start_px });
+        send_pointer(&mut app, start_px, PointerAction::Press(PointerButton::Primary));
+        send_pointer(
+            &mut app,
+            start_px,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert!(app.world().resource::<DragModel<Switch>>().is_click_locked());
+
+        // Move onto the external pickable widget and click it: must NOT drop the click-locked drag,
+        // and the external widget must still receive its press!
+        send_pointer(
+            &mut app,
+            button_px,
+            PointerAction::Move {
+                delta: button_px - start_px,
+            },
+        );
+        send_pointer(
+            &mut app,
+            button_px,
+            PointerAction::Press(PointerButton::Primary),
+        );
+        send_pointer(
+            &mut app,
+            button_px,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert_eq!(app.world().resource::<ExternalButtonClicks>().0, 1);
+        assert!(
+            app.world().resource::<DragModel<Switch>>().is_click_locked(),
+            "clicking external pickable entity must not drop click-locked drag"
+        );
+        assert_eq!(
+            *app.world().resource::<DragModel<Switch>>().state(),
+            Switch::Off
+        );
+
+        // Moving to empty space and clicking still drops and commits normally.
+        send_pointer(
+            &mut app,
+            empty_right_px,
+            PointerAction::Move {
+                delta: empty_right_px - button_px,
+            },
+        );
+        send_pointer(
+            &mut app,
+            empty_right_px,
+            PointerAction::Press(PointerButton::Primary),
+        );
+        assert!(!app.world().resource::<DragModel<Switch>>().is_dragging());
+        assert_eq!(
+            *app.world().resource::<DragModel<Switch>>().state(),
+            Switch::On
+        );
+    }
+
+    #[test]
+    fn pausing_draggable_active_suppresses_observers_and_cancels_in_progress_drag() {
+        let mut app = headless_drag_app(true, false);
+        let start_px = screen_pos_of(&mut app, Vec3::new(-2.0, 0.0, 0.0));
+
+        // Pause plugin before clicking: pressing on the knob must not capture or start a drag.
+        app.world_mut()
+            .resource_mut::<DraggableActive<Switch>>()
+            .set_active(false);
+        app.update();
+        send_pointer(&mut app, start_px, PointerAction::Move { delta: start_px });
+        send_pointer(&mut app, start_px, PointerAction::Press(PointerButton::Primary));
+        send_pointer(
+            &mut app,
+            start_px,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert!(!app.world().resource::<DragModel<Switch>>().is_dragging());
+        assert!(!app.world().resource::<DragModel<Switch>>().captures_pointer());
+
+        // Resume plugin, start click-locked drag, then pause mid-drag: drag must cancel cleanly.
+        app.world_mut()
+            .resource_mut::<DraggableActive<Switch>>()
+            .set_active(true);
+        app.update();
+        send_pointer(&mut app, start_px, PointerAction::Press(PointerButton::Primary));
+        send_pointer(
+            &mut app,
+            start_px,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert!(app.world().resource::<DragModel<Switch>>().is_dragging());
+
+        app.world_mut()
+            .resource_mut::<DraggableActive<Switch>>()
+            .set_active(false);
+        app.update();
+        assert!(!app.world().resource::<DragModel<Switch>>().is_dragging());
+        app.update();
         assert!(!app.world().resource::<DragModel<Switch>>().captures_pointer());
     }
 }

@@ -1,5 +1,7 @@
 //! The Bevy plugin that wires everything together.
 
+use std::marker::PhantomData;
+
 use bevy::picking::input::PointerInputPlugin;
 use bevy::picking::mesh_picking::MeshPickingPlugin;
 use bevy::picking::{PickingPlugin, PickingSystems};
@@ -10,15 +12,62 @@ use crate::behavior::ViewFn;
 #[cfg(feature = "gradmesh")]
 use crate::geometry::RenderConfig;
 use crate::input::{
-    DragInputState, DragPlane, clear_frame_capture, drive_click_lock, finish_pointer_input,
-    on_click, on_drag, on_drag_end, on_drag_start, on_press,
+    DragInputState, DragPlane, clear_frame_capture, deactivate_if_inactive, drive_click_lock,
+    finish_pointer_input, on_click, on_drag, on_drag_end, on_drag_start, on_press,
 };
 use crate::model::DragModel;
 use crate::render::{NodeEntities, sync_nodes};
 use crate::rendering::Rendering;
-use crate::shapes::ShapeMeshes;
+use crate::shapes::{MaterialCache, ShapeMeshes};
 use crate::transition::advance_transitions;
 use crate::view::View;
+
+/// Controls whether a [`DraggablePlugin<S>`]'s picking observers and update systems are active.
+///
+/// Insert or mutate this resource (`active.set_active(false)`) to pause one draggable interface
+/// while another mode or screen is active without depending on `bevy_state`. Deactivating mid-drag
+/// cleanly cancels any pending press or active drag session.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraggableActive<S: 'static> {
+    active: bool,
+    marker: PhantomData<fn() -> S>,
+}
+
+impl<S: 'static> Default for DraggableActive<S> {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl<S: 'static> DraggableActive<S> {
+    /// Creates an activation resource with the given initial state.
+    #[must_use]
+    pub fn new(active: bool) -> Self {
+        Self {
+            active,
+            marker: PhantomData,
+        }
+    }
+
+    /// Whether [`DraggablePlugin<S>`] is currently active.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Enables or pauses [`DraggablePlugin<S>`].
+    pub fn set_active(&mut self, active: bool) {
+        self.active = active;
+    }
+}
+
+pub(crate) fn is_plugin_active<S: 'static>(active: Option<Res<DraggableActive<S>>>) -> bool {
+    active.is_none_or(|a| a.is_active())
+}
+
+pub(crate) fn is_plugin_inactive<S: 'static>(active: Option<Res<DraggableActive<S>>>) -> bool {
+    active.is_some_and(|a| !a.is_active())
+}
 
 /// Makes the interface described by a view function over the state `S` draggable.
 ///
@@ -34,6 +83,7 @@ pub struct DraggablePlugin<S> {
     max_chains: Option<usize>,
     click_lock: bool,
     escape_cancel: bool,
+    active: bool,
     #[cfg(feature = "gradmesh")]
     render_config: Option<RenderConfig>,
     rendering: Rendering,
@@ -52,6 +102,7 @@ impl<S> DraggablePlugin<S> {
             max_chains: None,
             click_lock: false,
             escape_cancel: true,
+            active: true,
             #[cfg(feature = "gradmesh")]
             render_config: None,
             rendering: Rendering::default(),
@@ -96,6 +147,14 @@ impl<S> DraggablePlugin<S> {
     #[must_use]
     pub fn with_escape_cancel(mut self, enabled: bool) -> Self {
         self.escape_cancel = enabled;
+        self
+    }
+
+    /// Sets whether this plugin starts active (`true` by default). Toggle at runtime through the
+    /// [`DraggableActive<S>`] resource.
+    #[must_use]
+    pub fn with_active(mut self, active: bool) -> Self {
+        self.active = active;
         self
     }
 
@@ -169,9 +228,11 @@ impl<S: Clone + Send + Sync + 'static> Plugin for DraggablePlugin<S> {
         }
         app.insert_resource(model)
             .insert_resource(DragInputState::<S>::new(self.escape_cancel))
+            .insert_resource(DraggableActive::<S>::new(self.active))
             .insert_resource(self.rendering)
             .init_resource::<DragPlane>()
             .init_resource::<ShapeMeshes>()
+            .init_resource::<MaterialCache>()
             .init_resource::<NodeEntities<S>>()
             .add_observer(on_press::<S>)
             .add_observer(on_click::<S>)
@@ -181,13 +242,24 @@ impl<S: Clone + Send + Sync + 'static> Plugin for DraggablePlugin<S> {
             .add_systems(
                 PreUpdate,
                 (
-                    drive_click_lock::<S>.before(PickingSystems::Hover),
+                    deactivate_if_inactive::<S>.run_if(is_plugin_inactive::<S>),
+                    drive_click_lock::<S>
+                        .in_set(PickingSystems::Hover)
+                        .after(bevy::picking::hover::generate_hovermap)
+                        .before(bevy::picking::events::pointer_events)
+                        .run_if(is_plugin_active::<S>),
                     finish_pointer_input::<S>
                         .after(PickingSystems::Hover)
-                        .after(bevy::input::InputSystems),
+                        .after(bevy::input::InputSystems)
+                        .run_if(is_plugin_active::<S>),
                 ),
             )
-            .add_systems(Update, (advance_transitions::<S>, sync_nodes::<S>).chain())
+            .add_systems(
+                Update,
+                (advance_transitions::<S>, sync_nodes::<S>)
+                    .chain()
+                    .run_if(is_plugin_active::<S>),
+            )
             .add_systems(Last, clear_frame_capture::<S>);
     }
 }

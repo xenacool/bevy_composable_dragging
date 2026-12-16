@@ -195,6 +195,7 @@ fn blend_pair<S>(a: &View<S>, b: &View<S>, pace: Pace, discrete: Option<&View<S>
             overshoot: node.overshoot,
             casts_shadow: node.casts_shadow,
             pickable: node.pickable,
+            visible: node.visible,
             rendering: node.rendering,
             layer: node.layer,
             drag: None,

@@ -12,9 +12,27 @@ use crate::rendering::Rendering;
 use crate::shapes::Looks;
 use crate::view::{NodeId, NodeMaterial, ViewNode};
 
+/// Tracks declarative node visibility alongside temporary hiding while a dragged node is absent
+/// from a speculative preview.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NodeVisibility {
+    declared: bool,
+    hidden_by_preview: bool,
+}
+
+impl NodeVisibility {
+    fn to_bevy(self) -> Visibility {
+        if self.declared && !self.hidden_by_preview {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        }
+    }
+}
+
 /// Marks the entity that renders the view node with the given id.
 #[derive(Component)]
-pub(crate) struct DragNode<S: 'static> {
+pub struct DragNode<S: 'static> {
     pub(crate) id: NodeId,
     parent: Option<NodeId>,
     geometry: Geometry,
@@ -26,17 +44,25 @@ pub(crate) struct DragNode<S: 'static> {
     casts_shadow: bool,
     /// Whether the pointer can hit the entity.
     pickable: bool,
+    /// Declarative and preview-removal visibility state.
+    visibility: NodeVisibility,
     /// The rendering mode the entity was drawn with.
     mode: Rendering,
     /// The render layer of the entity.
     layer: usize,
     /// How material components on the entity are managed.
     material: NodeMaterial,
-    /// Whether the entity is hidden because the preview removed its node during a drag.
-    hidden: bool,
     /// Whether the scene of the node is on the entity.
     scene: SceneState,
     state: PhantomData<fn() -> S>,
+}
+
+impl<S: 'static> DragNode<S> {
+    /// Returns the view node id rendered by this entity.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        self.id.as_ref()
+    }
 }
 
 /// Whether the scene of a node is on its entity.
@@ -50,11 +76,36 @@ enum SceneState {
 
 /// Maps node ids to the entities that render them.
 #[derive(Resource)]
-pub(crate) struct NodeEntities<S: 'static>(HashMap<NodeId, Entity>, PhantomData<fn() -> S>);
+pub struct NodeEntities<S: 'static>(HashMap<NodeId, Entity>, PhantomData<fn() -> S>);
 
 impl<S> Default for NodeEntities<S> {
     fn default() -> Self {
         Self(HashMap::new(), PhantomData)
+    }
+}
+
+impl<S: 'static> NodeEntities<S> {
+    /// Looks up the ECS entity currently rendering `id` in O(1).
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<Entity> {
+        self.0.get(id).copied()
+    }
+
+    /// Iterates over all `(node_id, entity)` pairs currently managed by the plugin.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, Entity)> {
+        self.0.iter().map(|(id, entity)| (id.as_ref(), *entity))
+    }
+
+    /// Number of currently tracked node entities.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether no node entities are currently tracked.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
@@ -114,9 +165,14 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
             if *transform != node.transform {
                 *transform = node.transform;
             }
-            if marker.hidden {
-                marker.hidden = false;
-                commands.entity(entity).insert(Visibility::Inherited);
+            if marker.visibility.hidden_by_preview || marker.visibility.declared != node.visible {
+                marker.visibility = NodeVisibility {
+                    declared: node.visible,
+                    hidden_by_preview: false,
+                };
+                commands
+                    .entity(entity)
+                    .insert(marker.visibility.to_bevy());
             }
             // A node that first showed up in a preview the settled view has no scene for gets it
             // once the settled view has one, and what the engine writes is written over it again.
@@ -197,10 +253,13 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
                     opacity,
                     casts_shadow: node.casts_shadow,
                     pickable: node.pickable,
+                    visibility: NodeVisibility {
+                        declared: node.visible,
+                        hidden_by_preview: false,
+                    },
                     mode,
                     layer: node.layer,
                     material: node.material.clone(),
-                    hidden: false,
                     scene: if scene.is_some() {
                         SceneState::Applied
                     } else {
@@ -208,7 +267,11 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
                     },
                     state: PhantomData,
                 },
-                Visibility::Inherited,
+                NodeVisibility {
+                    declared: node.visible,
+                    hidden_by_preview: false,
+                }
+                .to_bevy(),
                 RenderLayers::layer(node.layer),
                 pickable(node.pickable),
             ));
@@ -238,9 +301,9 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
         }
         if dragged == Some(id.as_ref()) {
             if let Ok((mut marker, _)) = nodes.get_mut(*entity)
-                && !marker.hidden
+                && !marker.visibility.hidden_by_preview
             {
-                marker.hidden = true;
+                marker.visibility.hidden_by_preview = true;
                 commands.entity(*entity).insert(Visibility::Hidden);
             }
             return true;
@@ -263,7 +326,7 @@ mod tests {
     use super::*;
     use crate::geometry::{MeshGeometry, RenderConfig};
     use crate::sdf::PADDING;
-    use crate::shapes::ShapeMeshes;
+    use crate::shapes::{MaterialCache, ShapeMeshes};
     use crate::view::View;
 
     fn app(rendering: Rendering) -> App {
@@ -286,6 +349,7 @@ mod tests {
             .init_asset::<SdfMaterial2d>()
             .init_resource::<GradMeshMaterialPool>()
             .init_resource::<ShapeMeshes>()
+            .init_resource::<MaterialCache>()
             .init_resource::<RenderConfig>()
             .init_resource::<NodeEntities<()>>()
             .insert_resource(rendering)
@@ -401,6 +465,7 @@ mod tests {
             .init_asset::<SdfMaterial2d>()
             .init_resource::<GradMeshMaterialPool>()
             .init_resource::<ShapeMeshes>()
+            .init_resource::<MaterialCache>()
             .init_resource::<RenderConfig>()
             .init_resource::<NodeEntities<u32>>()
             .init_resource::<Pings>()
@@ -935,6 +1000,7 @@ mod tests {
             .init_asset::<SdfMaterial2d>()
             .init_resource::<GradMeshMaterialPool>()
             .init_resource::<ShapeMeshes>()
+            .init_resource::<MaterialCache>()
             .init_resource::<RenderConfig>()
             .init_resource::<NodeEntities<usize>>();
 
@@ -1155,5 +1221,183 @@ mod tests {
                 .entity(typed)
                 .contains::<MeshMaterial3d<GradMeshMaterial>>()
         );
+    }
+
+    #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct SceneTag(u32);
+
+    #[test]
+    fn public_lookup_and_declarative_visibility_preserve_scene_components() {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin::default(), ScenePlugin))
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<GradMeshMaterial>()
+            .init_asset::<ColorMaterial>()
+            .init_asset::<GradMeshMaterial2d>()
+            .init_asset::<SdfMaterial2d>()
+            .init_resource::<GradMeshMaterialPool>()
+            .init_resource::<ShapeMeshes>()
+            .init_resource::<MaterialCache>()
+            .init_resource::<RenderConfig>()
+            .init_resource::<NodeEntities<bool>>()
+            .insert_resource(Rendering::Spatial)
+            .insert_resource(DragModel::new(true, |&shown| {
+                View::new().with(
+                    ViewNode::rectangle("panel", Vec2::ONE)
+                        .visible(shown)
+                        .with_scene(|| bsn! { SceneTag(7) }),
+                )
+            }))
+            .add_systems(Update, sync_nodes::<bool>);
+
+        app.update();
+        let entity = app
+            .world()
+            .resource::<NodeEntities<bool>>()
+            .get("panel")
+            .expect("O(1) entity lookup");
+        assert_eq!(app.world().resource::<NodeEntities<bool>>().len(), 1);
+        assert!(!app.world().resource::<NodeEntities<bool>>().is_empty());
+        assert_eq!(
+            app.world()
+                .resource::<NodeEntities<bool>>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![("panel", entity)]
+        );
+        assert_eq!(
+            app.world().get::<DragNode<bool>>(entity).unwrap().id(),
+            "panel"
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(entity).unwrap(),
+            Visibility::Inherited
+        );
+        assert_eq!(app.world().get::<SceneTag>(entity), Some(&SceneTag(7)));
+
+        // Mutate the scene component externally, then hide via `visible(false)`: entity must NOT despawn.
+        app.world_mut().get_mut::<SceneTag>(entity).unwrap().0 = 42;
+        app.world_mut()
+            .resource_mut::<DragModel<bool>>()
+            .set_state(false);
+        app.update();
+
+        let hidden_entity = app
+            .world()
+            .resource::<NodeEntities<bool>>()
+            .get("panel")
+            .expect("hidden entity stays alive");
+        assert_eq!(hidden_entity, entity);
+        assert_eq!(
+            *app.world().get::<Visibility>(entity).unwrap(),
+            Visibility::Hidden
+        );
+        assert_eq!(app.world().get::<SceneTag>(entity), Some(&SceneTag(42)));
+
+        // Restoring `visible(true)` keeps the same entity and mutated scene state.
+        app.world_mut()
+            .resource_mut::<DragModel<bool>>()
+            .set_state(true);
+        app.update();
+        assert_eq!(
+            app.world().resource::<NodeEntities<bool>>().get("panel"),
+            Some(entity)
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(entity).unwrap(),
+            Visibility::Inherited
+        );
+        assert_eq!(app.world().get::<SceneTag>(entity), Some(&SceneTag(42)));
+    }
+
+    #[test]
+    fn non_gradmesh_materials_are_pooled_and_freed_on_despawn() {
+        use crate::SdfShape;
+        use bevy_gradmesh::Style;
+
+        let mut app = App::new();
+        app.add_plugins(AssetPlugin::default())
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<GradMeshMaterial>()
+            .init_asset::<ColorMaterial>()
+            .init_asset::<GradMeshMaterial2d>()
+            .init_asset::<SdfMaterial2d>()
+            .init_resource::<GradMeshMaterialPool>()
+            .init_resource::<ShapeMeshes>()
+            .init_resource::<MaterialCache>()
+            .init_resource::<RenderConfig>()
+            .init_resource::<NodeEntities<usize>>()
+            .insert_resource(Rendering::Spatial)
+            .insert_resource(DragModel::new(100_usize, |&count| {
+                let mut view = View::new();
+                let color = Color::srgb(0.2, 0.6, 0.9);
+                let style = Style::opaque(color);
+                let sdf = SdfShape::rect(Vec2::ONE).with_color(color);
+                for i in 0..count {
+                    view.push(
+                        ViewNode::rectangle(format!("flat3d-{i}"), Vec2::ONE)
+                            .with_color(color),
+                    );
+                    view.push(
+                        ViewNode::rectangle(format!("flat2d-{i}"), Vec2::ONE)
+                            .flat()
+                            .with_color(color),
+                    );
+                    view.push(
+                        ViewNode::sphere(format!("grad2d-{i}"), 0.5)
+                            .flat()
+                            .with_style(style.clone()),
+                    );
+                    view.push(ViewNode::sdf(format!("sdf2d-{i}"), sdf.clone()));
+                }
+                view
+            }))
+            .add_systems(Update, sync_nodes::<usize>);
+
+        // 100 identical nodes of each kind must allocate exactly 1 asset per material type.
+        app.update();
+        assert_eq!(
+            app.world().resource::<Assets<StandardMaterial>>().len(),
+            1,
+            "100 identical 3D flat nodes share 1 StandardMaterial"
+        );
+        assert_eq!(
+            app.world().resource::<Assets<ColorMaterial>>().len(),
+            1,
+            "100 identical 2D flat nodes share 1 ColorMaterial"
+        );
+        assert_eq!(
+            app.world().resource::<Assets<GradMeshMaterial2d>>().len(),
+            1,
+            "100 identical 2D gradient nodes share 1 GradMeshMaterial2d"
+        );
+        assert_eq!(
+            app.world().resource::<Assets<SdfMaterial2d>>().len(),
+            1,
+            "100 identical SDF nodes share 1 SdfMaterial2d"
+        );
+
+        // Despawning all nodes must free every cached material (weak AssetId caching, zero leaks).
+        app.world_mut()
+            .resource_mut::<DragModel<usize>>()
+            .set_state(0);
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<Assets<StandardMaterial>>().len(), 0);
+        assert_eq!(app.world().resource::<Assets<ColorMaterial>>().len(), 0);
+        assert_eq!(app.world().resource::<Assets<GradMeshMaterial2d>>().len(), 0);
+        assert_eq!(app.world().resource::<Assets<SdfMaterial2d>>().len(), 0);
+
+        // Spawning again after cleanup rebuilds cleanly (no dangling handle reuse).
+        app.world_mut()
+            .resource_mut::<DragModel<usize>>()
+            .set_state(5);
+        app.update();
+        assert_eq!(app.world().resource::<Assets<StandardMaterial>>().len(), 1);
+        assert_eq!(app.world().resource::<Assets<ColorMaterial>>().len(), 1);
+        assert_eq!(app.world().resource::<Assets<GradMeshMaterial2d>>().len(), 1);
+        assert_eq!(app.world().resource::<Assets<SdfMaterial2d>>().len(), 1);
     }
 }
