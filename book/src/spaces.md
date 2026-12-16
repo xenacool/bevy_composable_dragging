@@ -21,7 +21,7 @@ DragSpace::plane(Vec3::ZERO, Dir3::Y)
 
 ### Axis
 
-Drag along a line. The pointer position is the nearest point on the line to the pointer ray. Used for gizmo translate and scale handles, and for any control that should move in one dimension.
+Drag along a line. The pointer position is the nearest point on the line to the pointer ray. Rays whose closest point lies behind the ray origin (`t_ray < 0`, such as diverging past the horizon) resolve to `None` so the drag holds its previous valid frame cleanly instead of jumping. Used for gizmo translate and scale handles, and for any control that should move in one dimension.
 
 ```rust
 // Drag along the Y axis
@@ -40,6 +40,39 @@ DragSpace::screen()
 ```
 
 The screen space is recalculated only when the drag starts. If the camera moves during a drag, the plane stays fixed at its original orientation.
+
+### Surface and Heightfield
+
+Drag across an arbitrary curved surface, multi-story floor deck, collider, or terrain heightfield while keeping `along_axis`, `across_plane`, `paint_stroke`, `Snap`, and grab-offset preservation intact:
+
+```rust
+use bevy_composable_dragging::{DragSpace, SurfaceSpace};
+
+// Custom analytic or collider-backed surface
+let surface = DragSpace::surface(
+    Vec3::ZERO,
+    Dir3::Y,
+    |ray| intersect_my_surface(ray),
+    |point| project_onto_my_surface(point),
+);
+
+// Or wrap a `Heightmap` directly (requires `basic-terrain`):
+let terrain_space = DragSpace::heightfield(heightmap.clone());
+```
+
+Use `SurfaceSpace::new(...).with_normal(...)` to supply a surface normal function queried via `DragSpace::normal_at(world)`.
+
+## Switching Spaces Mid-Drag
+
+Change the active constraint space during a live drag (for example, holding `Shift` or pressing `X`/`Y`/`Z` to lock a planar drag onto an axis, then releasing back to the plane) via `DragModel::set_active_space` and `DragModel::active_space`:
+
+```rust
+if model.is_dragging() {
+    model.set_active_space(DragSpace::axis(anchor, Dir3::X));
+}
+```
+
+`set_active_space` re-projects the grab offset smoothly so the dragged node never jumps or drops the session.
 
 ## Setting a Drag Space
 
@@ -64,8 +97,9 @@ ViewNode::sphere("ground", 1.0)
 When you press a node, the engine resolves the pointer ray against the node's drag space:
 
 1. **Plane**: intersect the ray with the plane
-2. **Axis**: find the nearest point on the axis line to the ray
+2. **Axis**: find the nearest point on the axis line to the ray (rejecting behind-camera intersections)
 3. **Screen**: create a plane through the node facing the camera, then intersect
+4. **Surface**: invoke the custom surface raycast (or `Heightmap::hit`) and preserve grab offsets via surface projection
 
 Operators like `closest`, `between`, and `with_floating` work unchanged in any space. Gaps are measured after projecting positions onto the space, and 2D weights use the local basis of the space.
 

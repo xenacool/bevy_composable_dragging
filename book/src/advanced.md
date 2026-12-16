@@ -179,10 +179,60 @@ ViewNode::sdf("panel", SdfShape::rect(Vec2::new(200.0, 100.0)).with_corner_radiu
 
 Combine dragging with physics engines like `avian3d`. The `physics_lab` example demonstrates dragging shapes onto a grid, simulating them with rigid bodies, and grabbing bodies during simulation.
 
+## Undo / Redo History (`DragHistory`)
+
+Add `DragHistoryPlugin<S>` to record one undoable transaction per committed non-noop drag (`before != after`) while automatically excluding speculative preview frames, cancelled drags, and no-op clicks:
+
+```rust
+use std::time::Duration;
+use bevy_composable_dragging::{DragHistory, DragHistoryPlugin, DragModel};
+
+app.add_plugins(
+    DragHistoryPlugin::<MyState>::new(128)
+        .with_coalesce_window(Duration::from_millis(400)),
+);
+
+fn handle_undo(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut model: ResMut<DragModel<MyState>>,
+    mut history: ResMut<DragHistory<MyState>>,
+) {
+    if keys.just_pressed(KeyCode::KeyZ) {
+        history.undo(&mut model);
+    } else if keys.just_pressed(KeyCode::KeyY) {
+        history.redo(&mut model);
+    }
+}
+```
+
+Use `history.checkpoint(&mut model, next_state)` (or `history.record_transition(before, after)`) to record non-drag mutations onto the same stack.
+
+## Touch Ergonomics & Multi-Touch Handoff (`TouchConfig`)
+
+Configure touch hit-slop inflation (world units and/or logical pixels — leaving mouse precision untouched) and automatic cancellation when a second finger lands for camera pinch/pan gestures:
+
+```rust
+use bevy_composable_dragging::{DraggablePlugin, TouchConfig};
+
+DraggablePlugin::new(initial, view).with_touch_config(
+    TouchConfig::new()
+        .with_hit_slop_px(18.0)
+        .with_cancel_on_multi_touch(true),
+)
+```
+
+## Plugin Activation, Layered Escape, and Click-Lock
+
+- **Pause / resume a plugin without `bevy_state`:** configure `.with_active(false)` on `DraggablePlugin` or toggle `ResMut<DraggableActive<S>>::set_active(bool)` at runtime. Deactivating mid-drag cancels any active session cleanly.
+- **Layered `Escape` handling:** check `model.consumed_escape()` (or `model.cancelled_this_frame()`) in `Update` systems so pressing `Escape` during a drag cancels only the drag without also closing an overlay or clearing selection on the same frame. Both flags clear automatically in `Last` without waking `DragModel` change detection.
+- **Click-lock over external UI:** click-lock drop detection consults Bevy's `HoverMap`, so clicking a pickable non-`DragNode<S>` widget or overlay button does not accidentally drop the drag onto the scene behind it.
+
 ## Performance
 
 - Views are plain data -- no ECS overhead for speculative evaluation
 - Geometry morphing is quantized to 32 steps
+- `Looks` pools `StandardMaterial`, `ColorMaterial`, `GradMeshMaterial2d`, and `SdfMaterial2d` with weak `AssetId` caches alongside `GradMeshMaterialPool`, deduplicating identical materials while still letting Bevy free unused assets cleanly on despawn
+- `sync_nodes` pools scene-free entities internally to avoid spawn/despawn churn in dynamic views
 - A heightmap is two flat buffers, so a copy is two memory copies and an edit names only the chunks it reaches
 - Gizmo handles use a dedicated render layer for fast picking
 
@@ -229,7 +279,8 @@ The test cases of Dragology's `closest.test.tsx`, `userOps.test.tsx`, `math/dela
 | `tactile_tessellations` | edge-to-edge snaps with rotation |
 | `gizmo_3d` | translate, rotate and scale gizmos in 3D drag spaces |
 | `curve_handles_demo` | all five `CurveHandles` tools (`move_point`, `raise_point`, `insert_point`, `width`, `roll`) on a 3D spline ribbon |
-| `heightmap_brush` | 3x3-chunk `Heightmap` terrain sculpted with `Brush`, `raised`, and `with_holes` (`HoleEdge::Smooth`) |
+| `heightmap_brush` | 3x3-chunk `Heightmap` terrain sculpted with `DragSpace::heightfield`, `ops::paint_stroke`, `raised_segment`, `with_holes_segment` (`HoleEdge::Smooth`), and `DragHistory` |
+| `widgets_and_selection` | 2D SDF widgets (`slider`, `range_slider`, `xy_pad`, `pill_button`, curved `wire`), `HudPlugin::with_overlay_camera`, `LabelSpace::HudLayer`, `marquee_select`, `group_translate`, typed `wire_port`, and `DragHistory` |
 | `hud_and_radial` | minimal standalone `HudPlugin` and `RadialMenuPlugin` controlling a 3D gradmesh sculpture |
 | `physics_lab` | 3D physics shapes dragged onto a grid, simulated with avian |
 | `graspable_math` | equation manipulation by dragging terms across the equals sign |

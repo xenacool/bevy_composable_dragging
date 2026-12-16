@@ -127,6 +127,40 @@ ViewNode::sphere("hud", 1.0).on_layer(2)
 
 Gizmo handles use layer 31 (`GIZMO_LAYER`) so they are always picked first.
 
+## Visibility, Entity Lookup, and Pooling
+
+Toggle node visibility declaratively without despawning `with_scene` components:
+
+```rust
+ViewNode::sphere("gizmo-tip", 0.3).visible(show_tip)
+```
+
+Setting `.visible(false)` sets `Visibility::Hidden` and `Pickable::IGNORE` while keeping the node's entity, mesh, material, and `with_scene` state intact; hidden nodes and their descendants are excluded from `View::hit_test` and `View::world_bounds()`.
+
+When dynamic views add and remove many scene-free nodes across frames (timeline ticks, search lists, grid cells), `sync_nodes` automatically recycles departing scene-free entities from a bounded internal pool (stripping `DragNode<S>`, `Name`, `ChildOf`, meshes, and materials while parked so active ECS queries never see parked entities and weak-`AssetId` materials still free cleanly). Nodes with `with_scene` components are always despawned normally so custom components never leak.
+
+Downstream ECS systems can inspect managed entities directly without scanning `Name` components:
+
+```rust
+use bevy_composable_dragging::{DragNode, NodeEntities};
+
+fn highlight_nodes(
+    entities: Res<NodeEntities<MyState>>,
+    nodes: Query<&DragNode<MyState>>,
+) {
+    if let Some(entity) = entities.get("panel") {
+        let _ = entity;
+    }
+    for node in &nodes {
+        let _id: &str = node.id();
+    }
+}
+```
+
+For camera framing and touch ergonomics, `View` also provides:
+- `View::world_bounds(&self) -> Option<(Vec3, Vec3)>` -- axis-aligned bounding box over all visible finite nodes (accounting for parent hierarchies, rotations, scales, and `Geometry::bounds()`).
+- `View::hit_test_in_slop(&self, ray, visible, slop)` -- inflates pickable bounds by `slop` world units (exact hits always beat slop hits; slop ties break by smallest ray-to-center perpendicular distance).
+
 ## Next Steps
 
 - Learn how to make nodes draggable with [Operators](./operators.md)

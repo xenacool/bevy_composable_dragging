@@ -1,12 +1,12 @@
-EXAMPLES = hello toggle three_way reorder_list ring_of_beads slider clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations gizmo_3d gradient_hanoi_3d gradient_kanban_2d constellation dag cozy_castle kart_racer_editor physics_lab
+EXAMPLES = hello toggle three_way reorder_list ring_of_beads slider clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations gizmo_3d gradient_hanoi_3d gradient_kanban_2d constellation dag heightmap_brush widgets_and_selection cozy_castle kart_racer_editor physics_lab
 
 # Examples that produce animated GIF (all except hello, which is a still GIF)
-ANIMATIONS = toggle three_way reorder_list ring_of_beads slider clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations gizmo_3d gradient_hanoi_3d gradient_kanban_2d constellation dag cozy_castle kart_racer_editor physics_lab
+ANIMATIONS = toggle three_way reorder_list ring_of_beads slider clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations gizmo_3d gradient_hanoi_3d gradient_kanban_2d constellation dag heightmap_brush widgets_and_selection cozy_castle kart_racer_editor physics_lab
 
 .PHONY: $(EXAMPLES) all-examples screenshots clean cozy_castle_tour kart_racer_editor_tour
 
 all-examples:
-	cargo build --examples --features shapes-2d,shapes-3d
+	cargo build --examples --features shapes-2d,shapes-3d,basic-terrain,shared-graph
 
 hello:
 	cargo run --example hello --features pbr
@@ -56,6 +56,12 @@ constellation:
 dag:
 	cargo run --example dag --features gradmesh
 
+heightmap_brush:
+	cargo run --example heightmap_brush --features shapes-3d,basic-terrain
+
+widgets_and_selection:
+	cargo run --example widgets_and_selection --features shapes-2d
+
 gradient_hanoi_3d:
 	cargo run --example gradient_hanoi_3d --features shapes-3d
 
@@ -79,6 +85,30 @@ XVFB_RUN := $(shell if [ -z "$$DISPLAY" ] && [ -z "$$WAYLAND_DISPLAY" ] && [ -z 
 # Output directory for newly captured screenshots.  Defaults to screenshots-new/.
 # Override via the environment or on the command line: make screenshots OUT_DIR=screenshots
 OUT_DIR ?= screenshots-new
+ANIMATION_WIDTH ?= 960
+
+# Feature map for single-example `make screenshot-<name>` targets.
+feat_hello = pbr
+feat_toggle = pbr
+feat_three_way = pbr
+feat_reorder_list = pbr
+feat_ring_of_beads = pbr
+feat_slider = pbr
+feat_clock = pbr
+feat_scheduler = pbr
+feat_lists_in_lists = pbr
+feat_tessellations = pbr
+feat_chain_of_cells = pbr
+feat_blend_square = pbr
+feat_tactile_tessellations = shapes-2d
+feat_gizmo_3d = shapes-3d
+feat_gradient_hanoi_3d = shapes-3d
+feat_gradient_kanban_2d = shapes-2d
+feat_constellation = gradmesh
+feat_dag = gradmesh
+feat_heightmap_brush = shapes-3d,basic-terrain
+feat_widgets_and_selection = shapes-2d
+feat_physics_lab = shapes-3d
 
 # Arguments: example name, cargo features. The example may save the PNG to the project root
 # or directly to $(OUT_DIR)/; either location is accepted.
@@ -106,10 +136,12 @@ endef
 define capture_animation
 	@echo "=== Capturing $(1) animation ==="
 	@mkdir -p frames
+	@rm -f frames/screenshot_$(1)_frame_*.png
 	$(XVFB_RUN) env DSD_SCREENSHOT=1 timeout 1800 cargo run --example $(1) --features $(2) 2>&1 || true
 	@if ls frames/screenshot_$(1)_frame_*.png 1>/dev/null 2>&1; then \
 		echo "Encoding frames to GIF..."; \
 		ffmpeg -y -framerate 30 -i frames/screenshot_$(1)_frame_%04d.png \
+			-vf "scale=$(ANIMATION_WIDTH):-2:flags=lanczos" \
 			-vcodec gif -loop 0 \
 			$(OUT_DIR)/screenshot_$(1).gif 2>/dev/null && \
 		echo "Saved $(OUT_DIR)/screenshot_$(1).gif" || \
@@ -125,6 +157,7 @@ endef
 define capture_tour
 	@echo "=== Capturing $(2) tour ==="
 	@mkdir -p frames
+	@rm -f frames/screenshot_$(2)_frame_*.png
 	$(XVFB_RUN) env DSD_SCREENSHOT=1 timeout 1800 cargo run --release --example $(1) --features $(3) 2>&1 || true
 	@if ls frames/screenshot_$(2)_frame_*.png 1>/dev/null 2>&1; then \
 		echo "Encoding frames to GIF..."; \
@@ -139,6 +172,15 @@ define capture_tour
 	fi
 endef
 
+# Single-example screenshot targets: `make screenshot-<name>` refreshes just that file.
+screenshot-hello:
+	@mkdir -p $(OUT_DIR)
+	$(call capture_screenshot,hello,$(feat_hello))
+
+$(addprefix screenshot-,$(filter-out cozy_castle kart_racer_editor,$(ANIMATIONS))): screenshot-%:
+	@mkdir -p $(OUT_DIR)
+	$(call capture_animation,$*,$(feat_$*))
+
 # Records only the tour of one of the two larger examples into screenshots/.
 cozy_castle_tour:
 	$(call capture_tour,cozy_castle_3d,cozy_castle,shapes-3d)
@@ -148,7 +190,7 @@ kart_racer_editor_tour:
 
 screenshots:
 	@echo "=== Building all examples ==="
-	cargo build --examples --features shapes-2d,shapes-3d
+	cargo build --examples --features shapes-2d,shapes-3d,basic-terrain,shared-graph
 	@mkdir -p $(OUT_DIR)
 	@echo ""
 	$(call capture_screenshot,hello,pbr)
@@ -186,6 +228,10 @@ screenshots:
 	$(call capture_animation,constellation,gradmesh)
 	@echo ""
 	$(call capture_animation,dag,gradmesh)
+	@echo ""
+	$(call capture_animation,heightmap_brush,"shapes-3d,basic-terrain")
+	@echo ""
+	$(call capture_animation,widgets_and_selection,shapes-2d)
 	@echo ""
 	@echo "!!! WARNING: cozy_castle and kart_racer_editor tours are NOT regenerated here."
 	@echo "!!! They take a long time and produce large files (~10 MB combined)."

@@ -47,7 +47,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use bevy::camera::visibility::RenderLayers;
 use bevy::diagnostic::FrameCount;
+use bevy::picking::Pickable;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
 use bevy::time::TimeUpdateStrategy;
@@ -152,6 +154,9 @@ impl Plugin for AutoScreenshotPlugin {
         }
 
         if self.animation {
+            if let Some(frames_dir) = animation_frame_path(&self.filename, 0).parent() {
+                let _ = std::fs::create_dir_all(frames_dir);
+            }
             // Saving a screenshot stalls the app, so the clock is stepped by hand: one tick is
             // always one frame of the animation, whatever the renderer's speed.
             app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
@@ -182,45 +187,65 @@ struct ScreenshotTitle {
 struct TitleOverlay;
 
 /// Spawn a semi-transparent banner at the top of the window showing the title and description.
-fn spawn_title_overlay(
-    mut commands: Commands,
-    title: Res<ScreenshotTitle>,
-    window: Query<&Window, With<Window>>,
-) {
-    let window = window.single().expect("no window found");
-    let width = window.resolution.width() as f32;
-    let height = window.resolution.height() as f32;
+///
+/// The banner is a UI node on a dedicated non-clearing camera (`order: 100`, `RenderLayers::none`)
+/// with `Pickable::IGNORE`, so it draws cleanly over both 2D/3D scenes and HUD layers without
+/// clipping on the right edge or intercepting pointer input.
+fn spawn_title_overlay(mut commands: Commands, title: Res<ScreenshotTitle>) {
+    let overlay_camera = commands
+        .spawn((
+            Camera2d,
+            RenderLayers::none(),
+            Camera {
+                order: 100,
+                clear_color: ClearColorConfig::None,
+                ..default()
+            },
+            Name::new("Title Overlay Camera"),
+        ))
+        .id();
 
-    // Title text using Text2d
-    if let Some(ref t) = title.title {
-        commands.spawn((
-            Text2d(t.clone()),
-            TextColor(Color::srgb(1.0, 1.0, 1.0)),
-            TextFont {
-                font_size: FontSize::Px(18.0),
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(0.0),
+                left: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                padding: UiRect::axes(Val::Px(16.0), Val::Px(8.0)),
+                flex_direction: FlexDirection::Column,
                 ..default()
             },
-            Transform::from_xyz(width / 2.0 - 100.0, height / 2.0 - 30.0, 1000.0),
-            bevy::camera::visibility::RenderLayers::layer(super::OVERLAY_LAYER),
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
+            UiTargetCamera(overlay_camera),
+            Pickable::IGNORE,
             TitleOverlay,
-            Name::new("Title Overlay Text"),
-        ));
-    }
-    // Description text using Text2d
-    if let Some(ref d) = title.description {
-        commands.spawn((
-            Text2d(d.clone()),
-            TextColor(Color::srgba(1.0, 1.0, 1.0, 0.7)),
-            TextFont {
-                font_size: FontSize::Px(14.0),
-                ..default()
-            },
-            Transform::from_xyz(width / 2.0 - 100.0, height / 2.0 - 6.0, 1000.0),
-            bevy::camera::visibility::RenderLayers::layer(super::OVERLAY_LAYER),
-            TitleOverlay,
-            Name::new("Title Overlay Description"),
-        ));
-    }
+            Name::new("Title Overlay"),
+        ))
+        .with_children(|banner| {
+            if let Some(ref t) = title.title {
+                banner.spawn((
+                    Text::new(t.clone()),
+                    TextColor(Color::srgb(1.0, 1.0, 1.0)),
+                    TextFont {
+                        font_size: FontSize::Px(20.0),
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                ));
+            }
+            if let Some(ref d) = title.description {
+                banner.spawn((
+                    Text::new(d.clone()),
+                    TextColor(Color::srgba(1.0, 1.0, 1.0, 0.75)),
+                    TextFont {
+                        font_size: FontSize::Px(14.0),
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                ));
+            }
+        });
 }
 
 /// Target filename stored as a resource so the observer can access it.

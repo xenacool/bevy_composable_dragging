@@ -11,6 +11,7 @@
 - [Curve Handles](./handles.md)
 - [Heightmaps](./heightmaps.md)
 - [HUDs](./huds.md)
+- [2D Control Widgets](./widgets.md)
 - [Text Labels](./labels.md)
 - [Radial Menus](./radial.md)
 - [App Content](./app-content.md)

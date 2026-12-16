@@ -270,7 +270,9 @@ fn push_subdivided(points: &mut Vec<Vec3>, from: Vec3, to: Vec3, max_step: Optio
 
 #[cfg(test)]
 mod tests {
-    use bevy::math::{Dir3, Vec2, Vec3};
+    #[cfg(feature = "basic-terrain")]
+    use bevy::math::Dir3;
+    use bevy::math::{Vec2, Vec3};
 
     use super::*;
     use crate::model::{DragLifecycleEvent, DragModel};

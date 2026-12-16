@@ -25,18 +25,33 @@ impl HudHost for Editor {
 }
 ```
 
-Register `HudPlugin` to keep the screen in sync with the window:
+Register `HudPlugin` to keep the screen in sync with the window. Chain `.with_overlay_camera(layer, order)` to spawn the orthographic HUD `Camera2d` (`ClearColorConfig::None`, `ScalingMode::FixedVertical` matching `hud_height`) automatically — `HudPlugin` also keeps any `HudOverlayCamera`'s `Msaa` synchronized with the active scene camera sharing the same `RenderTarget`:
 
 ```rust
+use bevy_composable_dragging::hud::{DEFAULT_LAYER, HudPlugin, HudProjectionCamera};
+
 App::new()
     .add_plugins(DefaultPlugins)
     .add_plugins(DraggablePlugin::new(Editor { screen: Screen::default() }, view))
-    .add_plugins(HudPlugin::<Editor>::new(720.0))
+    .add_plugins(
+        HudPlugin::<Editor>::new(720.0)
+            .with_overlay_camera(DEFAULT_LAYER, 1),
+    )
     .add_systems(Startup, |mut commands: Commands| {
         commands.spawn((Camera3d::default(), HudProjectionCamera));
     })
     .run();
 ```
+
+Query pointer coordinates in HUD logical units directly from `Screen`:
+
+```rust
+if let Some(hud_pos) = model.state().screen().cursor_in_hud(&window) {
+    // `hud_pos` is centered at (0, 0) with +Y up.
+}
+```
+
+`Screen::viewport_to_hud(viewport_pos, viewport_size)` performs the same conversion without a `Window` reference.
 
 ## Theme
 

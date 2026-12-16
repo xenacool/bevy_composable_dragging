@@ -72,27 +72,48 @@ let with_hole = terrain.with_holes(Vec2::new(2.0, 2.0), 1.0, true);
 let filled = with_hole.with_holes(Vec2::new(2.0, 2.0), 1.0, false);
 ```
 
-## Integration with Views
+## Continuous Segment Sweeps
 
-Drag a brush across the terrain using `across_plane`:
+Single-disc stamps leave beaded gaps when the cursor moves quickly. Sweep a brush or hole cut smoothly along any segment `[from, to]` using analytic distance-to-segment (and exact cell-slab coverage for holes):
 
 ```rust
-use bevy_composable_dragging::ops::across_plane;
-use bevy_composable_dragging::DragSpace;
+// Gap-free raised ridge along [from, to]
+let sculpted = terrain.raised_segment(from, to, &Brush {
+    center: to,
+    radius: 1.5,
+    amount: 0.4,
+    falloff: 0.9,
+});
 
-ViewNode::sphere("brush", 0.3)
-    .draggable_in(
-        DragSpace::plane(Vec3::ZERO, Dir3::Y),
-        || across_plane(brush_param, |state, delta| {
-            let mut s = state.clone();
-            s.brush.center += delta;
-            s.terrain = s.terrain.raised(&s.brush);
-            s
-        }),
-    )
+// In-place variant returning touched chunk indices
+let mut map = terrain.clone();
+let dirty_chunks = map.apply_segment(from, to, &brush);
+
+// Gap-free hole trench (even when radius < pitch / 2)
+let trench = terrain.with_holes_segment(from, to, 0.6, true);
 ```
 
-*Interactive 3x3-chunk `Heightmap` sculpted with `Brush`, `raised` (Raise/Lower), and `with_holes` (Cut/Fill with `HoleEdge::Smooth`). Run `cargo run --example heightmap_brush --features shapes-3d,basic-terrain`.*
+## Integration with Views
+
+Pair `DragSpace::heightfield` with `ops::paint_stroke` so rays hit the contoured 3D terrain directly, strokes accumulate continuously across fast drags, commit once on drop (one undo step in `DragHistory`), and revert completely on `Escape`:
+
+```rust
+use bevy::math::Vec3Swizzles;
+use bevy_composable_dragging::ops::paint_stroke;
+use bevy_composable_dragging::{DragSpace, ViewNode};
+
+let space = DragSpace::heightfield(state.terrain.clone());
+ViewNode::group("terrain-root")
+    .draggable_in(space, || {
+        paint_stroke(|state: &World, from, to| {
+            let mut next = state.clone();
+            next.terrain = next.terrain.raised_segment(from.xz(), to.xz(), &next.brush);
+            next
+        })
+    })
+```
+
+*Interactive 3x3-chunk `Heightmap` sculpted with `DragSpace::heightfield`, `ops::paint_stroke`, `raised_segment`, `with_holes_segment` (`HoleEdge::Smooth`), and `DragHistoryPlugin` undo/redo. Run `cargo run --example heightmap_brush --features shapes-3d,basic-terrain`.*
 
 For a full editor combining heightmaps, curve handles, and radial menus, see `kart_racer_editor` (`cargo run --example kart_racer_editor --features shapes-3d,basic-terrain`).
 

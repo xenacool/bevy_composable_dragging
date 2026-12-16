@@ -26,6 +26,28 @@ app.insert_resource(LabelsResource::<Editor>::new(labels, 3))
 
 The second argument to `LabelsResource::new` is the render layer for the labels. Choose a layer that no scene camera renders, otherwise the text would be drawn twice at the wrong size.
 
+If your scene camera renders a non-zero layer, tell `LabelsResource` with `.with_scene_layer(layer)`. Spawned `Text2d` entities automatically carry `Pickable::IGNORE` so they never block pointer hits, and `labels_fn` receives `model.preview_drop_state().unwrap_or_else(|| model.state())` so label text stays live during active drags.
+
+## 2D HUD-Layer Labels and Viewport Clamping
+
+Labels can follow 2D HUD nodes (such as `HudPlugin` panels or `widgets` controls) without needing a 3D layer-0 scene camera by selecting `LabelSpace::HudLayer(hud_layer)` per label or as the resource default:
+
+```rust
+use bevy_composable_dragging::hud::DEFAULT_LAYER as HUD_LAYER;
+use bevy_composable_dragging::label::{Label, LabelsResource};
+
+// Mix 3D scene labels and 2D HUD labels in one LabelPlugin:
+let hud_label = Label::new("btn", "Save", "save-button").in_hud_layer(HUD_LAYER);
+
+// Or default every label to a 2D HUD layer (works with zero 3D cameras):
+let res = LabelsResource::<Editor>::new(labels, 3).with_hud_layer(HUD_LAYER);
+
+// Clamp callout labels to stay at least 24px inside the viewport:
+let clamped = Label::new("callout", "Target", "node-0").clamped(Vec2::splat(24.0));
+```
+
+When an active camera renders `hud_layer` (such as `HudOverlayCamera`), HUD labels project through that camera so they stay aligned across every window resize and aspect ratio while still rendering at crisp 1:1 logical pixel font sizes. When no camera renders `hud_layer`, HUD labels position directly from the node's 2D `(x, y)` coordinates.
+
 ## How it works
 
 Whenever the state or the scene camera changes, the plugin projects each label's parent node through the scene camera to a screen pixel and moves the text there. A frame in which neither changed does no work, so a scene can hold tens of thousands of labels. For the same reason the labels function runs only when the state changes, and must depend on its two arguments alone. The label camera uses one world unit per logical pixel with the origin at the center of the window, so text has the exact pixel size requested regardless of window size or camera scaling mode.
@@ -43,6 +65,8 @@ Each `Label` has:
 - `color`: text color, defaulting to white.
 - `font_size`: font size in pixels, defaulting to 14.
 - `layer`: render layer, defaulting to 0.
+- `space`: optional `LabelSpace` override (`SceneProjected` or `HudLayer(usize)`).
+- `clamp_margin`: optional viewport edge margin in logical pixels (`.clamped(margin)`).
 
 ```rust
 Label::new("label-1", "Start", "node-1")
