@@ -89,7 +89,7 @@ impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
         Self::new(move |context| {
             let mut inner = self.compile(context);
             let dragged = context.dragged().to_owned();
-            let space = *context.space();
+            let space = context.space().clone();
             let options = options.clone();
             Box::new(move |pointer| {
                 let mut frame = inner(pointer);

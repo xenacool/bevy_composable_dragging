@@ -86,6 +86,20 @@ const DEFAULT_LABEL_DEPTH: f32 = 1.0;
 /// The default order of the label camera, high so that the text is drawn over every other camera.
 const DEFAULT_LABEL_CAMERA_ORDER: isize = 1000;
 
+/// How a [`Label`]'s anchor position is mapped into the label camera's logical pixel space.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LabelSpace {
+    /// Project the label's world position through the active camera rendering
+    /// [`LabelsResource::scene_layer`] (default: layer `0`).
+    #[default]
+    SceneProjected,
+    /// Position the label from a 2D HUD node's transform on `layer`: projects through the active
+    /// camera rendering `layer` when present (handling HUD scaling modes such as
+    /// [`HudPlugin`](crate::hud::HudPlugin)), or uses the node's `(x, y)` coordinates directly in
+    /// logical pixels when no camera renders `layer`.
+    HudLayer(usize),
+}
+
 /// Describes one text label.
 ///
 /// The key identifies the label across frames so the plugin keeps the same entity. The text is
@@ -110,6 +124,9 @@ pub struct Label {
     pub font_size: f32,
     /// The render layer of the label.
     pub layer: usize,
+    /// Optional coordinate space override. `None` inherits [`LabelsResource::default_space`]
+    /// (which defaults to [`LabelSpace::SceneProjected`]).
+    pub space: Option<LabelSpace>,
     /// Optional viewport edge margin (in logical pixels) to clamp the projected label inside the
     /// scene camera viewport. `None` leaves off-screen labels unclamped.
     pub clamp_margin: Option<Vec2>,
@@ -128,6 +145,7 @@ impl Label {
             color: Color::WHITE,
             font_size: DEFAULT_LABEL_SIZE,
             layer: 0,
+            space: None,
             clamp_margin: None,
         }
     }
@@ -144,6 +162,7 @@ impl Label {
             color: Color::WHITE,
             font_size: DEFAULT_LABEL_SIZE,
             layer: 0,
+            space: None,
             clamp_margin: None,
         }
     }
@@ -173,6 +192,21 @@ impl Label {
     #[must_use]
     pub fn on_layer(mut self, layer: usize) -> Self {
         self.layer = layer;
+        self
+    }
+
+    /// Sets how this label's anchor position is mapped into pixel space.
+    #[must_use]
+    pub fn in_space(mut self, space: LabelSpace) -> Self {
+        self.space = Some(space);
+        self
+    }
+
+    /// Positions this label in the 2D HUD space of `hud_layer` instead of projecting through the
+    /// 3D scene camera.
+    #[must_use]
+    pub fn in_hud_layer(mut self, hud_layer: usize) -> Self {
+        self.space = Some(LabelSpace::HudLayer(hud_layer));
         self
     }
 
@@ -237,6 +271,8 @@ pub struct LabelsResource<S> {
     pub layer: usize,
     /// The render layer of the scene camera used to project labels into screen space. Default is `0`.
     pub scene_layer: usize,
+    /// Default positioning space for labels whose [`Label::space`] is `None`.
+    pub default_space: LabelSpace,
     /// The depth of labels along the camera view direction. Positive values place labels in front
     /// of the scene; negative values behind. Default is 1.0.
     pub depth: f32,
@@ -256,6 +292,7 @@ impl<S> LabelsResource<S> {
             labels_fn: Box::new(labels_fn),
             layer,
             scene_layer: 0,
+            default_space: LabelSpace::SceneProjected,
             depth: DEFAULT_LABEL_DEPTH,
             camera_order: DEFAULT_LABEL_CAMERA_ORDER,
             _marker: PhantomData,
@@ -266,6 +303,22 @@ impl<S> LabelsResource<S> {
     #[must_use]
     pub fn with_scene_layer(mut self, layer: usize) -> Self {
         self.scene_layer = layer;
+        self
+    }
+
+    /// Sets the default [`LabelSpace`] for labels that do not override [`Label::space`].
+    #[must_use]
+    pub fn with_default_space(mut self, space: LabelSpace) -> Self {
+        self.default_space = space;
+        self
+    }
+
+    /// Convenience for [`with_default_space`](Self::with_default_space) with
+    /// [`LabelSpace::HudLayer`], positioning labels on the given 2D HUD layer by default without
+    /// requiring a 3D scene camera.
+    #[must_use]
+    pub fn with_hud_layer(mut self, hud_layer: usize) -> Self {
+        self.default_space = LabelSpace::HudLayer(hud_layer);
         self
     }
 
@@ -340,15 +393,84 @@ fn label_world_position(worlds: &HashMap<&str, Transform>, label: &Label) -> Opt
 }
 
 /// The pixel a label is drawn at, or `None` when it cannot be seen.
-fn label_pixel(world: Option<Vec3>, label: &Label, scene: Option<&SceneView>) -> Option<Vec2> {
-    let scene = scene?;
-    let mut pixel = scene.project(world?)? + label.offset;
-    if let Some(margin) = label.clamp_margin {
-        let half = scene.viewport * 0.5;
+fn label_pixel(
+    world: Option<Vec3>,
+    label: &Label,
+    default_space: LabelSpace,
+    scene_layer: usize,
+    views: &[(usize, Option<SceneView>)],
+    window_size: Option<Vec2>,
+) -> Option<Vec2> {
+    let world = world?;
+    let space = label.space.unwrap_or(default_space);
+    let (mut pixel, viewport) = match space {
+        LabelSpace::SceneProjected => {
+            let scene = lookup_view(views, scene_layer)?;
+            (scene.project(world)? + label.offset, Some(scene.viewport))
+        }
+        LabelSpace::HudLayer(hud_layer) => {
+            if let Some(hud_view) = lookup_view(views, hud_layer) {
+                (
+                    hud_view.project(world)? + label.offset,
+                    Some(hud_view.viewport),
+                )
+            } else {
+                // Direct 2D HUD fallback when no camera renders `hud_layer`.
+                if !world.is_finite() {
+                    return None;
+                }
+                (world.truncate() + label.offset, window_size)
+            }
+        }
+    };
+    if let (Some(margin), Some(viewport)) = (label.clamp_margin, viewport) {
+        let half = viewport * 0.5;
         let limit = (half - margin.max(Vec2::ZERO)).max(Vec2::ZERO);
         pixel = pixel.clamp(-limit, limit);
     }
     Some(pixel)
+}
+
+fn lookup_view(views: &[(usize, Option<SceneView>)], layer: usize) -> Option<&SceneView> {
+    views
+        .iter()
+        .find(|(candidate, _)| *candidate == layer)
+        .and_then(|(_, view)| view.as_ref())
+}
+
+/// Collects the distinct camera layers referenced by `wanted` and `labels_res`, sorted for
+/// deterministic comparison against the cached camera snapshots.
+fn collect_layer_views(
+    wanted: &[Label],
+    default_space: LabelSpace,
+    scene_layer: usize,
+    cameras: &SceneCameras,
+    windows: &Query<&Window, With<PrimaryWindow>>,
+) -> Vec<(usize, Option<SceneView>)> {
+    let mut layers = Vec::with_capacity(2);
+    let mut add = |layer: usize| {
+        if !layers.contains(&layer) {
+            layers.push(layer);
+        }
+    };
+    if wanted.is_empty() {
+        match default_space {
+            LabelSpace::SceneProjected => add(scene_layer),
+            LabelSpace::HudLayer(hud_layer) => add(hud_layer),
+        }
+    } else {
+        for label in wanted {
+            match label.space.unwrap_or(default_space) {
+                LabelSpace::SceneProjected => add(scene_layer),
+                LabelSpace::HudLayer(hud_layer) => add(hud_layer),
+            }
+        }
+    }
+    layers.sort_unstable();
+    layers
+        .into_iter()
+        .map(|layer| (layer, find_scene_view(cameras, windows, layer)))
+        .collect()
 }
 
 /// What the sync system remembers from one frame to the next, so that a frame in which neither
@@ -361,8 +483,10 @@ struct LabelCache {
     index: HashMap<String, usize>,
     /// The world position every wanted label is attached to.
     worlds: Vec<Option<Vec3>>,
-    /// The camera the labels were last placed with.
-    scene: Option<SceneView>,
+    /// The camera views per referenced layer that the labels were last placed with.
+    views: Vec<(usize, Option<SceneView>)>,
+    /// Last primary window size (used when direct HUD fallback clamping is active).
+    window_size: Option<Vec2>,
 }
 
 impl LabelCache {
@@ -402,16 +526,28 @@ fn sync_labels_system<S: Clone + Send + Sync + 'static>(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut cache: Local<LabelCache>,
 ) {
-    let scene = find_scene_view(&cameras, &windows, labels_res.scene_layer);
     let rebuilt = model.is_changed() || labels_res.is_changed();
-    if !rebuilt && scene == cache.scene && existing.iter().len() == cache.index.len() {
-        return;
-    }
     if rebuilt {
         let state = model.preview_drop_state().unwrap_or_else(|| model.state());
         cache.rebuild((labels_res.labels_fn)(state, model.view()), model.view());
     }
-    cache.scene = scene;
+    let window_size = windows.single().ok().map(Window::size);
+    let views = collect_layer_views(
+        &cache.wanted,
+        labels_res.default_space,
+        labels_res.scene_layer,
+        &cameras,
+        &windows,
+    );
+    if !rebuilt
+        && views == cache.views
+        && window_size == cache.window_size
+        && existing.iter().len() == cache.index.len()
+    {
+        return;
+    }
+    cache.views = views;
+    cache.window_size = window_size;
 
     let (layer, depth) = (labels_res.layer, labels_res.depth);
     let mut seen = vec![false; cache.wanted.len()];
@@ -432,7 +568,14 @@ fn sync_labels_system<S: Clone + Send + Sync + 'static>(
         if text.0 != label.text {
             text.0.clone_from(&label.text);
         }
-        match label_pixel(cache.worlds[position], label, scene.as_ref()) {
+        match label_pixel(
+            cache.worlds[position],
+            label,
+            labels_res.default_space,
+            labels_res.scene_layer,
+            &cache.views,
+            cache.window_size,
+        ) {
             Some(pixel) => {
                 let translation = pixel.extend(depth);
                 if transform.translation != translation {
@@ -460,11 +603,17 @@ fn sync_labels_system<S: Clone + Send + Sync + 'static>(
         if seen[position] || cache.index[&label.key] != position {
             continue;
         }
-        let (translation, visibility) =
-            match label_pixel(cache.worlds[position], label, scene.as_ref()) {
-                Some(pixel) => (pixel.extend(depth), Visibility::Inherited),
-                None => (Vec3::ZERO, Visibility::Hidden),
-            };
+        let (translation, visibility) = match label_pixel(
+            cache.worlds[position],
+            label,
+            labels_res.default_space,
+            labels_res.scene_layer,
+            &cache.views,
+            cache.window_size,
+        ) {
+            Some(pixel) => (pixel.extend(depth), Visibility::Inherited),
+            None => (Vec3::ZERO, Visibility::Hidden),
+        };
         commands.spawn((
             LabelMarker(label.key.clone()),
             Text2d::new(label.text.clone()),
@@ -1125,5 +1274,98 @@ mod tests {
         // Tiny viewport smaller than 2 * margin clamps safely to (0, 0) without panicking.
         let mut tiny = scene_app((30, 20), flat_camera, demo(0), view_at, clamped_label);
         assert_pixel(the_label(&mut tiny).0, Vec2::ZERO);
+    }
+
+    #[test]
+    fn hud_layer_labels_work_with_scaled_hud_camera_and_zero_3d_cameras() {
+        fn hud_view(_: &Demo) -> View<Demo> {
+            View::new().with(
+                ViewNode::rectangle("hud-btn", Vec2::new(120.0, 40.0))
+                    .flat()
+                    .on_layer(2)
+                    .at_xy(Vec2::new(320.0, 180.0)),
+            )
+        }
+        fn hud_labels(_: &Demo, _: &View<Demo>) -> Vec<Label> {
+            vec![Label::new("btn", "Save", "hud-btn").with_offset(Vec2::new(0.0, 10.0))]
+        }
+
+        // Pure HUD app: NO layer-0 3D camera at all, only a 720-tall HUD Camera2d on layer 2 in a 1920x1080 window.
+        let mut app = App::new();
+        app.add_plugins(TransformPlugin);
+        app.world_mut().spawn((
+            PrimaryWindow,
+            Window {
+                resolution: (1920, 1080).into(),
+                ..default()
+            },
+        ));
+        app.add_systems(Startup, |mut commands: Commands| {
+            commands.spawn((
+                Camera2d,
+                RenderLayers::layer(2),
+                Camera {
+                    order: 10,
+                    clear_color: ClearColorConfig::None,
+                    ..default()
+                },
+                Projection::Orthographic(OrthographicProjection {
+                    scaling_mode: ScalingMode::FixedVertical {
+                        viewport_height: 720.0,
+                    },
+                    ..OrthographicProjection::default_2d()
+                }),
+            ));
+        });
+        app.insert_resource(DragModel::new(demo(0), hud_view))
+            .insert_resource(LabelsResource::<Demo>::new(hud_labels, 3).with_hud_layer(2))
+            .add_plugins(LabelPlugin::<Demo>::default());
+        app.update();
+        app.update();
+
+        // 1920x1080 scales 720 HUD height by 1.5x: (320, 180) HUD -> (480, 270) px + (0, 10) offset.
+        let (translation, visibility) = the_label(&mut app);
+        assert_ne!(visibility, Visibility::Hidden);
+        assert_pixel(translation, Vec2::new(480.0, 280.0));
+    }
+
+    #[test]
+    fn mixed_scene_and_hud_labels_coexist_and_direct_hud_fallback_works_without_cameras() {
+        fn mixed_view(_: &Demo) -> View<Demo> {
+            View::new()
+                .with(ViewNode::rectangle("scene-box", Vec2::ONE).at_xy(Vec2::new(-2.0, 1.0)))
+                .with(
+                    ViewNode::rectangle("hud-chip", Vec2::new(80.0, 30.0))
+                        .flat()
+                        .on_layer(2)
+                        .at_xy(Vec2::new(200.0, -100.0)),
+                )
+        }
+        fn mixed_labels(_: &Demo, _: &View<Demo>) -> Vec<Label> {
+            vec![
+                Label::new("scene", "3D", "scene-box"),
+                Label::new("hud", "HUD", "hud-chip").in_hud_layer(2),
+            ]
+        }
+
+        // Layer-0 scene camera exists, NO layer-2 HUD camera -> `hud` falls back to direct 2D pixel coords.
+        let mut app = scene_app((1280, 720), flat_camera, demo(0), mixed_view, mixed_labels);
+        let mut positions = HashMap::new();
+        for (marker, transform, visibility) in app
+            .world_mut()
+            .query::<(&LabelMarker, &Transform, &Visibility)>()
+            .iter(app.world())
+        {
+            positions.insert(marker.0.clone(), (transform.translation, *visibility));
+        }
+        assert_eq!(positions.len(), 2);
+        let (scene_pos, scene_vis) = positions["scene"];
+        assert_ne!(scene_vis, Visibility::Hidden);
+        // `flat_camera` fits 8 vertical world units in 720px (90 px/unit): (-2, 1) -> (-180, 90).
+        assert_pixel(scene_pos, Vec2::new(-180.0, 90.0));
+
+        let (hud_pos, hud_vis) = positions["hud"];
+        assert_ne!(hud_vis, Visibility::Hidden);
+        assert_pixel(hud_pos, Vec2::new(200.0, -100.0));
     }
 }

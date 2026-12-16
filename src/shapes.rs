@@ -383,9 +383,18 @@ impl Looks<'_> {
         entity.remove::<Mesh2d>();
     }
 
+    /// Removes all engine-managed mesh components from `entity` when parking it in the recycle pool.
+    pub(crate) fn remove_mesh(entity: &mut EntityCommands) {
+        entity.remove::<Mesh3d>().remove::<Aabb>();
+        #[cfg(feature = "gradmesh")]
+        entity.remove::<Mesh2d>();
+    }
+
     /// Removes all engine-managed material components from `entity`.
     pub(crate) fn remove_managed_materials(entity: &mut EntityCommands) {
-        entity.remove::<MeshMaterial3d<StandardMaterial>>();
+        entity
+            .remove::<MeshMaterial3d<StandardMaterial>>()
+            .remove::<NotShadowCaster>();
         #[cfg(feature = "gradmesh")]
         entity
             .remove::<MeshMaterial3d<GradMeshMaterial>>()

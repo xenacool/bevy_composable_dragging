@@ -5,15 +5,133 @@
 //! world positions and node transforms, so a drag on the ground, along an axis and on a
 //! transform gizmo share one code path.
 
+use std::fmt;
+
 use bevy::math::{Dir3, Vec2, Vec3};
 use bevy::prelude::Ray3d;
+
+use crate::owned::owned_fn;
 
 /// A ray that is closer to parallel with an axis than this (the sine of the angle) cannot place
 /// the pointer on it reliably.
 const PARALLEL_LIMIT: f32 = 1e-4;
 
-/// Where a drag moves the pointer to: a plane or an axis of the world.
-#[derive(Clone, Copy, Debug, PartialEq)]
+owned_fn! {
+    /// Intersects a pointer ray with a custom surface, returning a world hit point.
+    SurfaceRay<>, SurfaceRayCall, (ray: Ray3d) -> Option<Vec3>
+}
+
+owned_fn! {
+    /// Projects a world point onto the nearest point on a custom surface.
+    SurfaceProject<>, SurfaceProjectCall, (world: Vec3) -> Vec3
+}
+
+owned_fn! {
+    /// Evaluates the outward surface normal at a world point.
+    SurfaceNormal<>, SurfaceNormalCall, (world: Vec3) -> Dir3
+}
+
+/// Custom raycast and point-projection surface backing [`DragSpace::Surface`].
+///
+/// Built with single-owner cloneable closures (no shared ownership / `Arc`) so arbitrary surfaces
+/// such as heightfields, multi-deck floors, or analytic curved shells compose directly with grab
+/// offsets, [`Snap`](crate::ops::Snap), [`Constraint`](crate::Constraint), and drop transitions.
+#[derive(Clone)]
+pub struct SurfaceSpace {
+    origin: Vec3,
+    default_normal: Dir3,
+    ray: SurfaceRay,
+    project: Option<SurfaceProject>,
+    normal: Option<SurfaceNormal>,
+}
+
+impl fmt::Debug for SurfaceSpace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SurfaceSpace")
+            .field("origin", &self.origin)
+            .field("default_normal", &self.default_normal)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SurfaceSpace {
+    /// Creates a surface from a raycast function, using `Vec3::ZERO` as origin and `Dir3::Y` as
+    /// default normal.
+    #[must_use]
+    pub fn new(ray: impl Fn(Ray3d) -> Option<Vec3> + Clone + Send + Sync + 'static) -> Self {
+        Self {
+            origin: Vec3::ZERO,
+            default_normal: Dir3::Y,
+            ray: SurfaceRay::new(ray),
+            project: None,
+            normal: None,
+        }
+    }
+
+    /// Sets the reference origin for local tangent coordinates.
+    #[must_use]
+    pub fn with_origin(mut self, origin: Vec3) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    /// Sets the fallback normal used for tangent basis and floating lift.
+    #[must_use]
+    pub fn with_normal(mut self, normal: Dir3) -> Self {
+        self.default_normal = normal;
+        self
+    }
+
+    /// Sets a custom world-point projection onto the surface.
+    #[must_use]
+    pub fn with_project(
+        mut self,
+        project: impl Fn(Vec3) -> Vec3 + Clone + Send + Sync + 'static,
+    ) -> Self {
+        self.project = Some(SurfaceProject::new(project));
+        self
+    }
+
+    /// Sets a per-point surface normal evaluator.
+    #[must_use]
+    pub fn with_normal_fn(
+        mut self,
+        normal: impl Fn(Vec3) -> Dir3 + Clone + Send + Sync + 'static,
+    ) -> Self {
+        self.normal = Some(SurfaceNormal::new(normal));
+        self
+    }
+
+    /// Resolves `ray` against the surface, rejecting non-finite hits.
+    #[must_use]
+    pub fn resolve(&self, ray: Ray3d) -> Option<Vec3> {
+        self.ray.call(ray).filter(|point| point.is_finite())
+    }
+
+    /// Projects `world` onto the surface if a projection function was provided.
+    #[must_use]
+    pub fn project_point(&self, world: Vec3) -> Vec3 {
+        self.project.as_ref().map_or(world, |project| {
+            let projected = project.call(world);
+            if projected.is_finite() {
+                projected
+            } else {
+                world
+            }
+        })
+    }
+
+    /// Evaluates the surface normal at `world`, falling back to `default_normal`.
+    #[must_use]
+    pub fn normal_at(&self, world: Vec3) -> Dir3 {
+        self.normal
+            .as_ref()
+            .map_or(self.default_normal, |normal| normal.call(world))
+    }
+}
+
+/// Where a drag moves the pointer to: a plane, an axis, a camera-facing plane, or a custom surface.
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum DragSpace {
     /// The pointer is where the ray hits the plane through `origin` with the given `normal`.
@@ -34,6 +152,31 @@ pub enum DragSpace {
     /// A plane through the dragged node that faces the camera, fixed when the drag is pressed.
     /// It is turned into a [`Plane`](Self::Plane) at press time and never resolves rays itself.
     Screen,
+    /// A custom raycast / projection surface (heightfield, curved shell, multi-deck floor, etc.).
+    Surface(SurfaceSpace),
+}
+
+impl PartialEq for DragSpace {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Plane { origin, normal },
+                Self::Plane {
+                    origin: other_origin,
+                    normal: other_normal,
+                },
+            ) => origin == other_origin && normal == other_normal,
+            (
+                Self::Axis { origin, direction },
+                Self::Axis {
+                    origin: other_origin,
+                    direction: other_direction,
+                },
+            ) => origin == other_origin && direction == other_direction,
+            (Self::Screen, Self::Screen) => true,
+            _ => false,
+        }
+    }
 }
 
 impl Default for DragSpace {
@@ -70,6 +213,44 @@ impl DragSpace {
         Self::Screen
     }
 
+    /// A custom raycast surface space.
+    #[must_use]
+    pub fn surface(ray: impl Fn(Ray3d) -> Option<Vec3> + Clone + Send + Sync + 'static) -> Self {
+        Self::Surface(SurfaceSpace::new(ray))
+    }
+
+    /// A custom surface space configured with a [`SurfaceSpace`] builder (origin, normal, and
+    /// point projection).
+    #[must_use]
+    pub fn surface_space(surface: SurfaceSpace) -> Self {
+        Self::Surface(surface)
+    }
+
+    /// A drag space projected onto a [`Heightmap`](crate::heightmap::Heightmap) surface using
+    /// [`Heightmap::hit`](crate::heightmap::Heightmap::hit),
+    /// [`Heightmap::surface`](crate::heightmap::Heightmap::surface), and
+    /// [`Heightmap::normal_at`](crate::heightmap::Heightmap::normal_at).
+    #[cfg(feature = "basic-terrain")]
+    #[must_use]
+    pub fn heightfield(map: crate::heightmap::Heightmap) -> Self {
+        let origin = Vec3::new(map.grid().origin.x, map.base(), map.grid().origin.y);
+        let ray_map = map.clone();
+        let proj_map = map.clone();
+        let norm_map = map;
+        Self::Surface(
+            SurfaceSpace::new(move |ray| ray_map.hit(ray))
+                .with_origin(origin)
+                .with_normal(Dir3::Y)
+                .with_project(move |world| {
+                    let y = proj_map.surface(Vec2::new(world.x, world.z));
+                    Vec3::new(world.x, y, world.z)
+                })
+                .with_normal_fn(move |world| {
+                    Dir3::new(norm_map.normal_at(Vec2::new(world.x, world.z))).unwrap_or(Dir3::Y)
+                }),
+        )
+    }
+
     /// The space as it is during the drag. A [`Screen`](Self::Screen) space becomes the plane
     /// through `through` that faces against `camera_forward`; other spaces stay as they are.
     #[must_use]
@@ -87,21 +268,21 @@ impl DragSpace {
     /// (a ray parallel to a plane, or pointing away from it, or an axis along the ray).
     #[must_use]
     pub fn resolve(&self, ray: Ray3d) -> Option<Vec3> {
-        match *self {
+        match self {
             Self::Plane { origin, normal } => {
                 let denominator = normal.dot(*ray.direction);
                 if denominator.abs() < f32::EPSILON {
                     return None;
                 }
-                let distance = normal.dot(origin - ray.origin) / denominator;
+                let distance = normal.dot(*origin - ray.origin) / denominator;
                 (distance >= 0.0).then(|| ray.get_point(distance))
             }
             Self::Axis { origin, direction } => {
                 // The nearest points of two skew lines: reject rays whose closest approach falls
                 // behind the ray origin (`ray_distance < 0`), matching `Plane::resolve`.
-                let along = *direction;
+                let along = **direction;
                 let toward = *ray.direction;
-                let offset = origin - ray.origin;
+                let offset = *origin - ray.origin;
                 let cosine = along.dot(toward);
                 let denominator = 1.0 - cosine * cosine;
                 if denominator < PARALLEL_LIMIT * PARALLEL_LIMIT {
@@ -114,39 +295,55 @@ impl DragSpace {
                     return None;
                 }
                 let distance = (cosine * ray_dot - axis_dot) / denominator;
-                Some(origin + along * distance)
+                Some(*origin + along * distance)
             }
             Self::Screen => None,
+            Self::Surface(surface) => surface.resolve(ray),
         }
     }
 
     /// The point of the space nearest to `world`.
     #[must_use]
     pub fn project_point(&self, world: Vec3) -> Vec3 {
-        match *self {
-            Self::Plane { origin, normal } => world - *normal * normal.dot(world - origin),
-            Self::Axis { origin, direction } => origin + *direction * direction.dot(world - origin),
+        match self {
+            Self::Plane { origin, normal } => world - **normal * normal.dot(world - *origin),
+            Self::Axis { origin, direction } => {
+                *origin + **direction * direction.dot(world - *origin)
+            }
             Self::Screen => world,
+            Self::Surface(surface) => surface.project_point(world),
         }
     }
 
-    /// The direction the space faces: the normal of a plane, the direction of an axis. A node
-    /// that floats while dragged is lifted along it.
+    /// The direction the space faces: the normal of a plane, the direction of an axis, or the
+    /// default normal of a custom surface. A node that floats while dragged is lifted along it.
     #[must_use]
     pub fn normal(&self) -> Dir3 {
-        match *self {
-            Self::Plane { normal, .. } => normal,
-            Self::Axis { direction, .. } => direction,
+        match self {
+            Self::Plane { normal, .. } => *normal,
+            Self::Axis { direction, .. } => *direction,
             Self::Screen => Dir3::Z,
+            Self::Surface(surface) => surface.default_normal,
+        }
+    }
+
+    /// The surface normal at `world` for [`Surface`](Self::Surface), or [`normal`](Self::normal)
+    /// for analytic spaces.
+    #[must_use]
+    pub fn normal_at(&self, world: Vec3) -> Dir3 {
+        match self {
+            Self::Surface(surface) => surface.normal_at(world),
+            _ => self.normal(),
         }
     }
 
     /// The origin of the space.
     #[must_use]
     pub fn origin(&self) -> Vec3 {
-        match *self {
-            Self::Plane { origin, .. } | Self::Axis { origin, .. } => origin,
+        match self {
+            Self::Plane { origin, .. } | Self::Axis { origin, .. } => *origin,
             Self::Screen => Vec3::ZERO,
+            Self::Surface(surface) => surface.origin,
         }
     }
 
@@ -154,14 +351,14 @@ impl DragSpace {
     /// weights. The basis of the XY plane is `(X, Y)`, and an axis has the direction as its first
     /// axis.
     fn basis(&self) -> (Vec3, Vec3) {
-        match *self {
+        match self {
             Self::Plane { normal, .. } => {
                 let reference = if normal.x.abs() < 0.9 {
                     Vec3::X
                 } else {
                     Vec3::Y
                 };
-                let u = (reference - *normal * normal.dot(reference)).normalize();
+                let u = (reference - **normal * normal.dot(reference)).normalize();
                 (u, normal.cross(u))
             }
             Self::Axis { direction, .. } => {
@@ -170,10 +367,20 @@ impl DragSpace {
                 } else {
                     Vec3::Y
                 };
-                let v = (reference - *direction * direction.dot(reference)).normalize();
-                (*direction, v)
+                let v = (reference - **direction * direction.dot(reference)).normalize();
+                (**direction, v)
             }
             Self::Screen => (Vec3::X, Vec3::Y),
+            Self::Surface(surface) => {
+                let normal = surface.default_normal;
+                let reference = if normal.x.abs() < 0.9 {
+                    Vec3::X
+                } else {
+                    Vec3::Y
+                };
+                let u = (reference - *normal * normal.dot(reference)).normalize();
+                (u, normal.cross(u))
+            }
         }
     }
 
@@ -313,7 +520,7 @@ mod tests {
                 .is_none()
         );
         let other = DragSpace::world_plane(1.0);
-        assert_eq!(other.fixed(Dir3::NEG_Z, Vec3::ZERO), other);
+        assert_eq!(other.clone().fixed(Dir3::NEG_Z, Vec3::ZERO), other);
     }
 
     #[test]
@@ -447,6 +654,108 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn custom_surface_space_resolves_projects_and_rejects_non_finite_hits() {
+        // Parabolic dish y = 0.25 * (x^2 + z^2): intersect vertical rays and reject NaN.
+        let surface = DragSpace::surface_space(
+            SurfaceSpace::new(|ray: Ray3d| {
+                if ray.origin.x > 100.0 {
+                    return Some(Vec3::NAN);
+                }
+                if ray.direction.y >= -1e-4 {
+                    return None;
+                }
+                let x = ray.origin.x;
+                let z = ray.origin.z;
+                let y = 0.25 * (x * x + z * z);
+                (ray.origin.y >= y).then_some(Vec3::new(x, y, z))
+            })
+            .with_project(|p| Vec3::new(p.x, 0.25 * (p.x * p.x + p.z * p.z), p.z))
+            .with_normal_fn(|p| {
+                Dir3::new(Vec3::new(-0.5 * p.x, 1.0, -0.5 * p.z)).unwrap_or(Dir3::Y)
+            }),
+        );
+        let hit = surface
+            .resolve(Ray3d::new(Vec3::new(2.0, 10.0, 0.0), Dir3::NEG_Y))
+            .expect("hits dish");
+        assert!(hit.distance(Vec3::new(2.0, 1.0, 0.0)) < 1e-5);
+        assert!(
+            surface
+                .resolve(Ray3d::new(Vec3::new(200.0, 10.0, 0.0), Dir3::NEG_Y))
+                .is_none(),
+            "non-finite hits must be rejected"
+        );
+        let projected = surface.project_point(Vec3::new(2.0, 99.0, 2.0));
+        assert!(projected.distance(Vec3::new(2.0, 2.0, 2.0)) < 1e-5);
+        assert!(surface.normal_at(Vec3::new(2.0, 1.0, 0.0)).x < 0.0);
+    }
+
+    #[cfg(feature = "basic-terrain")]
+    #[test]
+    fn heightfield_drag_space_matches_heightmap_hit_and_composes_with_across_plane() {
+        use crate::heightmap::{Brush, Grid, Heightmap};
+        use crate::ops::{Snap, across_plane};
+        use crate::{DragModel, View, ViewNode};
+
+        #[derive(Clone, Debug, PartialEq)]
+        struct Marker {
+            pos: Vec3,
+            map: Heightmap,
+        }
+
+        let grid = Grid::new(bevy::math::UVec2::splat(2), 8, Vec2::splat(-4.0), 0.5);
+        let map = Heightmap::new(grid, 0.0, -2.0, 4.0).raised(&Brush {
+            center: Vec2::new(1.0, 1.0),
+            radius: 2.5,
+            amount: 2.0,
+            falloff: 1.0,
+        });
+        let space = DragSpace::heightfield(map.clone());
+        let ray = Ray3d::new(Vec3::new(1.0, 8.0, 1.0), Dir3::NEG_Y);
+        let direct = map.hit(ray).expect("heightmap hit");
+        let resolved = space.resolve(ray).expect("drag space hit");
+        assert!(resolved.distance(direct) < 1e-5);
+
+        // Composes with `across_plane` + `Snap` + `DragModel` while keeping marker on terrain.
+
+        let start_y = map.surface(Vec2::ZERO);
+        let initial = Marker {
+            pos: Vec3::new(0.0, start_y, 0.0),
+            map: map.clone(),
+        };
+        let mut model = DragModel::new(initial, |m: &Marker| {
+            let map_for_space = m.map.clone();
+            let map_for_apply = m.map.clone();
+            View::new().with(
+                ViewNode::rectangle("marker", Vec2::ONE)
+                    .at(m.pos)
+                    .draggable_in(DragSpace::heightfield(map_for_space), move || {
+                        let map_snap = map_for_apply.clone();
+                        across_plane(move |m: &Marker, delta| {
+                            let next_xz = Vec2::new(m.pos.x + delta.x, m.pos.z + delta.z);
+                            let y = map_snap.surface(next_xz);
+                            Marker {
+                                pos: Vec3::new(next_xz.x, y, next_xz.y),
+                                map: m.map.clone(),
+                            }
+                        })
+                        .snap(Snap::step(0.5))
+                        .into()
+                    }),
+            )
+        });
+        model.set_transition_duration(0.0);
+        assert!(model.begin_drag("marker", Vec3::new(0.0, start_y, 0.0)));
+        assert!(model.update_drag(Vec3::new(1.05, 5.0, 0.95)));
+        let (_, after) = model.commit_drag().expect("commit on heightfield");
+        assert!((after.pos.x - 1.0).abs() < 1e-4, "{:?}", after.pos);
+        assert!((after.pos.z - 1.0).abs() < 1e-4, "{:?}", after.pos);
+        assert!(
+            (after.pos.y - map.surface(Vec2::new(1.0, 1.0))).abs() < 1e-4,
+            "marker must ride terrain surface"
+        );
     }
 
     #[test]

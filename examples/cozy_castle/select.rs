@@ -127,7 +127,7 @@ mod tests {
         let node_ref = view.get(node).unwrap();
         let spec = node_ref.drag_spec(castle).unwrap();
         let anchor = view.world_position(node).unwrap();
-        let space = match node_ref.drag_space.unwrap() {
+        let space = match node_ref.drag_space.clone().unwrap() {
             DragSpace::Screen => DragSpace::plane(anchor, Dir3::Z),
             other => other,
         };

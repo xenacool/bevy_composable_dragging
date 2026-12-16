@@ -98,7 +98,7 @@ where
         };
         let part_context = DragContext::with_view_fn(part_view, dragged.clone(), lens.get(&whole))
             .with_grab_offset(context.grab_offset())
-            .with_space(*context.space());
+            .with_space(context.space().clone());
         let mut inner = spec.compile(&part_context);
         let lens = lens.clone();
         Box::new(move |pointer| lift(&lens, &whole, &whole_view_fn, &dragged, inner(pointer)))

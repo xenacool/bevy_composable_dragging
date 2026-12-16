@@ -18,6 +18,7 @@ pub mod graph;
 pub mod handles;
 #[cfg(feature = "basic-terrain")]
 pub mod heightmap;
+pub mod history;
 #[cfg(feature = "gradmesh")]
 pub mod hud;
 #[cfg(feature = "pbr")]
@@ -55,11 +56,12 @@ pub use blend::{Blend, Presence};
 pub use constraint::Constraint;
 #[cfg(feature = "pbr")]
 pub use geometry::MeshGeometry;
+pub use history::{DragHistory, DragHistoryPlugin};
 #[cfg(feature = "gradmesh")]
 pub use geometry::RenderConfig;
 pub use geometry::{Bounds, Geometry};
 #[cfg(feature = "pbr")]
-pub use input::DragPlane;
+pub use input::{DragPlane, TouchConfig};
 pub use lerp::{blend_views, lerp_transform, lerp_views};
 pub use model::{DragLifecycleEvent, DragModel};
 pub use param::Param;
@@ -70,6 +72,6 @@ pub use render::{DragNode, NodeEntities};
 pub use rendering::Rendering;
 #[cfg(feature = "gradmesh")]
 pub use sdf::SdfShape;
-pub use space::{DragSpace, Pointer};
+pub use space::{DragSpace, Pointer, SurfaceSpace};
 pub use spec::DragSpec;
 pub use view::{DragFactory, GIZMO_LAYER, Hit, NodeId, View, ViewNode};

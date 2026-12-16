@@ -119,7 +119,7 @@ pub fn between_with<S: Clone + Send + Sync + 'static>(
         let mut states = Vec::new();
         let mut views: Vec<View<S>> = Vec::new();
         let mut anchors = Vec::new();
-        let space = *context.space();
+        let space = context.space().clone();
         for target in &targets {
             let view = context.render(target);
             if let Some(anchor) = context.anchor_in(&view) {

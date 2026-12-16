@@ -42,7 +42,7 @@ fn follow<S: Clone + Send + Sync + 'static>(
         };
         let context = DragContext::with_view_fn(context.view_fn(), dragged.clone(), state.clone())
             .with_grab_offset(context.grab_offset())
-            .with_space(*context.space());
+            .with_space(context.space().clone());
         spec.compile(&context)
     })
 }

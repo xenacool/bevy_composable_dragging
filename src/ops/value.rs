@@ -237,7 +237,7 @@ where
 {
     DragSpec::new(move |context: &DragContext<S>| {
         let state = context.start_state().clone();
-        let space = *context.space();
+        let space = context.space().clone();
         let anchor = context
             .anchor_in(&context.render(&state))
             .map_or(space.origin(), |anchor| space.project_point(anchor));
@@ -307,7 +307,7 @@ fn axis_measure(
     _grab: Vec3,
     config: TrackConfig,
 ) -> Measure<f32> {
-    let space = *space;
+    let space = space.clone();
     let origin = space.local(anchor).x;
     Box::new(move |pointer| {
         let raw = space.local(pointer.point).x - origin;
@@ -321,7 +321,7 @@ fn around_measure(
     grab: Vec3,
     config: TrackConfig,
 ) -> Measure<f32> {
-    let space = *space;
+    let space = space.clone();
     let angle_of = move |world: Vec3| {
         let local = space.local(world);
         local.y.atan2(local.x)
@@ -344,7 +344,7 @@ fn plane_measure(
     _grab: Vec3,
     config: TrackConfig,
 ) -> Measure<Vec3> {
-    let space = *space;
+    let space = space.clone();
     let start = space.local(anchor);
     let origin = space.from_local(Vec2::ZERO);
     Box::new(move |pointer| {

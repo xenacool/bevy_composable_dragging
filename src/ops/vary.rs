@@ -166,7 +166,7 @@ fn solve<S: Clone + Send + Sync + 'static>(
         let build = build.clone();
         let view_fn = context.view_fn();
         let dragged = context.dragged().to_owned();
-        let space = *context.space();
+        let space = context.space().clone();
         let steps = steps.clone();
         let constraint = options.constraint.clone();
         let pins = options.pins.clone();

@@ -12,8 +12,9 @@ use crate::behavior::ViewFn;
 #[cfg(feature = "gradmesh")]
 use crate::geometry::RenderConfig;
 use crate::input::{
-    DragInputState, DragPlane, clear_frame_capture, deactivate_if_inactive, drive_click_lock,
-    finish_pointer_input, on_click, on_drag, on_drag_end, on_drag_start, on_press,
+    DragInputState, DragPlane, TouchConfig, clear_frame_capture, deactivate_if_inactive,
+    drive_click_lock, finish_pointer_input, on_click, on_drag, on_drag_end, on_drag_start,
+    on_press,
 };
 use crate::model::DragModel;
 use crate::render::{NodeEntities, sync_nodes};
@@ -84,6 +85,7 @@ pub struct DraggablePlugin<S> {
     click_lock: bool,
     escape_cancel: bool,
     active: bool,
+    touch_config: Option<TouchConfig>,
     #[cfg(feature = "gradmesh")]
     render_config: Option<RenderConfig>,
     rendering: Rendering,
@@ -103,6 +105,7 @@ impl<S> DraggablePlugin<S> {
             click_lock: false,
             escape_cancel: true,
             active: true,
+            touch_config: None,
             #[cfg(feature = "gradmesh")]
             render_config: None,
             rendering: Rendering::default(),
@@ -155,6 +158,13 @@ impl<S> DraggablePlugin<S> {
     #[must_use]
     pub fn with_active(mut self, active: bool) -> Self {
         self.active = active;
+        self
+    }
+
+    /// Configures touch hit-slop inflation and multi-touch camera handoff via [`TouchConfig`].
+    #[must_use]
+    pub fn with_touch_config(mut self, config: TouchConfig) -> Self {
+        self.touch_config = Some(config);
         self
     }
 
@@ -225,6 +235,11 @@ impl<S: Clone + Send + Sync + 'static> Plugin for DraggablePlugin<S> {
             app.insert_resource(config);
         } else {
             app.init_resource::<RenderConfig>();
+        }
+        if let Some(config) = self.touch_config {
+            app.insert_resource(config);
+        } else {
+            app.init_resource::<TouchConfig>();
         }
         app.insert_resource(model)
             .insert_resource(DragInputState::<S>::new(self.escape_cancel))

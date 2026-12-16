@@ -687,7 +687,7 @@ impl<S> ViewNode<S> {
             rendering: self.rendering,
             layer: self.layer,
             drag: None,
-            drag_space: self.drag_space,
+            drag_space: self.drag_space.clone(),
             click_lock: self.click_lock,
             material: self.material.clone(),
             scene: None,
@@ -821,7 +821,7 @@ impl<S> View<S> {
         let (Some(node), Some(world)) = (self.get(id), self.world_transform(id)) else {
             return false;
         };
-        intersect(ray, &world, &node.geometry).is_some()
+        intersect(ray, &world, &node.geometry, 0.0).is_some()
     }
 
     /// The node the ray hits first, testing the oriented bounds of every node: an ellipsoid for
@@ -840,42 +840,111 @@ impl<S> View<S> {
     /// does not show that layer, so they remain clickable when scene geometry covers them.
     #[must_use]
     pub fn hit_test_in(&self, ray: Ray3d, visible: impl Fn(usize) -> bool) -> Option<Hit> {
+        self.hit_test_in_with_slop(ray, visible, |_| 0.0, |_| true)
+    }
+
+    /// Like [`hit_test_in`](Self::hit_test_in), inflating each pickable node's bounds by `slop`
+    /// world units so small handles are easier to grab with coarse touch pointers.
+    ///
+    /// Exact hits always take priority over slop-only hits; when multiple nodes match only via
+    /// slop on the same layer priority, the node whose world center is closest to `ray` wins.
+    #[must_use]
+    pub fn hit_test_in_slop(
+        &self,
+        ray: Ray3d,
+        visible: impl Fn(usize) -> bool,
+        slop: f32,
+    ) -> Option<Hit> {
+        let slop = if slop.is_finite() {
+            slop.max(0.0)
+        } else {
+            0.0
+        };
+        self.hit_test_in_with_slop(ray, visible, |_| slop, |_| true)
+    }
+
+    /// Internal ray hit test supporting depth-dependent world slop (used for screen-pixel touch
+    /// hit-slop) and an optional node eligibility filter.
+    #[must_use]
+    pub(crate) fn hit_test_in_with_slop(
+        &self,
+        ray: Ray3d,
+        visible: impl Fn(usize) -> bool,
+        slop_at: impl Fn(Vec3) -> f32,
+        include: impl Fn(&ViewNode<S>) -> bool,
+    ) -> Option<Hit> {
         let worlds = self.world_transforms();
         let visibilities = self.effective_visibilities();
-        let mut best: Option<Hit> = None;
+        // (hit, exact, perp_dist_sq, is_gizmo)
+        let mut best: Option<(Hit, bool, f32, bool)> = None;
         for node in self.nodes.iter().filter(|node| {
             node.pickable
                 && visibilities.get(node.id.as_ref()).copied().unwrap_or(true)
                 && (visible(node.layer) || node.layer == GIZMO_LAYER)
+                && include(node)
         }) {
             let Some(world) = worlds.get(node.id.as_ref()) else {
                 continue;
             };
-            let Some(distance) = intersect(ray, world, &node.geometry) else {
+            let slop = slop_at(world.translation);
+            let slop = if slop.is_finite() {
+                slop.max(0.0)
+            } else {
+                0.0
+            };
+            let (distance, exact) = if let Some(d) = intersect(ray, world, &node.geometry, 0.0) {
+                (d, true)
+            } else if slop > 0.0 {
+                let Some(d) = intersect(ray, world, &node.geometry, slop) else {
+                    continue;
+                };
+                (d, false)
+            } else {
                 continue;
             };
-            // Gizmo layer always wins over a non-gizmo hit at the same distance.
-            #[allow(
-                clippy::float_cmp,
-                reason = "hits at exactly the same distance are the tie that is being broken"
-            )]
-            let wins = if node.layer == GIZMO_LAYER {
-                best.as_ref().is_none_or(|hit| {
-                    hit.distance < distance
-                        || (hit.distance == distance && hit.id != node.id.as_ref())
-                })
-            } else {
-                best.as_ref().is_none_or(|hit| distance <= hit.distance)
+            let is_gizmo = node.layer == GIZMO_LAYER;
+            let perp_dist_sq = ray_point_distance_sq(ray, world.translation);
+            let wins = match best.as_ref() {
+                None => true,
+                Some((best_hit, best_exact, best_perp, best_gizmo)) => {
+                    if exact != *best_exact {
+                        exact
+                    } else if exact {
+                        // Exact-hit tie-breaking matches legacy `hit_test_in` verbatim.
+                        #[allow(
+                            clippy::float_cmp,
+                            reason = "hits at exactly the same distance are the tie that is being broken"
+                        )]
+                        if is_gizmo {
+                            best_hit.distance < distance
+                                || (best_hit.distance == distance
+                                    && best_hit.id != node.id.as_ref())
+                        } else {
+                            distance <= best_hit.distance
+                        }
+                    } else if is_gizmo != *best_gizmo {
+                        is_gizmo
+                    } else {
+                        perp_dist_sq < *best_perp
+                            || ((perp_dist_sq - *best_perp).abs() <= f32::EPSILON
+                                && distance <= best_hit.distance)
+                    }
+                }
             };
             if wins {
-                best = Some(Hit {
-                    id: node.id.clone(),
-                    distance,
-                    point: ray.get_point(distance),
-                });
+                best = Some((
+                    Hit {
+                        id: node.id.clone(),
+                        distance,
+                        point: ray.get_point(distance),
+                    },
+                    exact,
+                    perp_dist_sq,
+                    is_gizmo,
+                ));
             }
         }
-        best
+        best.map(|(hit, _, _, _)| hit)
     }
 
     /// The node with the given id if it is draggable, and otherwise its nearest draggable
@@ -1025,9 +1094,17 @@ pub struct Hit {
     pub point: Vec3,
 }
 
+/// Squared perpendicular distance from `point` to the forward half-line of `ray`.
+fn ray_point_distance_sq(ray: Ray3d, point: Vec3) -> f32 {
+    let offset = point - ray.origin;
+    let along = offset.dot(*ray.direction).max(0.0);
+    let closest = ray.origin + *ray.direction * along;
+    point.distance_squared(closest)
+}
+
 /// The distance along `ray` at which it first enters the oriented `bounds` of a node with the
-/// given world transform (zero when it starts inside).
-fn intersect(ray: Ray3d, world: &Transform, geometry: &Geometry) -> Option<f32> {
+/// given world transform (zero when it starts inside), inflated by `world_slop` world units.
+fn intersect(ray: Ray3d, world: &Transform, geometry: &Geometry, world_slop: f32) -> Option<f32> {
     let bounds = geometry.bounds();
     let affine = world.compute_affine();
     if affine.matrix3.determinant().abs() < f32::EPSILON {
@@ -1038,7 +1115,15 @@ fn intersect(ray: Ray3d, world: &Transform, geometry: &Geometry) -> Option<f32> 
     let inverse = affine.inverse();
     let origin = inverse.transform_point3(ray.origin) - bounds.center;
     let direction = inverse.transform_vector3(*ray.direction);
-    let half = bounds.half_extents;
+    let local_slop = if world_slop > 0.0 {
+        let sx = affine.matrix3.x_axis.length().max(f32::EPSILON);
+        let sy = affine.matrix3.y_axis.length().max(f32::EPSILON);
+        let sz = affine.matrix3.z_axis.length().max(f32::EPSILON);
+        Vec3::new(world_slop / sx, world_slop / sy, world_slop / sz)
+    } else {
+        Vec3::ZERO
+    };
+    let half = bounds.half_extents + local_slop;
     if bounds.round {
         let (o, d) = (origin / half, direction / half);
         let a = d.length_squared();
@@ -1073,7 +1158,7 @@ fn intersect(ray: Ray3d, world: &Transform, geometry: &Geometry) -> Option<f32> 
     }
     let distance = (enter <= leave && leave >= 0.0).then_some(enter.max(0.0))?;
     #[cfg(feature = "gradmesh")]
-    if geometry.is_outline_picked() {
+    if world_slop <= 0.0 && geometry.is_outline_picked() {
         // A drawn shape is only hit where it is drawn, as a press on a shape of an SVG is: the
         // ray is met with the plane of the shape, and the point must be on the shape.
         let local = origin + bounds.center;
@@ -1358,12 +1443,15 @@ mod tests {
     fn nodes_carry_their_drag_space() {
         use crate::ops::state;
         let space = DragSpace::axis(Vec3::ZERO, Dir3::X);
-        let node: ViewNode<()> = ViewNode::circle("n", 1.0).draggable_in(space, || state(()));
+        let node: ViewNode<()> =
+            ViewNode::circle("n", 1.0).draggable_in(space.clone(), || state(()));
         assert!(node.drag.is_some());
-        assert_eq!(node.drag_space, Some(space));
+        assert_eq!(node.drag_space, Some(space.clone()));
         assert_eq!(
-            ViewNode::<()>::circle("n", 1.0).in_space(space).drag_space,
-            Some(space)
+            ViewNode::<()>::circle("n", 1.0)
+                .in_space(space.clone())
+                .drag_space,
+            Some(space.clone())
         );
         assert_eq!(node.rebind::<u8>().drag_space, Some(space));
     }
@@ -1510,6 +1598,38 @@ mod tests {
         // Parent occupies x in [4, 6], y in [-1, 1]; child scaled by parent (2x2) at (5, 4) occupies x in [4, 6], y in [3, 5].
         assert!(min.distance(Vec3::new(4.0, -1.0, -hz)) < 1e-4, "{min}");
         assert!(max.distance(Vec3::new(6.0, 5.0, hz)) < 1e-4, "{max}");
+    }
+
+    #[test]
+    fn hit_test_in_slop_inflates_targets_and_prefers_exact_then_closest_center() {
+        let view: TestView = View::new()
+            .with(ViewNode::circle("left", 0.4).at_xy(Vec2::new(0.0, 0.0)))
+            .with(ViewNode::circle("right", 0.4).at_xy(Vec2::new(0.6, 0.0)));
+
+        // Ray at x = 0.25 misses both exact spheres (radius 0.2) when slop == 0.
+        let near_left = Ray3d::new(Vec3::new(0.25, 0.0, 5.0), Dir3::NEG_Z);
+        assert!(view.hit_test_in(near_left, |_| true).is_none());
+        assert!(view.hit_test_in_slop(near_left, |_| true, 0.0).is_none());
+
+        // With slop 0.4, both spheres' inflated bounds contain x = 0.25, and the closer center (`left`) wins.
+        let hit = view
+            .hit_test_in_slop(near_left, |_| true, 0.4)
+            .expect("slop hit");
+        assert_eq!(hit.id, "left");
+
+        // Closer to `right` (x = 0.36) picks `right`.
+        let near_right = Ray3d::new(Vec3::new(0.36, 0.0, 5.0), Dir3::NEG_Z);
+        let hit = view
+            .hit_test_in_slop(near_right, |_| true, 0.4)
+            .expect("slop hit");
+        assert_eq!(hit.id, "right");
+
+        // An exact hit on `right` (x = 0.45) always beats a slop hit on `left`.
+        let exact_right = Ray3d::new(Vec3::new(0.45, 0.0, 5.0), Dir3::NEG_Z);
+        let hit = view
+            .hit_test_in_slop(exact_right, |_| true, 0.5)
+            .expect("exact hit");
+        assert_eq!(hit.id, "right");
     }
 
     mod bounds_props {

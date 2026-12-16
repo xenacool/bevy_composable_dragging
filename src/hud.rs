@@ -55,7 +55,8 @@
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::marker::PhantomData;
 
-use bevy::camera::CameraProjection;
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::{CameraProjection, RenderTarget, ScalingMode};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
@@ -200,6 +201,37 @@ impl Screen {
         let (from, to) = (inverse * clip, inverse * across);
         Some((from.truncate() / from.w - to.truncate() / to.w).length())
     }
+
+    /// Converts a viewport cursor position (logical pixels, origin at top-left with y pointing
+    /// down, as returned by [`Window::cursor_position`]) into HUD logical coordinates (origin at
+    /// the center of the HUD with y pointing up).
+    ///
+    /// Returns `None` when `viewport_size` has non-positive components or either vector is
+    /// non-finite.
+    #[must_use]
+    pub fn viewport_to_hud(&self, viewport_pos: Vec2, viewport_size: Vec2) -> Option<Vec2> {
+        if !viewport_pos.is_finite()
+            || !viewport_size.is_finite()
+            || viewport_size.x <= 0.0
+            || viewport_size.y <= 0.0
+            || !self.hud.is_finite()
+        {
+            return None;
+        }
+        let norm = viewport_pos / viewport_size;
+        Some(Vec2::new(
+            (norm.x - 0.5) * self.hud.x,
+            (0.5 - norm.y) * self.hud.y,
+        ))
+    }
+
+    /// Returns the cursor position of `window` in HUD logical coordinates, or `None` when the
+    /// cursor is outside `window` or the window has zero size.
+    #[must_use]
+    pub fn cursor_in_hud(&self, window: &Window) -> Option<Vec2> {
+        let pos = window.cursor_position()?;
+        self.viewport_to_hud(pos, window.size())
+    }
 }
 
 /// The state of an interface that has a HUD: it carries the [`Screen`] the HUD lays itself out
@@ -221,15 +253,33 @@ pub trait HudHost: Clone + Send + Sync + 'static {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct HudProjectionCamera;
 
+/// Marks an orthographic HUD overlay `Camera2d` spawned by [`HudPlugin::with_overlay_camera`] (or
+/// tagged manually by the caller) so [`HudPlugin`] keeps its [`Msaa`] setting synchronized with
+/// the active scene camera sharing the same [`RenderTarget`].
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct HudOverlayCamera;
+
+#[derive(Clone, Copy, Debug)]
+struct OverlayCameraConfig {
+    layer: usize,
+    order: isize,
+}
+
 /// Keeps the [`Screen`] of the state `S` in step with the primary window and the scene camera
 /// marked with `M`, which is [`HudProjectionCamera`] unless [`camera`](Self::camera) says
 /// otherwise.
+///
+/// Optionally spawns and manages the orthographic HUD overlay `Camera2d` via
+/// [`with_overlay_camera`](Self::with_overlay_camera), and automatically keeps any
+/// [`HudOverlayCamera`]'s [`Msaa`] component matched to the active scene camera on the same
+/// [`RenderTarget`].
 ///
 /// A change of the screen replaces the state, so the plugin waits until nothing is being dragged
 /// or animated. It needs the [`DragModel<S>`] that the [`DraggablePlugin`](crate::DraggablePlugin)
 /// inserts, and exactly one camera with the marker.
 pub struct HudPlugin<S, M = HudProjectionCamera> {
     hud_height: f32,
+    overlay_camera: Option<OverlayCameraConfig>,
     marker: PhantomData<fn() -> (S, M)>,
 }
 
@@ -239,6 +289,7 @@ impl<S: HudHost> HudPlugin<S> {
     pub fn new(hud_height: f32) -> Self {
         Self {
             hud_height,
+            overlay_camera: None,
             marker: PhantomData,
         }
     }
@@ -250,7 +301,80 @@ impl<S: HudHost, M> HudPlugin<S, M> {
     pub fn camera<N: Component>(self) -> HudPlugin<S, N> {
         HudPlugin {
             hud_height: self.hud_height,
+            overlay_camera: self.overlay_camera,
             marker: PhantomData,
+        }
+    }
+
+    /// Automatically spawns an orthographic [`HudOverlayCamera`] (`Camera2d`,
+    /// [`ClearColorConfig::None`], [`ScalingMode::FixedVertical`] matching `hud_height`) rendering
+    /// `RenderLayers::layer(layer)` at camera `order`.
+    ///
+    /// Typical values are [`DEFAULT_LAYER`] (`2`) and `order = 1` (above the layer-0 scene camera,
+    /// below [`LabelPlugin`](crate::label::LabelPlugin)'s order `1000`).
+    #[must_use]
+    pub fn with_overlay_camera(mut self, layer: usize, order: isize) -> Self {
+        self.overlay_camera = Some(OverlayCameraConfig { layer, order });
+        self
+    }
+}
+
+type SceneMsaaCameras<'w, 's, M> = Query<
+    'w,
+    's,
+    (
+        &'static Camera,
+        Option<&'static RenderTarget>,
+        Option<&'static Msaa>,
+    ),
+    (With<M>, Without<HudOverlayCamera>),
+>;
+
+type OverlayMsaaCameras<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, Option<&'static RenderTarget>, Option<&'static mut Msaa>),
+    With<HudOverlayCamera>,
+>;
+
+/// Keeps every [`HudOverlayCamera`]'s [`Msaa`] component synchronized with the highest-order
+/// active scene camera (`With<M>`) sharing the same normalized [`RenderTarget`].
+fn sync_overlay_camera_msaa<M: Component>(
+    primary_windows: Query<Entity, With<PrimaryWindow>>,
+    scene_cameras: SceneMsaaCameras<M>,
+    mut overlays: OverlayMsaaCameras,
+    mut commands: Commands,
+) {
+    let primary_window = primary_windows.single().ok();
+    for (overlay_entity, overlay_target, overlay_msaa) in &mut overlays {
+        let normalized_overlay = overlay_target
+            .cloned()
+            .unwrap_or_default()
+            .normalize(primary_window);
+        let Some(desired_msaa) = scene_cameras
+            .iter()
+            .filter(|(camera, _, _)| camera.is_active)
+            .filter(|(_, target, _)| {
+                target
+                    .cloned()
+                    .unwrap_or_default()
+                    .normalize(primary_window)
+                    == normalized_overlay
+            })
+            .max_by_key(|(camera, _, _)| camera.order)
+            .map(|(_, _, msaa)| msaa.copied().unwrap_or_default())
+        else {
+            continue;
+        };
+        match overlay_msaa {
+            Some(mut current) => {
+                if *current != desired_msaa {
+                    *current = desired_msaa;
+                }
+            }
+            None => {
+                commands.entity(overlay_entity).insert(desired_msaa);
+            }
         }
     }
 }
@@ -258,6 +382,26 @@ impl<S: HudHost, M> HudPlugin<S, M> {
 impl<S: HudHost, M: Component> Plugin for HudPlugin<S, M> {
     fn build(&self, app: &mut App) {
         let hud_height = self.hud_height;
+        if let Some(overlay) = self.overlay_camera {
+            app.add_systems(Startup, move |mut commands: Commands| {
+                commands.spawn((
+                    HudOverlayCamera,
+                    Camera2d,
+                    RenderLayers::layer(overlay.layer),
+                    Camera {
+                        order: overlay.order,
+                        clear_color: ClearColorConfig::None,
+                        ..default()
+                    },
+                    Projection::Orthographic(OrthographicProjection {
+                        scaling_mode: ScalingMode::FixedVertical {
+                            viewport_height: hud_height,
+                        },
+                        ..OrthographicProjection::default_2d()
+                    }),
+                ));
+            });
+        }
         app.add_systems(
             Update,
             move |window: Single<&Window, With<PrimaryWindow>>,
@@ -274,7 +418,8 @@ impl<S: HudHost, M: Component> Plugin for HudPlugin<S, M> {
                     model.patch_state(|state| *state = state.with_screen(screen));
                 }
             },
-        );
+        )
+        .add_systems(PostUpdate, sync_overlay_camera_msaa::<M>);
     }
 }
 
@@ -1341,5 +1486,154 @@ mod tests {
         let corner = layout.top_left();
         let spot = layout.chip_spot(corner, &[]);
         assert_eq!(spot, layout.keep_inside(spot));
+    }
+
+    #[test]
+    fn viewport_to_hud_and_cursor_in_hud_map_center_corners_and_invalid_sizes() {
+        let screen = Screen::for_camera(720.0, Transform::IDENTITY, 16.0 / 9.0);
+        let size = Vec2::new(1920.0, 1080.0);
+
+        // Center maps to (0, 0).
+        let center = screen.viewport_to_hud(size * 0.5, size).unwrap();
+        assert!(center.distance(Vec2::ZERO) < 1e-4, "{center}");
+
+        // Top-left (0, 0) maps to (-hud.x/2, +hud.y/2); bottom-right maps to (+hud.x/2, -hud.y/2).
+        let top_left = screen.viewport_to_hud(Vec2::ZERO, size).unwrap();
+        assert!(
+            top_left.distance(Vec2::new(-640.0, 360.0)) < 1e-3,
+            "{top_left}"
+        );
+        let bottom_right = screen.viewport_to_hud(size, size).unwrap();
+        assert!(
+            bottom_right.distance(Vec2::new(640.0, -360.0)) < 1e-3,
+            "{bottom_right}"
+        );
+
+        // Zero/negative viewport size or non-finite input returns None cleanly.
+        assert_eq!(screen.viewport_to_hud(Vec2::ZERO, Vec2::ZERO), None);
+        assert_eq!(
+            screen.viewport_to_hud(Vec2::new(f32::NAN, 0.0), size),
+            None
+        );
+
+        // `cursor_in_hud` reads `Window::cursor_position()`.
+        let mut window = Window {
+            resolution: (1920, 1080).into(),
+            ..default()
+        };
+        assert_eq!(screen.cursor_in_hud(&window), None);
+        window.set_cursor_position(Some(Vec2::new(1440.0, 270.0)));
+        let hud_cursor = screen.cursor_in_hud(&window).unwrap();
+        assert!(
+            hud_cursor.distance(Vec2::new(320.0, 180.0)) < 1e-3,
+            "{hud_cursor}"
+        );
+    }
+
+    #[test]
+    fn hud_plugin_overlay_camera_spawns_and_syncs_msaa_per_render_target() {
+        #[derive(Clone)]
+        struct State {
+            screen: Screen,
+        }
+
+        impl HudHost for State {
+            fn screen(&self) -> &Screen {
+                &self.screen
+            }
+
+            fn with_screen(&self, screen: Screen) -> Self {
+                Self { screen }
+            }
+        }
+
+        #[derive(Component)]
+        struct CustomSceneCam;
+
+        let mut app = App::new();
+        app.world_mut().spawn((
+            PrimaryWindow,
+            Window {
+                resolution: (1280, 720).into(),
+                ..default()
+            },
+        ));
+        let scene_cam = app
+            .world_mut()
+            .spawn((
+                CustomSceneCam,
+                Camera3d::default(),
+                Msaa::Off,
+                GlobalTransform::default(),
+            ))
+            .id();
+        // An off-screen camera on a different RenderTarget with Msaa::Sample8 must NOT affect
+        // the primary window's overlay camera.
+        app.world_mut().spawn((
+            CustomSceneCam,
+            Camera {
+                order: 99,
+                ..default()
+            },
+            RenderTarget::Image(Handle::<Image>::default().into()),
+            Msaa::Sample8,
+            GlobalTransform::default(),
+        ));
+        app.insert_resource(DragModel::new(
+            State {
+                screen: Screen::default(),
+            },
+            |_| crate::View::new(),
+        ))
+        .add_plugins(
+            HudPlugin::<State>::new(720.0)
+                .with_overlay_camera(DEFAULT_LAYER, 5)
+                .camera::<CustomSceneCam>(),
+        );
+        app.update();
+        app.update();
+
+        let (overlay_entity, cam_order, layers, proj, msaa) = {
+            let mut query = app.world_mut().query_filtered::<(
+                Entity,
+                &Camera,
+                &RenderLayers,
+                &Projection,
+                &Msaa,
+            ), With<HudOverlayCamera>>();
+            let (entity, camera, render_layers, projection, overlay_msaa) =
+                query.single(app.world()).expect("overlay camera spawned");
+            (
+                entity,
+                camera.order,
+                render_layers.clone(),
+                projection.clone(),
+                *overlay_msaa,
+            )
+        };
+        assert_eq!(cam_order, 5);
+        assert_eq!(layers, RenderLayers::layer(DEFAULT_LAYER));
+        assert!(matches!(
+            proj,
+            Projection::Orthographic(OrthographicProjection {
+                scaling_mode: ScalingMode::FixedVertical { viewport_height },
+                ..
+            }) if (viewport_height - 720.0).abs() < 1e-4
+        ));
+        assert_eq!(
+            msaa,
+            Msaa::Off,
+            "overlay camera must match primary scene camera Msaa::Off"
+        );
+
+        // Changing scene camera Msaa dynamically propagates to the overlay camera.
+        app.world_mut()
+            .entity_mut(scene_cam)
+            .insert(Msaa::Sample4);
+        app.update();
+        assert_eq!(
+            app.world().get::<Msaa>(overlay_entity),
+            Some(&Msaa::Sample4)
+        );
     }
 }

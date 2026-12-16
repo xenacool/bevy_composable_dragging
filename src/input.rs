@@ -2,6 +2,7 @@
 
 use std::marker::PhantomData;
 
+use bevy::camera::RenderTarget;
 use bevy::camera::visibility::RenderLayers;
 use bevy::picking::events::{
     PointerClick, PointerDrag, PointerDragEnd, PointerDragStart, PointerPress,
@@ -9,22 +10,103 @@ use bevy::picking::events::{
 use bevy::picking::hover::HoverMap;
 use bevy::picking::pointer::{PointerAction, PointerButton, PointerId, PointerInput};
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
 
 use crate::model::DragModel;
 use crate::plugin::{DraggableActive, is_plugin_active};
 use crate::render::DragNode;
 use crate::space::DragSpace;
 
-/// Per-model input state for click-lock pointer tracking, drop-click suppression, and `Escape`
-/// cancellation.
+/// Touch and mobile ergonomics configuration for [`DraggablePlugin`](crate::DraggablePlugin).
+///
+/// Configures hit-slop inflation for `PointerId::Touch(_)` pointers (without altering mouse
+/// picking precision) and automatic cancellation when a second touch pointer lands so multi-touch
+/// camera pan/pinch gestures can take over cleanly.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct TouchConfig {
+    /// Extra world-space hit radius (in world units) added around draggable nodes for touch
+    /// pointers when exact mesh picking misses. Default is `0.0` (disabled).
+    pub hit_slop: f32,
+    /// Extra screen-space hit radius (in logical viewport pixels) converted at each camera and
+    /// node depth for touch pointers when exact mesh picking misses. Default is `0.0` (disabled).
+    pub hit_slop_px: f32,
+    /// When `true` (default), pressing a second touch pointer while a touch press or drag is
+    /// active cancels the drag (restoring the pre-drag state) and suppresses touch grabs until
+    /// all touch pointers lift, allowing multi-touch camera controllers to take over cleanly.
+    pub cancel_on_multi_touch: bool,
+}
+
+impl Default for TouchConfig {
+    fn default() -> Self {
+        Self {
+            hit_slop: 0.0,
+            hit_slop_px: 0.0,
+            cancel_on_multi_touch: true,
+        }
+    }
+}
+
+impl TouchConfig {
+    /// Creates a default touch configuration (`hit_slop: 0.0`, `hit_slop_px: 0.0`,
+    /// `cancel_on_multi_touch: true`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the world-space touch hit-slop radius (clamped to `>= 0.0`).
+    #[must_use]
+    pub fn with_hit_slop(mut self, world_units: f32) -> Self {
+        self.hit_slop = if world_units.is_finite() {
+            world_units.max(0.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Sets the screen-space touch hit-slop radius in logical pixels (clamped to `>= 0.0`).
+    #[must_use]
+    pub fn with_hit_slop_px(mut self, logical_px: f32) -> Self {
+        self.hit_slop_px = if logical_px.is_finite() {
+            logical_px.max(0.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Sets whether a second touch pointer cancels an active touch drag for camera pan/pinch
+    /// handoff.
+    #[must_use]
+    pub fn with_cancel_on_multi_touch(mut self, enabled: bool) -> Self {
+        self.cancel_on_multi_touch = enabled;
+        self
+    }
+
+    fn has_slop(self) -> bool {
+        (self.hit_slop.is_finite() && self.hit_slop > 0.0)
+            || (self.hit_slop_px.is_finite() && self.hit_slop_px > 0.0)
+    }
+}
+
+/// Per-model input state for click-lock pointer tracking, touch handoff/slop driving,
+/// drop-click suppression, and `Escape` cancellation.
 #[derive(Resource)]
 pub(crate) struct DragInputState<S: 'static> {
     pub(crate) escape_cancel: bool,
     /// Pointer whose press committed a click-locked drag; `on_press` and `on_click` ignore it
     /// until its matching `Release(Primary)`.
     pub(crate) suppressed_pointer: Option<PointerId>,
-    /// Pointer that owns the current pending press or click-locked drag, if any.
+    /// Pointer that owns the current pending press or active drag, if any.
     pub(crate) active_pointer: Option<PointerId>,
+    /// Touch pointer that acquired its press via hit-slop (so raw `PointerInput` drives it).
+    pub(crate) slop_touch_pointer: Option<PointerId>,
+    /// Currently pressed touch pointer IDs for multi-touch handoff detection.
+    pub(crate) active_touches: Vec<u64>,
+    /// True once >= 2 touches were active simultaneously under `cancel_on_multi_touch`, cleared
+    /// only after all touches lift.
+    pub(crate) multi_touch_suppressed: bool,
     marker: PhantomData<fn() -> S>,
 }
 
@@ -34,8 +116,15 @@ impl<S: 'static> DragInputState<S> {
             escape_cancel,
             suppressed_pointer: None,
             active_pointer: None,
+            slop_touch_pointer: None,
+            active_touches: Vec::new(),
+            multi_touch_suppressed: false,
             marker: PhantomData,
         }
+    }
+
+    fn is_touch_suppressed(&self, pointer: PointerId) -> bool {
+        self.multi_touch_suppressed && matches!(pointer, PointerId::Touch(_))
     }
 }
 
@@ -73,22 +162,236 @@ fn pointer_ray(
 /// the background `Window` hit emitted over empty space.
 type DropTargetFilter<S> = Or<(With<DragNode<S>>, With<Window>)>;
 
-/// Drives an active click-locked session from raw [`PointerInput`] messages after
-/// `generate_hovermap` and before `pointer_events`, so moving over empty space works while
-/// clicking a pickable non-[`DragNode<S>`] entity (such as an overlay button or UI widget) does
-/// not drop the drag onto the scene behind it.
+/// Camera query used for ray generation, layer filtering, and target matching during raw
+/// pointer input (click-lock and touch hit-slop).
+type InputCameras<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Camera,
+        &'static GlobalTransform,
+        Option<&'static RenderLayers>,
+        Option<&'static RenderTarget>,
+    ),
+>;
+
+/// Attempts to pick a draggable node via touch hit-slop across active cameras rendering
+/// `event.location.target`, ordered highest `camera.order` first (matching Bevy picking).
+fn try_touch_slop_press<S: Clone + Send + Sync + 'static>(
+    event: &PointerInput,
+    cameras: &InputCameras,
+    primary_window: Option<Entity>,
+    plane: DragSpace,
+    touch_config: TouchConfig,
+    model: &mut DragModel<S>,
+) -> bool {
+    let mut matching: Vec<(isize, Entity)> = cameras
+        .iter()
+        .filter(|(_, camera, _, _, target)| {
+            camera.is_active
+                && target
+                    .cloned()
+                    .unwrap_or_default()
+                    .normalize(primary_window)
+                    .as_ref()
+                    == Some(&event.location.target)
+        })
+        .map(|(entity, camera, _, _, _)| (camera.order, entity))
+        .collect();
+    // Highest order renders on top and takes picking priority.
+    matching.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let world_slop = if touch_config.hit_slop.is_finite() {
+        touch_config.hit_slop.max(0.0)
+    } else {
+        0.0
+    };
+    let px_slop = if touch_config.hit_slop_px.is_finite() {
+        touch_config.hit_slop_px.max(0.0)
+    } else {
+        0.0
+    };
+
+    for (_, cam_entity) in matching {
+        let Ok((_, camera, transform, layers, _)) = cameras.get(cam_entity) else {
+            continue;
+        };
+        let Ok(ray) = camera.viewport_to_world(transform, event.location.position) else {
+            continue;
+        };
+        let unit_px_ray = if px_slop > 0.0 {
+            camera
+                .viewport_to_world(transform, event.location.position + Vec2::X)
+                .or_else(|_| camera.viewport_to_world(transform, event.location.position - Vec2::X))
+                .ok()
+        } else {
+            None
+        };
+        let layers = layers.cloned().unwrap_or_default();
+        let visible = |layer| layers.intersects(&RenderLayers::layer(layer));
+        let hit = {
+            let view = model.interactive_view();
+            view.hit_test_in_with_slop(
+                ray,
+                visible,
+                |world_pos| {
+                    let px_world = unit_px_ray.map_or(0.0, |adj| {
+                        let depth = (world_pos - ray.origin).dot(*ray.direction).max(0.0);
+                        (adj.get_point(depth) - ray.get_point(depth)).length() * px_slop
+                    });
+                    world_slop + px_world
+                },
+                |node| view.draggable_ancestor(&node.id).is_some(),
+            )
+        };
+        let Some(hit) = hit else {
+            continue;
+        };
+        if model.press(
+            &hit.id,
+            cam_entity,
+            ray,
+            transform.forward(),
+            plane.clone(),
+            visible,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Drives click-lock sessions, multi-touch camera handoff, and touch hit-slop presses from raw
+/// [`PointerInput`] messages after `generate_hovermap` and before `pointer_events`.
 pub(crate) fn drive_click_lock<S: Clone + Send + Sync + 'static>(
     mut events: MessageReader<PointerInput>,
-    cameras: Query<(&Camera, &GlobalTransform)>,
+    cameras: InputCameras,
+    primary_windows: Query<Entity, With<PrimaryWindow>>,
     drop_targets: Query<(), DropTargetFilter<S>>,
+    drag_nodes: Query<(), With<DragNode<S>>>,
     hover_map: Option<Res<HoverMap>>,
+    plane: Res<DragPlane>,
+    touch_config: Option<Res<TouchConfig>>,
     mut input_state: ResMut<DragInputState<S>>,
     mut model: ResMut<DragModel<S>>,
 ) {
+    let touch_cfg = touch_config.map_or_else(TouchConfig::default, |cfg| *cfg);
+    let primary_window = primary_windows.single().ok();
     for event in events.read() {
+        // Track active touch fingers and perform multi-touch rollback before any observers run.
+        if let PointerId::Touch(finger_id) = event.pointer_id {
+            match event.action {
+                PointerAction::Press(_) => {
+                    if !input_state.active_touches.contains(&finger_id) {
+                        input_state.active_touches.push(finger_id);
+                    }
+                    if touch_cfg.cancel_on_multi_touch && input_state.active_touches.len() >= 2 {
+                        input_state.multi_touch_suppressed = true;
+                        if matches!(input_state.active_pointer, Some(PointerId::Touch(_)))
+                            || input_state.slop_touch_pointer.is_some()
+                        {
+                            model.cancel_drag();
+                            model.cancel_pending();
+                            input_state.active_pointer = None;
+                            input_state.slop_touch_pointer = None;
+                        }
+                        continue;
+                    }
+                }
+                PointerAction::Release(_) | PointerAction::Cancel => {
+                    input_state.active_touches.retain(|id| *id != finger_id);
+                    if input_state.multi_touch_suppressed {
+                        if input_state.active_touches.is_empty() {
+                            input_state.multi_touch_suppressed = false;
+                        }
+                        continue;
+                    }
+                }
+                PointerAction::Move { .. } | PointerAction::Scroll { .. } => {
+                    if input_state.multi_touch_suppressed {
+                        continue;
+                    }
+                }
+            }
+        }
+
         if input_state.suppressed_pointer == Some(event.pointer_id) {
             continue;
         }
+
+        // Drive an active touch gesture acquired via hit-slop (mesh picking missed the node, so
+        // `PointerDrag*` / `PointerClick` observers will not fire on that `DragNode<S>`).
+        if input_state.slop_touch_pointer == Some(event.pointer_id) {
+            match event.action {
+                PointerAction::Move { .. } if !model.is_click_locked() => {
+                    if model.pending_node().is_some() {
+                        let _ = model.start_drag();
+                    }
+                    if let Some(camera) = model.drag_camera()
+                        && let Ok((_, cam, transform, _, _)) = cameras.get(camera)
+                        && let Ok(ray) = cam.viewport_to_world(transform, event.location.position)
+                    {
+                        model.drive(ray);
+                    }
+                    continue;
+                }
+                PointerAction::Release(PointerButton::Primary) => {
+                    input_state.slop_touch_pointer = None;
+                    if model.is_dragging() && !model.is_click_locked() {
+                        model.drop_drag();
+                        input_state.active_pointer = None;
+                    } else if let Some(camera) = model.pending_camera()
+                        && let Ok((_, cam, transform, _, _)) = cameras.get(camera)
+                        && let Ok(ray) = cam.viewport_to_world(transform, event.location.position)
+                        && model.tap(ray)
+                        && !model.is_click_locked()
+                    {
+                        input_state.active_pointer = None;
+                    }
+                    continue;
+                }
+                PointerAction::Cancel => {
+                    input_state.slop_touch_pointer = None;
+                    model.cancel_drag();
+                    model.cancel_pending();
+                    input_state.active_pointer = None;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        // Touch hit-slop fallback: when a single touch presses without hitting any `DragNode<S>`
+        // or external pickable widget, test draggable nodes with inflated touch bounds.
+        if matches!(event.pointer_id, PointerId::Touch(_))
+            && matches!(event.action, PointerAction::Press(PointerButton::Primary))
+            && !model.is_dragging()
+            && model.pending_node().is_none()
+            && touch_cfg.has_slop()
+        {
+            let pointer_hits = hover_map.as_ref().and_then(|map| map.get(&event.pointer_id));
+            let hit_drag_node = pointer_hits
+                .is_some_and(|hits| hits.keys().any(|entity| drag_nodes.get(*entity).is_ok()));
+            let hit_external = pointer_hits
+                .is_some_and(|hits| hits.keys().any(|entity| drop_targets.get(*entity).is_err()));
+            if !hit_drag_node
+                && !hit_external
+                && try_touch_slop_press(
+                    event,
+                    &cameras,
+                    primary_window,
+                    plane.space(),
+                    touch_cfg,
+                    &mut model,
+                )
+            {
+                input_state.active_pointer = Some(event.pointer_id);
+                input_state.slop_touch_pointer = Some(event.pointer_id);
+                continue;
+            }
+        }
+
         if !model.is_click_locked() {
             continue;
         }
@@ -101,7 +404,8 @@ pub(crate) fn drive_click_lock<S: Clone + Send + Sync + 'static>(
         match event.action {
             PointerAction::Move { .. } => {
                 if let Some(camera) = model.drag_camera()
-                    && let Some(ray) = pointer_ray(&cameras, camera, event.location.position)
+                    && let Ok((_, cam, transform, _, _)) = cameras.get(camera)
+                    && let Ok(ray) = cam.viewport_to_world(transform, event.location.position)
                 {
                     model.drive(ray);
                 }
@@ -118,7 +422,8 @@ pub(crate) fn drive_click_lock<S: Clone + Send + Sync + 'static>(
                     continue;
                 }
                 if let Some(camera) = model.drag_camera()
-                    && let Some(ray) = pointer_ray(&cameras, camera, event.location.position)
+                    && let Ok((_, cam, transform, _, _)) = cameras.get(camera)
+                    && let Ok(ray) = cam.viewport_to_world(transform, event.location.position)
                 {
                     model.drive(ray);
                 }
@@ -193,6 +498,13 @@ pub(crate) fn deactivate_if_inactive<S: Clone + Send + Sync + 'static>(
     if input_state.suppressed_pointer.is_some() {
         input_state.suppressed_pointer = None;
     }
+    if input_state.slop_touch_pointer.is_some() {
+        input_state.slop_touch_pointer = None;
+    }
+    if !input_state.active_touches.is_empty() {
+        input_state.active_touches.clear();
+    }
+    input_state.multi_touch_suppressed = false;
 }
 
 /// Clears the per-frame pointer capture flag at the end of the frame without waking change
@@ -224,8 +536,17 @@ pub(crate) fn on_press<S: Clone + Send + Sync + 'static>(
     if press.button != PointerButton::Primary {
         return;
     }
+    if input_state.is_touch_suppressed(press.pointer.id) {
+        return;
+    }
     if input_state.suppressed_pointer == Some(press.pointer.id) {
         press.propagate(false);
+        return;
+    }
+    if input_state
+        .active_pointer
+        .is_some_and(|active| active != press.pointer.id)
+    {
         return;
     }
     let Ok(node) = nodes.get(press.entity) else {
@@ -271,6 +592,9 @@ pub(crate) fn on_click<S: Clone + Send + Sync + 'static>(
     if click.button != PointerButton::Primary {
         return;
     }
+    if input_state.is_touch_suppressed(click.pointer.id) {
+        return;
+    }
     if input_state.suppressed_pointer == Some(click.pointer.id) {
         click.propagate(false);
         return;
@@ -295,9 +619,10 @@ pub(crate) fn on_drag_start<S: Clone + Send + Sync + 'static>(
     active: Option<Res<DraggableActive<S>>>,
     nodes: Query<&DragNode<S>>,
     cameras: Query<(&Camera, &GlobalTransform)>,
+    input_state: Res<DragInputState<S>>,
     mut model: ResMut<DragModel<S>>,
 ) {
-    if !is_plugin_active(active) {
+    if !is_plugin_active(active) || input_state.is_touch_suppressed(start.pointer.id) {
         return;
     }
     let Ok(node) = nodes.get(start.entity) else {
@@ -321,9 +646,10 @@ pub(crate) fn on_drag<S: Clone + Send + Sync + 'static>(
     active: Option<Res<DraggableActive<S>>>,
     nodes: Query<&DragNode<S>>,
     cameras: Query<(&Camera, &GlobalTransform)>,
+    input_state: Res<DragInputState<S>>,
     mut model: ResMut<DragModel<S>>,
 ) {
-    if !is_plugin_active(active) {
+    if !is_plugin_active(active) || input_state.is_touch_suppressed(drag.pointer.id) {
         return;
     }
     let Ok(node) = nodes.get(drag.entity) else {
@@ -349,7 +675,7 @@ pub(crate) fn on_drag_end<S: Clone + Send + Sync + 'static>(
     mut input_state: ResMut<DragInputState<S>>,
     mut model: ResMut<DragModel<S>>,
 ) {
-    if !is_plugin_active(active) {
+    if !is_plugin_active(active) || input_state.is_touch_suppressed(end.pointer.id) {
         return;
     }
     let Ok(node) = nodes.get(end.entity) else {
@@ -466,6 +792,10 @@ mod tests {
     }
 
     fn send_pointer(app: &mut App, pos: Vec2, action: PointerAction) {
+        send_pointer_as(app, PointerId::Mouse, pos, action);
+    }
+
+    fn send_pointer_as(app: &mut App, pointer_id: PointerId, pos: Vec2, action: PointerAction) {
         let window = app
             .world_mut()
             .query_filtered::<Entity, With<PrimaryWindow>>()
@@ -475,7 +805,7 @@ mod tests {
             .normalize(Some(window))
             .expect("normalized window target");
         app.world_mut().write_message(PointerInput::new(
-            PointerId::Mouse,
+            pointer_id,
             Location {
                 target,
                 position: pos,
@@ -818,5 +1148,296 @@ mod tests {
         assert!(!app.world().resource::<DragModel<Switch>>().is_dragging());
         app.update();
         assert!(!app.world().resource::<DragModel<Switch>>().captures_pointer());
+    }
+
+    #[test]
+    fn touch_hit_slop_grabs_near_miss_without_affecting_mouse_precision() {
+        let mut app = headless_drag_app(false, false);
+        app.world_mut()
+            .insert_resource(TouchConfig::new().with_hit_slop(0.6));
+        app.world_mut().spawn(PointerId::Touch(1));
+        app.update();
+
+        // Knob is a diameter-2 circle (radius 1.0) centered at (-2.0, 0.0, 0.0).
+        // World point (-2.0, 1.35, 0.0) misses the mesh by 0.35 units (within hit_slop 0.6).
+        let near_miss_px = screen_pos_of(&mut app, Vec3::new(-2.0, 1.35, 0.0));
+        let target_px = screen_pos_of(&mut app, Vec3::new(2.0, 0.0, 0.0));
+
+        // Mouse at the exact same pixel must NOT grab the knob (mouse precision preserved).
+        send_pointer(
+            &mut app,
+            near_miss_px,
+            PointerAction::Move {
+                delta: near_miss_px,
+            },
+        );
+        send_pointer(
+            &mut app,
+            near_miss_px,
+            PointerAction::Press(PointerButton::Primary),
+        );
+        send_pointer(
+            &mut app,
+            target_px,
+            PointerAction::Move {
+                delta: target_px - near_miss_px,
+            },
+        );
+        send_pointer(
+            &mut app,
+            target_px,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert_eq!(
+            *app.world().resource::<DragModel<Switch>>().state(),
+            Switch::Off,
+            "mouse must not trigger touch hit-slop"
+        );
+
+        // Touch at the same near-miss pixel grabs via hit-slop, drags, and commits `Switch::On`.
+        let touch = PointerId::Touch(1);
+        send_pointer_as(
+            &mut app,
+            touch,
+            near_miss_px,
+            PointerAction::Press(PointerButton::Primary),
+        );
+        assert!(app.world().resource::<DragModel<Switch>>().captures_pointer());
+        send_pointer_as(
+            &mut app,
+            touch,
+            target_px,
+            PointerAction::Move {
+                delta: target_px - near_miss_px,
+            },
+        );
+        assert!(app.world().resource::<DragModel<Switch>>().is_dragging());
+        assert_eq!(
+            app.world()
+                .resource::<DragModel<Switch>>()
+                .preview_drop_state(),
+            Some(&Switch::On)
+        );
+        send_pointer_as(
+            &mut app,
+            touch,
+            target_px,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert!(!app.world().resource::<DragModel<Switch>>().is_dragging());
+        assert_eq!(
+            *app.world().resource::<DragModel<Switch>>().state(),
+            Switch::On
+        );
+
+        // Pixel-based slop (`hit_slop_px`) also works on the return drag (`On` -> `Off`).
+        app.world_mut()
+            .insert_resource(TouchConfig::new().with_hit_slop_px(40.0));
+        app.update();
+        let on_center = screen_pos_of(&mut app, Vec3::new(2.0, 0.0, 0.0));
+        let on_edge = screen_pos_of(&mut app, Vec3::new(2.0, 1.0, 0.0));
+        let edge_offset_dir = (on_edge - on_center).normalize();
+        let px_near_miss = on_edge + edge_offset_dir * 18.0;
+        let left_px = screen_pos_of(&mut app, Vec3::new(-2.0, 0.0, 0.0));
+
+        send_pointer_as(
+            &mut app,
+            touch,
+            px_near_miss,
+            PointerAction::Press(PointerButton::Primary),
+        );
+        send_pointer_as(
+            &mut app,
+            touch,
+            left_px,
+            PointerAction::Move {
+                delta: left_px - px_near_miss,
+            },
+        );
+        send_pointer_as(
+            &mut app,
+            touch,
+            left_px,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert_eq!(
+            *app.world().resource::<DragModel<Switch>>().state(),
+            Switch::Off
+        );
+    }
+
+    #[test]
+    fn second_touch_pointer_cancels_active_touch_drag_and_restores_start_state() {
+        let mut app = headless_drag_app(false, false);
+        app.world_mut()
+            .insert_resource(TouchConfig::new().with_hit_slop(0.5));
+        app.world_mut().spawn(PointerId::Touch(1));
+        app.world_mut().spawn(PointerId::Touch(2));
+        app.world_mut().spawn(PointerId::Touch(3));
+        app.update();
+
+        let start_px = screen_pos_of(&mut app, Vec3::new(-2.0, 0.0, 0.0));
+        let target_px = screen_pos_of(&mut app, Vec3::new(2.0, 0.0, 0.0));
+        let pinch_px = screen_pos_of(&mut app, Vec3::new(0.0, 2.0, 0.0));
+
+        // Finger 1 starts dragging toward `On`.
+        let t1 = PointerId::Touch(1);
+        let t2 = PointerId::Touch(2);
+        send_pointer_as(&mut app, t1, start_px, PointerAction::Move { delta: start_px });
+        send_pointer_as(
+            &mut app,
+            t1,
+            start_px,
+            PointerAction::Press(PointerButton::Primary),
+        );
+        send_pointer_as(
+            &mut app,
+            t1,
+            target_px,
+            PointerAction::Move {
+                delta: target_px - start_px,
+            },
+        );
+        assert!(app.world().resource::<DragModel<Switch>>().is_dragging());
+        assert_eq!(
+            app.world()
+                .resource::<DragModel<Switch>>()
+                .preview_drop_state(),
+            Some(&Switch::On)
+        );
+        let _ = app
+            .world_mut()
+            .resource_mut::<DragModel<Switch>>()
+            .drain_events();
+
+        // Finger 2 lands for a camera pinch/pan: active drag cancels and rolls back cleanly.
+        send_pointer_as(
+            &mut app,
+            t2,
+            pinch_px,
+            PointerAction::Press(PointerButton::Primary),
+        );
+        assert!(!app.world().resource::<DragModel<Switch>>().is_dragging());
+        assert_eq!(
+            *app.world().resource::<DragModel<Switch>>().state(),
+            Switch::Off
+        );
+        assert!(app.world().resource::<SawCaptureInUpdate>().cancelled);
+        assert_eq!(
+            app.world_mut()
+                .resource_mut::<DragModel<Switch>>()
+                .drain_events(),
+            vec![DragLifecycleEvent::Cancelled {
+                node: NodeId::from("knob"),
+                before: Switch::Off,
+            }]
+        );
+
+        // Moving or releasing either finger while multi-touch is active never mutates state.
+        send_pointer_as(
+            &mut app,
+            t1,
+            target_px,
+            PointerAction::Move {
+                delta: Vec2::new(10.0, 0.0),
+            },
+        );
+        send_pointer_as(
+            &mut app,
+            t1,
+            target_px,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        send_pointer_as(
+            &mut app,
+            t2,
+            pinch_px,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert_eq!(
+            *app.world().resource::<DragModel<Switch>>().state(),
+            Switch::Off
+        );
+
+        // Once all touches lift, a new single-finger touch drags and commits normally.
+        let t3 = PointerId::Touch(3);
+        send_pointer_as(&mut app, t3, start_px, PointerAction::Move { delta: start_px });
+        send_pointer_as(
+            &mut app,
+            t3,
+            start_px,
+            PointerAction::Press(PointerButton::Primary),
+        );
+        send_pointer_as(
+            &mut app,
+            t3,
+            target_px,
+            PointerAction::Move {
+                delta: target_px - start_px,
+            },
+        );
+        send_pointer_as(
+            &mut app,
+            t3,
+            target_px,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert_eq!(
+            *app.world().resource::<DragModel<Switch>>().state(),
+            Switch::On
+        );
+    }
+
+    #[test]
+    fn disabling_cancel_on_multi_touch_keeps_primary_touch_drag_alive() {
+        let mut app = headless_drag_app(false, false);
+        app.world_mut().insert_resource(
+            TouchConfig::new()
+                .with_hit_slop(0.5)
+                .with_cancel_on_multi_touch(false),
+        );
+        app.world_mut().spawn(PointerId::Touch(1));
+        app.world_mut().spawn(PointerId::Touch(2));
+        app.update();
+
+        let start_px = screen_pos_of(&mut app, Vec3::new(-2.0, 0.0, 0.0));
+        let target_px = screen_pos_of(&mut app, Vec3::new(2.0, 0.0, 0.0));
+        let other_px = screen_pos_of(&mut app, Vec3::new(0.0, 2.0, 0.0));
+
+        let t1 = PointerId::Touch(1);
+        let t2 = PointerId::Touch(2);
+        send_pointer_as(&mut app, t1, start_px, PointerAction::Move { delta: start_px });
+        send_pointer_as(
+            &mut app,
+            t1,
+            start_px,
+            PointerAction::Press(PointerButton::Primary),
+        );
+        send_pointer_as(
+            &mut app,
+            t1,
+            target_px,
+            PointerAction::Move {
+                delta: target_px - start_px,
+            },
+        );
+        // Finger 2 lands, but cancel_on_multi_touch is disabled: finger 1 continues uninterrupted.
+        send_pointer_as(
+            &mut app,
+            t2,
+            other_px,
+            PointerAction::Press(PointerButton::Primary),
+        );
+        assert!(app.world().resource::<DragModel<Switch>>().is_dragging());
+        send_pointer_as(
+            &mut app,
+            t1,
+            target_px,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert_eq!(
+            *app.world().resource::<DragModel<Switch>>().state(),
+            Switch::On
+        );
     }
 }

@@ -591,7 +591,7 @@ fn uniform_spec<S: Clone + Send + Sync + 'static>(
 ) -> DragSpec<S> {
     DragSpec::new(move |context: &DragContext<S>| {
         let state = context.start_state().clone();
-        let space = *context.space();
+        let space = context.space().clone();
         let center = space.project_point(pivot);
         let grab = context.grab_offset();
         let anchor = context
@@ -709,7 +709,7 @@ mod tests {
             }
         }
         let origin = Vec3::new(1.0, 2.0, 3.0);
-        let space = |id: &str| view.get(id).unwrap().drag_space.unwrap();
+        let space = |id: &str| view.get(id).unwrap().drag_space.clone().unwrap();
         assert_eq!(
             space("cube/gizmo/translate-x"),
             DragSpace::axis(origin, Dir3::X)
@@ -751,6 +751,7 @@ mod tests {
             .get("cube/gizmo/translate-x")
             .unwrap()
             .drag_space
+            .clone()
             .unwrap()
         else {
             panic!("an axis space");
@@ -767,7 +768,7 @@ mod tests {
         let view = cube_view(&cube);
         let node = view.get(handle).unwrap();
         let spec = node.drag_spec(&cube).unwrap();
-        let context = context(cube, handle, node.drag_space.unwrap());
+        let context = context(cube, handle, node.drag_space.clone().unwrap());
         spec.compile(&context)(pointer).drop_state
     }
 
@@ -806,7 +807,7 @@ mod tests {
         let node = view.get(handle).unwrap();
         let spec = node.drag_spec(&cube).unwrap();
         let context =
-            context(cube, handle, node.drag_space.unwrap()).with_grab_offset(grab - center);
+            context(cube, handle, node.drag_space.clone().unwrap()).with_grab_offset(grab - center);
         let mut behavior = spec.compile(&context);
         // The pointer swings from the grab at angle 0 to 80 degrees around the center.
         let angle = 80_f32.to_radians();
@@ -878,7 +879,7 @@ mod tests {
         let node = view.get("cube/gizmo/translate-y").unwrap();
         let spec = node.drag_spec(&cube).unwrap();
         let context =
-            DragContext::new(lifted, node.id.clone(), cube).with_space(node.drag_space.unwrap());
+            DragContext::new(lifted, node.id.clone(), cube).with_space(node.drag_space.clone().unwrap());
         let anchor = Vec3::new(0.0, ARM / 2.0, 0.0);
         let dropped = spec.compile(&context)(Pointer::at(anchor + Vec3::Y * 0.7)).drop_state;
         assert!(
@@ -959,7 +960,7 @@ mod tests {
         let arrow = view.get("cube/gizmo/translate-x").unwrap();
         assert!((arrow.transform.translation - Vec3::new(0.5, 0.5, 0.0)).length() < 1e-5);
         // The local Y axis points along the world -X once the target is turned a quarter.
-        let DragSpace::Plane { origin, .. } = ring.drag_space.unwrap() else {
+        let DragSpace::Plane { origin, .. } = ring.drag_space.clone().unwrap() else {
             panic!("a plane space");
         };
         assert!(
@@ -1033,7 +1034,7 @@ mod tests {
             transform: Transform::IDENTITY,
         };
         let context = DragContext::new(move |_: &Cube| sized(size), node.id.clone(), cube)
-            .with_space(node.drag_space.unwrap());
+            .with_space(node.drag_space.clone().unwrap());
         let dropped =
             spec.compile(&context)(Pointer::at(Vec3::X * (reach + ARM * size))).drop_state;
         assert!(

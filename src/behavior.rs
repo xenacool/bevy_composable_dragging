@@ -154,7 +154,7 @@ impl<S: Clone> Clone for DragContext<S> {
             dragged: self.dragged.clone(),
             start_state: self.start_state.clone(),
             grab_offset: self.grab_offset,
-            space: self.space,
+            space: self.space.clone(),
         }
     }
 }

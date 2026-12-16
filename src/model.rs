@@ -219,7 +219,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
                     self.state.clone(),
                 )
                 .with_grab_offset(session.grab_offset)
-                .with_space(session.space);
+                .with_space(session.space.clone());
                 session.behavior = spec.compile(&context);
                 true
             } else {
@@ -257,6 +257,12 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         }
     }
 
+    /// Read-only view of queued [`DragLifecycleEvent`]s in emission order without draining them.
+    #[must_use]
+    pub fn events(&self) -> &[DragLifecycleEvent<S>] {
+        &self.events
+    }
+
     /// Returns and clears all queued [`DragLifecycleEvent`]s in emission order.
     pub fn drain_events(&mut self) -> Vec<DragLifecycleEvent<S>> {
         std::mem::take(&mut self.events)
@@ -271,6 +277,15 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     /// The view that should be on screen right now.
     pub fn view(&self) -> &View<S> {
         &self.shown
+    }
+
+    /// The view used for interactive hit-testing: the drop-transition target when transitioning,
+    /// otherwise the shown view.
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    pub(crate) fn interactive_view(&self) -> &View<S> {
+        self.transition
+            .as_ref()
+            .map_or(&self.shown, Transition::target)
     }
 
     /// The view that the one on screen settles on: the target of the animation that is running,
@@ -386,7 +401,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     /// The [`DragSpace`] of the active drag session, or `None` when idle.
     #[must_use]
     pub fn active_space(&self) -> Option<DragSpace> {
-        self.session.as_ref().map(|session| session.space)
+        self.session.as_ref().map(|session| session.space.clone())
     }
 
     /// Updates the [`DragSpace`] of the active drag mid-session (for example, locking a planar
@@ -494,15 +509,17 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             let home = interactive.world_position(&node.id).unwrap_or(Vec3::ZERO);
             let space = node
                 .drag_space
-                .unwrap_or(default_space)
+                .clone()
+                .unwrap_or_else(|| default_space.clone())
                 .fixed(camera_forward, home);
+            let point = space
+                .resolve(ray)
+                .unwrap_or_else(|| space.project_point(home));
             PendingDrag {
                 node: node.id.clone(),
                 camera,
                 space,
-                point: space
-                    .resolve(ray)
-                    .unwrap_or_else(|| space.project_point(home)),
+                point,
                 click_lock: node.click_lock.unwrap_or(self.click_lock),
             }
         });
@@ -525,6 +542,12 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn pending_node(&self) -> Option<&str> {
         self.pending.as_ref().map(|pending| pending.node.as_ref())
+    }
+
+    /// The camera of the pending press.
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    pub(crate) fn pending_camera(&self) -> Option<Entity> {
+        self.pending.as_ref().map(|pending| pending.camera)
     }
 
     /// Compiles the drag spec for `node` at `point` in `space` and starts a session.
@@ -552,7 +575,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         let context =
             DragContext::with_view_fn(self.view_fn.clone(), node.clone(), self.state.clone())
                 .with_grab_offset(grab_offset)
-                .with_space(space);
+                .with_space(space.clone());
         let behavior = spec.compile(&context);
         let before = self.state.clone();
         if self.transition.take().is_some() {
@@ -635,6 +658,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         let home = interactive.world_position(&picked_id).unwrap_or(Vec3::ZERO);
         let space = picked
             .drag_space
+            .clone()
             .unwrap_or(default_space)
             .fixed(Dir3::NEG_Z, home);
         let point = space.project_point(space_point);
@@ -867,7 +891,7 @@ fn follow_chains<S: Clone + Send + Sync + 'static>(
         };
         let context = DragContext::with_view_fn(view_fn.clone(), node.clone(), new_state.clone())
             .with_grab_offset(session.grab_offset)
-            .with_space(session.space);
+            .with_space(session.space.clone());
         session.behavior = spec.compile(&context);
         session.node = node;
         *state = new_state;
@@ -1178,7 +1202,7 @@ mod tests {
     fn probe_view(space: DragSpace, home: Vec3) -> impl Fn(&Probe) -> View<Probe> + Clone {
         move |_| {
             View::new().with(ViewNode::circle("knob", 1.0).at(home).draggable_in(
-                space,
+                space.clone(),
                 move || {
                     crate::ops::custom(move |context| {
                         let context = context.clone();
@@ -2373,7 +2397,7 @@ mod tests {
 
         // Lock to X axis mid-drag: must stay at (3.0, 2.0, 0) with zero jump.
         let x_axis = DragSpace::axis(Vec3::ZERO, Dir3::X);
-        assert!(model.set_active_space(x_axis));
+        assert!(model.set_active_space(x_axis.clone()));
         assert_eq!(model.active_space(), Some(x_axis));
         assert!(model.is_dragging());
         let at_lock = model.view().world_position("box").unwrap();

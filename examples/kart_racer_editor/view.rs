@@ -266,7 +266,7 @@ mod tests {
         let spec = node_ref.drag_spec(editor).unwrap();
         let anchor = view.world_position(node).unwrap();
         let context = DragContext::new(self::view, node.to_owned().into(), editor.clone())
-            .with_space(node_ref.drag_space.unwrap());
+            .with_space(node_ref.drag_space.clone().unwrap());
         spec.compile(&context)(Pointer::at(to(anchor))).drop_state
     }
 

@@ -750,7 +750,7 @@ mod tests {
         let spec = node_ref.drag_spec(road).unwrap();
         let anchor = view.world_position(node).unwrap();
         let context = DragContext::new(self::view, node.to_owned().into(), road.clone())
-            .with_space(node_ref.drag_space.unwrap());
+            .with_space(node_ref.drag_space.clone().unwrap());
         spec.compile(&context)(Pointer::at(to(anchor))).drop_state
     }
 
@@ -841,7 +841,7 @@ mod tests {
         let right = transform.rotation * Vec3::X;
         assert!(near(world("road/width-1"), point(1) + right * 1.5));
         assert!(near(world("road/roll-1"), point(1)));
-        let space = |id: &str| view.get(id).unwrap().drag_space.unwrap();
+        let space = |id: &str| view.get(id).unwrap().drag_space.clone().unwrap();
         assert_eq!(space("road/point-1"), DragSpace::plane(point(1), Dir3::Y));
         assert_eq!(
             space("road/lift-1"),
@@ -946,7 +946,7 @@ mod tests {
         let ring = ROLL_RING * GEM_RADIUS;
         let grab = Vec3::new(ring, 0.0, 0.0);
         let context = DragContext::new(self::view, node.to_owned().into(), chosen.clone())
-            .with_space(node_ref.drag_space.unwrap())
+            .with_space(node_ref.drag_space.clone().unwrap())
             .with_grab_offset(grab);
         let mut behavior = spec.compile(&context);
         let angle = 80_f32.to_radians();

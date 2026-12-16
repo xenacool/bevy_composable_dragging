@@ -62,7 +62,7 @@ impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
             let mut inner = self.compile(context);
             let view_fn = context.view_fn();
             let dragged = context.dragged().to_owned();
-            let space = *context.space();
+            let space = context.space().clone();
             let start = context.start_state().clone();
             let chain = chain.clone();
             Box::new(move |pointer| {

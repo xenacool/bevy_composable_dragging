@@ -992,7 +992,7 @@ mod tests {
         let node_ref = view.get(node).unwrap();
         let spec = node_ref.drag_spec(demo).unwrap();
         let context = DragContext::new(self::view, node.to_owned().into(), demo.clone())
-            .with_space(node_ref.drag_space.unwrap());
+            .with_space(node_ref.drag_space.clone().unwrap());
         spec.compile(&context)(Pointer::at(to)).drop_state
     }
 
@@ -1200,7 +1200,7 @@ mod tests {
         let view_fn = view(&start);
         let spec = view_fn.get(id).unwrap().drag_spec(&start).unwrap();
         let context = DragContext::new(self::view, id.to_owned().into(), start.clone())
-            .with_space(view_fn.get(id).unwrap().drag_space.unwrap());
+            .with_space(view_fn.get(id).unwrap().drag_space.clone().unwrap());
         let held = spec.compile(&context)(Pointer::at(at + Vec3::X * 2.0)).view;
         for node in view_fn.nodes() {
             assert_eq!(

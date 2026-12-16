@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 
 use bevy::camera::visibility::RenderLayers;
+use bevy::ecs::entity::Entities;
 use bevy::prelude::*;
 
 use crate::geometry::Geometry;
@@ -74,13 +75,25 @@ enum SceneState {
     Applied,
 }
 
-/// Maps node ids to the entities that render them.
+/// Maximum number of idle, scene-free entities kept warm in [`NodeEntities`]'s recycle pool.
+const MAX_POOLED_ENTITIES: usize = 256;
+
+/// Maps node ids to the entities that render them, with an internal recycle pool for dynamic
+/// views that add and remove scene-free node ids across frames.
 #[derive(Resource)]
-pub struct NodeEntities<S: 'static>(HashMap<NodeId, Entity>, PhantomData<fn() -> S>);
+pub struct NodeEntities<S: 'static> {
+    active: HashMap<NodeId, Entity>,
+    pool: Vec<Entity>,
+    marker: PhantomData<fn() -> S>,
+}
 
 impl<S> Default for NodeEntities<S> {
     fn default() -> Self {
-        Self(HashMap::new(), PhantomData)
+        Self {
+            active: HashMap::new(),
+            pool: Vec::new(),
+            marker: PhantomData,
+        }
     }
 }
 
@@ -88,30 +101,37 @@ impl<S: 'static> NodeEntities<S> {
     /// Looks up the ECS entity currently rendering `id` in O(1).
     #[must_use]
     pub fn get(&self, id: &str) -> Option<Entity> {
-        self.0.get(id).copied()
+        self.active.get(id).copied()
     }
 
     /// Iterates over all `(node_id, entity)` pairs currently managed by the plugin.
     pub fn iter(&self) -> impl Iterator<Item = (&str, Entity)> {
-        self.0.iter().map(|(id, entity)| (id.as_ref(), *entity))
+        self.active.iter().map(|(id, entity)| (id.as_ref(), *entity))
     }
 
-    /// Number of currently tracked node entities.
+    /// Number of currently active tracked node entities.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.active.len()
     }
 
-    /// Whether no node entities are currently tracked.
+    /// Whether no active node entities are currently tracked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.active.is_empty()
+    }
+
+    /// Number of idle entities currently parked in the internal recycle pool.
+    #[must_use]
+    pub fn pooled_len(&self) -> usize {
+        self.pool.len()
     }
 }
 
-/// The picking behavior of a node: hit as usual, or ignored by the pointer altogether.
-fn pickable(pickable: bool) -> Pickable {
-    if pickable {
+/// The picking behavior of a node: hit as usual when pickable and declaratively visible, or
+/// ignored by the pointer altogether.
+fn pickable(pickable: bool, visible: bool) -> Pickable {
+    if pickable && visible {
         Pickable::default()
     } else {
         Pickable::IGNORE
@@ -132,6 +152,7 @@ fn style_changed<S: 'static>(marker: &DragNode<S>, node: &ViewNode<S>) -> bool {
 /// Spawns, updates and despawns entities so they show the current view.
 pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
     mut commands: Commands,
+    all_entities: &Entities,
     model: Res<DragModel<S>>,
     mut entities: ResMut<NodeEntities<S>>,
     mut looks: Looks,
@@ -158,21 +179,26 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
             .clone()
             .filter(|parent| ids.contains(parent.as_ref()));
         let mode = looks.mode_of(node.rendering);
-        if let Some(entity) = entities.0.get(&node.id).copied() {
+        if let Some(entity) = entities.active.get(&node.id).copied() {
             let Ok((mut marker, mut transform)) = nodes.get_mut(entity) else {
                 continue;
             };
             if *transform != node.transform {
                 *transform = node.transform;
             }
-            if marker.visibility.hidden_by_preview || marker.visibility.declared != node.visible {
+            let visibility_changed =
+                marker.visibility.hidden_by_preview || marker.visibility.declared != node.visible;
+            if visibility_changed {
+                let declared_changed = marker.visibility.declared != node.visible;
                 marker.visibility = NodeVisibility {
                     declared: node.visible,
                     hidden_by_preview: false,
                 };
-                commands
-                    .entity(entity)
-                    .insert(marker.visibility.to_bevy());
+                let mut entity_commands = commands.entity(entity);
+                entity_commands.insert(marker.visibility.to_bevy());
+                if declared_changed {
+                    entity_commands.insert(pickable(node.pickable, node.visible));
+                }
             }
             // A node that first showed up in a preview the settled view has no scene for gets it
             // once the settled view has one, and what the engine writes is written over it again.
@@ -217,7 +243,7 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
                 marker.opacity = opacity;
                 marker.casts_shadow = node.casts_shadow;
                 if marker.pickable != node.pickable {
-                    entity_commands.insert(pickable(node.pickable));
+                    entity_commands.insert(pickable(node.pickable, node.visible));
                     marker.pickable = node.pickable;
                 }
                 marker.mode = mode;
@@ -231,16 +257,32 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
                 reparent.push((entity, parent));
             }
         } else {
-            let mut spawned = commands.spawn_empty();
-            // The scene goes on first, so that what the engine writes is written over it.
             let scene = settled
                 .get(node.id.as_ref())
                 .and_then(|node| node.scene.as_ref());
+            let next_visibility = NodeVisibility {
+                declared: node.visible,
+                hidden_by_preview: false,
+            };
+            let recycled = loop {
+                let Some(candidate) = entities.pool.pop() else {
+                    break None;
+                };
+                if all_entities.contains(candidate) {
+                    break Some(candidate);
+                }
+            };
+            let mut entity_commands = if let Some(entity) = recycled {
+                commands.entity(entity)
+            } else {
+                commands.spawn_empty()
+            };
+            // The scene goes on first, so that what the engine writes is written over it.
             if let Some(scene) = scene {
                 let apply = scene();
-                spawned.queue(move |mut entity: EntityWorldMut| apply(&mut entity));
+                entity_commands.queue(move |mut entity: EntityWorldMut| apply(&mut entity));
             }
-            spawned.insert((
+            entity_commands.insert((
                 Name::new(node.id.to_string()),
                 node.transform,
                 DragNode::<S> {
@@ -253,10 +295,7 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
                     opacity,
                     casts_shadow: node.casts_shadow,
                     pickable: node.pickable,
-                    visibility: NodeVisibility {
-                        declared: node.visible,
-                        hidden_by_preview: false,
-                    },
+                    visibility: next_visibility,
                     mode,
                     layer: node.layer,
                     material: node.material.clone(),
@@ -267,27 +306,23 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
                     },
                     state: PhantomData,
                 },
-                NodeVisibility {
-                    declared: node.visible,
-                    hidden_by_preview: false,
-                }
-                .to_bevy(),
+                next_visibility.to_bevy(),
                 RenderLayers::layer(node.layer),
-                pickable(node.pickable),
+                pickable(node.pickable, node.visible),
             ));
-            looks.apply_mesh(&mut spawned, &node.geometry, mode);
-            looks.sync_material(&mut spawned, None, node, opacity, mode);
-            let entity = spawned.id();
-            entities.0.insert(node.id.clone(), entity);
+            looks.apply_mesh(&mut entity_commands, &node.geometry, mode);
+            looks.sync_material(&mut entity_commands, None, node, opacity, mode);
+            let entity = entity_commands.id();
+            entities.active.insert(node.id.clone(), entity);
             if parent.is_some() {
                 reparent.push((entity, parent));
             }
         }
     }
 
-    // Re-parenting happens before despawning so children of removed nodes are not despawned too.
+    // Re-parenting happens before despawning/pooling so children of removed nodes are not despawned.
     for (entity, parent) in reparent {
-        match parent.and_then(|parent| entities.0.get(&parent).copied()) {
+        match parent.and_then(|parent| entities.active.get(&parent).copied()) {
             Some(parent) => commands.entity(entity).insert(ChildOf(parent)),
             None => commands.entity(entity).remove::<ChildOf>(),
         };
@@ -295,7 +330,10 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
     // The entity being dragged keeps receiving pointer events, so it must outlive a preview that
     // removes its node (for example while hovering a trash bin). It is hidden instead.
     let dragged = model.dragged_node();
-    entities.0.retain(|id, entity| {
+    let mut to_despawn = Vec::new();
+    let mut to_pool = Vec::new();
+    let pooled_now = entities.pool.len();
+    entities.active.retain(|id, entity| {
         if ids.contains(id.as_ref()) {
             return true;
         }
@@ -308,10 +346,33 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
             }
             return true;
         }
-        // A node whose ancestor is removed too goes down with it, so its entity may already be gone.
-        commands.entity(*entity).try_despawn();
+        if let Ok((marker, _)) = nodes.get(*entity)
+            && marker.scene == SceneState::Waiting
+            && pooled_now + to_pool.len() < MAX_POOLED_ENTITIES
+        {
+            let mut entity_commands = commands.entity(*entity);
+            // Detach before any former parent is despawned, remove `DragNode<S>` and `Name` so
+            // active queries never match parked entities, and strip meshes/materials so unused
+            // assets still free cleanly.
+            entity_commands
+                .remove::<(DragNode<S>, ChildOf, Name)>()
+                .insert((Visibility::Hidden, Pickable::IGNORE));
+            Looks::remove_mesh(&mut entity_commands);
+            Looks::remove_managed_materials(&mut entity_commands);
+            if let NodeMaterial::Custom(prev_custom) = &marker.material {
+                prev_custom.remove(&mut entity_commands);
+            }
+            to_pool.push(*entity);
+            return false;
+        }
+        to_despawn.push(*entity);
         false
     });
+    entities.pool.extend(to_pool);
+    for entity in to_despawn {
+        // A node whose ancestor is removed too goes down with it, so its entity may already be gone.
+        commands.entity(entity).try_despawn();
+    }
 }
 
 #[cfg(all(test, feature = "gradmesh"))]
@@ -1293,9 +1354,10 @@ mod tests {
             *app.world().get::<Visibility>(entity).unwrap(),
             Visibility::Hidden
         );
+        assert_eq!(*app.world().get::<Pickable>(entity).unwrap(), Pickable::IGNORE);
         assert_eq!(app.world().get::<SceneTag>(entity), Some(&SceneTag(42)));
 
-        // Restoring `visible(true)` keeps the same entity and mutated scene state.
+        // Restoring `visible(true)` keeps the same entity, restores picking, and keeps scene state.
         app.world_mut()
             .resource_mut::<DragModel<bool>>()
             .set_state(true);
@@ -1308,7 +1370,106 @@ mod tests {
             *app.world().get::<Visibility>(entity).unwrap(),
             Visibility::Inherited
         );
+        assert_eq!(
+            *app.world().get::<Pickable>(entity).unwrap(),
+            Pickable::default()
+        );
         assert_eq!(app.world().get::<SceneTag>(entity), Some(&SceneTag(42)));
+    }
+
+    #[test]
+    fn dynamic_views_recycle_scene_free_entities_without_leaking_with_scene_components() {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin::default(), ScenePlugin))
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<GradMeshMaterial>()
+            .init_asset::<ColorMaterial>()
+            .init_asset::<GradMeshMaterial2d>()
+            .init_asset::<SdfMaterial2d>()
+            .init_resource::<GradMeshMaterialPool>()
+            .init_resource::<ShapeMeshes>()
+            .init_resource::<MaterialCache>()
+            .init_resource::<RenderConfig>()
+            .init_resource::<NodeEntities<u32>>()
+            .insert_resource(Rendering::Spatial)
+            .insert_resource(DragModel::new(0_u32, |&epoch| {
+                let mut view = View::new();
+                for i in 0..8 {
+                    let id = format!("cell-{epoch}-{i}");
+                    let node = ViewNode::rectangle(id, Vec2::ONE).at_xy(Vec2::new(i as f32, 0.0));
+                    // Epoch 1 attaches a `with_scene` component to node 0 only.
+                    if epoch == 1 && i == 0 {
+                        view.push(node.with_scene(|| bsn! { SceneTag(99) }));
+                    } else {
+                        view.push(node);
+                    }
+                }
+                view
+            }))
+            .add_systems(Update, sync_nodes::<u32>);
+
+        app.update();
+        let epoch0_entities: HashSet<Entity> = app
+            .world()
+            .resource::<NodeEntities<u32>>()
+            .iter()
+            .map(|(_, e)| e)
+            .collect();
+        assert_eq!(epoch0_entities.len(), 8);
+        assert_eq!(app.world().resource::<NodeEntities<u32>>().pooled_len(), 0);
+
+        // Switching to a completely different set of 8 IDs reuses the pooled entities rather than
+        // growing the world with fresh spawns.
+        for epoch in 1..=2_u32 {
+            app.world_mut()
+                .resource_mut::<DragModel<u32>>()
+                .set_state(epoch);
+            app.update();
+        }
+        let epoch2_entities: HashSet<Entity> = app
+            .world()
+            .resource::<NodeEntities<u32>>()
+            .iter()
+            .map(|(_, e)| e)
+            .collect();
+        assert_eq!(
+            epoch2_entities, epoch0_entities,
+            "epoch 2 must reuse all 8 parked epoch-0 entities"
+        );
+        for epoch in 3..=5_u32 {
+            app.world_mut()
+                .resource_mut::<DragModel<u32>>()
+                .set_state(epoch);
+            app.update();
+        }
+        let active_entities: Vec<Entity> = app
+            .world()
+            .resource::<NodeEntities<u32>>()
+            .iter()
+            .map(|(_, e)| e)
+            .collect();
+        assert_eq!(active_entities.len(), 8);
+        // None of the epoch-5 recycled entities may carry leaked `SceneTag(99)` from epoch 1.
+        for entity in &active_entities {
+            assert!(
+                app.world().get::<SceneTag>(*entity).is_none(),
+                "with_scene component must never leak into recycled entity"
+            );
+        }
+        // Active `DragNode<u32>` count equals the active view count (parked entities drop `DragNode`),
+        // and total active + pooled entities stays bounded at <= 16 across 48 logical IDs.
+        let active_drag_nodes = app
+            .world_mut()
+            .query::<&DragNode<u32>>()
+            .iter(app.world())
+            .count();
+        assert_eq!(active_drag_nodes, 8);
+        let pooled = app.world().resource::<NodeEntities<u32>>().pooled_len();
+        assert!(
+            pooled > 0 && active_drag_nodes + pooled <= 16,
+            "entity pool should reuse and bound total entities: active={active_drag_nodes}, pooled={pooled}"
+        );
     }
 
     #[test]
