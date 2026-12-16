@@ -163,6 +163,36 @@ impl<N: Node> Graph<N> {
         }
     }
 
+    /// Whether `target` is reachable from `from` by following [`Node::children`] edges (zero or
+    /// more steps; returns `true` when `from == target`).
+    #[must_use]
+    pub fn can_reach(&self, from: Id, target: Id) -> bool {
+        if from == target {
+            return true;
+        }
+        let mut seen = HashSet::new();
+        let mut pending = vec![from];
+        while let Some(id) = pending.pop() {
+            if id == target {
+                return true;
+            }
+            if seen.insert(id) && (id.0 as usize) < self.nodes.len() {
+                pending.extend(self.node(id).children());
+            }
+        }
+        false
+    }
+
+    /// Whether directing an edge from `parent` to `new_child` would create a cycle in the graph
+    /// (including a self-loop `parent == new_child`).
+    ///
+    /// Adding `parent -> new_child` closes a cycle if and only if `parent` is already reachable
+    /// from `new_child`.
+    #[must_use]
+    pub fn would_create_cycle(&self, parent: Id, new_child: Id) -> bool {
+        self.can_reach(new_child, parent)
+    }
+
     /// How many distinct nodes are reachable from `roots`: what a document costs, however often
     /// its nodes are used.
     #[must_use]
@@ -446,5 +476,101 @@ mod tests {
         assert_eq!(assets.len(), 2);
         assert_eq!(instances.len(), 2);
         assert_eq!(assets.get(&first).unwrap().0, 7);
+    }
+
+    #[test]
+    fn can_reach_and_would_create_cycle_respect_dag_direction_and_diamonds() {
+        let mut graph = Graph::new();
+        let leaf = number(&mut graph, 1);
+        let left = graph.intern(Expr::Neg(leaf));
+        let right = graph.intern(Expr::Add(leaf, leaf));
+        let root = graph.intern(Expr::Add(left, right));
+
+        // Self-reach and self-loop cycle check.
+        assert!(graph.can_reach(root, root));
+        assert!(graph.would_create_cycle(leaf, leaf));
+
+        // Forward edges exist from root -> left/right -> leaf.
+        assert!(graph.can_reach(root, leaf));
+        assert!(graph.can_reach(left, leaf));
+        assert!(!graph.can_reach(leaf, root));
+        assert!(!graph.can_reach(left, right));
+
+        // Connecting a descendant back to an ancestor closes a cycle; connecting across sibling
+        // branches of a diamond does not.
+        assert!(graph.would_create_cycle(leaf, root));
+        assert!(graph.would_create_cycle(leaf, left));
+        assert!(!graph.would_create_cycle(root, leaf));
+        assert!(!graph.would_create_cycle(left, right));
+        assert!(!graph.would_create_cycle(right, left));
+    }
+
+    mod cycle_props {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct IndexedNode {
+            tag: usize,
+            kids: Vec<Id>,
+        }
+
+        impl Node for IndexedNode {
+            fn children(&self) -> Vec<Id> {
+                self.kids.clone()
+            }
+
+            fn with_children(&self, children: &[Id]) -> Self {
+                Self {
+                    tag: self.tag,
+                    kids: children.to_vec(),
+                }
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn graph_can_reach_matches_warshall_transitive_closure(
+                // Lower-triangular edges (i -> j for j < i) form arbitrary random DAGs of 6 nodes.
+                edges in prop::collection::vec((0_usize..6, 0_usize..6), 0..18),
+            ) {
+                let mut adj = [[false; 6]; 6];
+                let mut children_idx: [Vec<usize>; 6] = std::array::from_fn(|_| Vec::new());
+                for (a, b) in edges {
+                    if a > b && !adj[a][b] {
+                        adj[a][b] = true;
+                        children_idx[a].push(b);
+                    }
+                }
+
+                let mut graph = Graph::new();
+                let mut ids = Vec::with_capacity(6);
+                for (i, child_list) in children_idx.iter().enumerate() {
+                    let kids = child_list.iter().map(|&j| ids[j]).collect();
+                    ids.push(graph.intern(IndexedNode { tag: i, kids }));
+                }
+
+                // Independent Floyd-Warshall transitive closure oracle.
+                let mut reach = adj;
+                for (i, row) in reach.iter_mut().enumerate() {
+                    row[i] = true;
+                }
+                for k in 0..6 {
+                    for i in 0..6 {
+                        for j in 0..6 {
+                            reach[i][j] = reach[i][j] || (reach[i][k] && reach[k][j]);
+                        }
+                    }
+                }
+
+                for i in 0..6 {
+                    for j in 0..6 {
+                        prop_assert_eq!(graph.can_reach(ids[i], ids[j]), reach[i][j]);
+                        prop_assert_eq!(graph.would_create_cycle(ids[i], ids[j]), reach[j][i]);
+                    }
+                }
+            }
+        }
     }
 }

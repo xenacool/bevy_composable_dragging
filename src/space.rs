@@ -350,7 +350,7 @@ impl DragSpace {
     /// The two unit axes of the 2D basis of the space, for hull, Delaunay and natural-neighbor
     /// weights. The basis of the XY plane is `(X, Y)`, and an axis has the direction as its first
     /// axis.
-    fn basis(&self) -> (Vec3, Vec3) {
+    pub(crate) fn basis(&self) -> (Vec3, Vec3) {
         match self {
             Self::Plane { normal, .. } => {
                 let reference = if normal.x.abs() < 0.9 {

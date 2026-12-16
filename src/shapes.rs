@@ -106,7 +106,7 @@ fn vec4_bits(v: Vec4) -> [u32; 4] {
 }
 
 #[cfg(feature = "gradmesh")]
-fn sdf_key(material: &SdfMaterial2d) -> [[u32; 4]; 6] {
+fn sdf_key(material: &SdfMaterial2d) -> [[u32; 4]; 21] {
     let u = &material.uniform;
     [
         vec4_bits(u.color),
@@ -115,6 +115,21 @@ fn sdf_key(material: &SdfMaterial2d) -> [[u32; 4]; 6] {
         vec4_bits(u.size),
         vec4_bits(u.gradient),
         vec4_bits(u.dash),
+        vec4_bits(u.params),
+        vec4_bits(u.vertices[0]),
+        vec4_bits(u.vertices[1]),
+        vec4_bits(u.vertices[2]),
+        vec4_bits(u.vertices[3]),
+        vec4_bits(u.vertices[4]),
+        vec4_bits(u.vertices[5]),
+        vec4_bits(u.vertices[6]),
+        vec4_bits(u.vertices[7]),
+        vec4_bits(u.border_color),
+        vec4_bits(u.ramp_colors[0]),
+        vec4_bits(u.ramp_colors[1]),
+        vec4_bits(u.ramp_colors[2]),
+        vec4_bits(u.ramp_colors[3]),
+        vec4_bits(u.ramp_stops),
     ]
 }
 
@@ -165,7 +180,7 @@ pub(crate) struct MaterialCache {
     #[cfg(feature = "gradmesh")]
     gradient_2d_prune_at: usize,
     #[cfg(feature = "gradmesh")]
-    sdf_2d: HashMap<[[u32; 4]; 6], AssetId<SdfMaterial2d>>,
+    sdf_2d: HashMap<[[u32; 4]; 21], AssetId<SdfMaterial2d>>,
     #[cfg(feature = "gradmesh")]
     sdf_2d_prune_at: usize,
 }
@@ -521,6 +536,10 @@ impl Looks<'_> {
             let mut material = base.clone();
             material.uniform.color.w *= opacity;
             material.uniform.secondary_color.w *= opacity;
+            material.uniform.border_color.w *= opacity;
+            for stop in &mut material.uniform.ramp_colors {
+                stop.w *= opacity;
+            }
             let handle = self.materials.sdf_2d(material, sdf);
             entity
                 .insert(MeshMaterial2d(handle))

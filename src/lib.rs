@@ -48,6 +48,8 @@ mod space;
 mod spec;
 mod transition;
 mod view;
+#[cfg(feature = "gradmesh")]
+pub mod widgets;
 
 pub use behavior::{Chaining, DragBehavior, DragContext, Frame, ViewFn};
 #[cfg(feature = "gradmesh")]

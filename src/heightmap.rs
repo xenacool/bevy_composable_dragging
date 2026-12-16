@@ -97,6 +97,45 @@ fn grid_index(value: f32) -> isize {
     value.floor() as isize
 }
 
+/// Shortest Euclidean distance from `point` to the closed line segment `[from, to]`.
+fn distance_to_segment(point: Vec2, from: Vec2, to: Vec2) -> f32 {
+    let ab = to - from;
+    let len_sq = ab.length_squared();
+    if len_sq <= f32::EPSILON {
+        return point.distance(from);
+    }
+    let t = ((point - from).dot(ab) / len_sq).clamp(0.0, 1.0);
+    point.distance(from + ab * t)
+}
+
+/// Returns whether the closed line segment `[from, to]` intersects the closed axis-aligned
+/// rectangle `[min, max]`.
+fn segment_intersects_rect(from: Vec2, to: Vec2, min: Vec2, max: Vec2) -> bool {
+    let delta = to - from;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    for (origin, dir, lo, hi) in [
+        (from.x, delta.x, min.x, max.x),
+        (from.y, delta.y, min.y, max.y),
+    ] {
+        if dir.abs() <= f32::EPSILON {
+            if origin < lo || origin > hi {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / dir;
+            let a = (lo - origin) * inv;
+            let b = (hi - origin) * inv;
+            t0 = t0.max(a.min(b));
+            t1 = t1.min(a.max(b));
+            if t0 > t1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// A count of vertices or cells as a length.
 fn length(count: isize) -> f32 {
     count as f32
@@ -336,6 +375,27 @@ impl Heightmap {
             .unwrap_or(self.lowest)
     }
 
+    /// The range of vertices, along X and then along Z, within `reach` of the AABB `[min, max]`
+    /// and over the grid, widened by `extra` on the high side.
+    fn span_box(
+        &self,
+        min: Vec2,
+        max: Vec2,
+        reach: f32,
+        extra: isize,
+    ) -> (
+        std::ops::RangeInclusive<isize>,
+        std::ops::RangeInclusive<isize>,
+    ) {
+        let (across, deep) = self.cells();
+        let low = self.local(min - Vec2::splat(reach));
+        let high = self.local(max + Vec2::splat(reach));
+        (
+            grid_index(low.x).max(0)..=(grid_index(high.x) + extra).min(across),
+            grid_index(low.y).max(0)..=(grid_index(high.y) + extra).min(deep),
+        )
+    }
+
     /// The range of vertices, along X and then along Z, within `reach` of `center` and over the
     /// grid, widened by `extra` on the high side.
     fn span(
@@ -347,13 +407,25 @@ impl Heightmap {
         std::ops::RangeInclusive<isize>,
         std::ops::RangeInclusive<isize>,
     ) {
-        let (across, deep) = self.cells();
-        let low = self.local(center - Vec2::splat(reach));
-        let high = self.local(center + Vec2::splat(reach));
-        (
-            grid_index(low.x).max(0)..=(grid_index(high.x) + extra).min(across),
-            grid_index(low.y).max(0)..=(grid_index(high.y) + extra).min(deep),
-        )
+        self.span_box(center, center, reach, extra)
+    }
+
+    /// Collects chunk indices whose meshes read any vertex in the inclusive box `[x0..=x1, z0..=z1]`.
+    fn chunks_in_box(&self, x0: isize, x1: isize, z0: isize, z1: isize) -> Vec<usize> {
+        let side = self.grid.side.cast_signed();
+        let reaches = |chunk: isize, low: isize, high: isize| {
+            chunk * side <= high && chunk * side + side >= low
+        };
+        let mut touched = Vec::new();
+        let across = self.grid.chunks.x as usize;
+        for cz in 0..self.grid.chunks.y as usize {
+            for cx in 0..across {
+                if reaches(cx.cast_signed(), x0, x1) && reaches(cz.cast_signed(), z0, z1) {
+                    touched.push(cz * across + cx);
+                }
+            }
+        }
+        touched
     }
 
     /// Raises or lowers the ground under `brush`, between the lowest and the highest the ground
@@ -361,11 +433,30 @@ impl Heightmap {
     /// neighbours that share an edge with a changed chunk. Only the chunks the brush reaches
     /// are copied.
     pub fn apply(&mut self, brush: &Brush) -> Vec<usize> {
-        let (x_range, z_range) = self.span(brush.center, brush.radius, 1);
+        self.apply_segment(brush.center, brush.center, brush)
+    }
+
+    /// Sweeps `brush` continuously along the ground segment from `from` to `to`, raising or
+    /// lowering every vertex by its analytic distance to the segment (no beaded gaps and no
+    /// double-stamping ridges), and returns the chunk indices whose meshes read a changed vertex.
+    ///
+    /// Ignores `brush.center` in favor of `[from, to]`. When `from == to`, this matches
+    /// [`apply`](Self::apply) exactly. Non-finite coordinates or non-positive radius are no-ops.
+    pub fn apply_segment(&mut self, from: Vec2, to: Vec2, brush: &Brush) -> Vec<usize> {
+        if !from.is_finite()
+            || !to.is_finite()
+            || !brush.radius.is_finite()
+            || brush.radius <= 0.0
+            || !brush.amount.is_finite()
+        {
+            return Vec::new();
+        }
+        let (x_range, z_range) = self.span_box(from.min(to), from.max(to), brush.radius, 1);
         let mut changed: Option<(isize, isize, isize, isize)> = None;
         for z in z_range {
             for x in x_range.clone() {
-                let weight = brush.weight(self.position(x, z).distance(brush.center));
+                let distance = distance_to_segment(self.position(x, z), from, to);
+                let weight = brush.weight(distance);
                 if weight <= 0.0 {
                     continue;
                 }
@@ -384,20 +475,7 @@ impl Heightmap {
         let Some((x0, x1, z0, z1)) = changed else {
             return Vec::new();
         };
-        let side = self.grid.side.cast_signed();
-        let reaches = |chunk: isize, low: isize, high: isize| {
-            chunk * side <= high && chunk * side + side >= low
-        };
-        let mut touched = Vec::new();
-        let across = self.grid.chunks.x as usize;
-        for cz in 0..self.grid.chunks.y as usize {
-            for cx in 0..across {
-                if reaches(cx.cast_signed(), x0, x1) && reaches(cz.cast_signed(), z0, z1) {
-                    touched.push(cz * across + cx);
-                }
-            }
-        }
-        touched
+        self.chunks_in_box(x0, x1, z0, z1)
     }
 
     /// The ground after `brush` raised or lowered it.
@@ -405,6 +483,14 @@ impl Heightmap {
     pub fn raised(&self, brush: &Brush) -> Self {
         let mut map = self.clone();
         map.apply(brush);
+        map
+    }
+
+    /// The ground after sweeping `brush` continuously along the segment from `from` to `to`.
+    #[must_use]
+    pub fn raised_segment(&self, from: Vec2, to: Vec2, brush: &Brush) -> Self {
+        let mut map = self.clone();
+        map.apply_segment(from, to, brush);
         map
     }
 
@@ -416,20 +502,35 @@ impl Heightmap {
         if !self.contains(center) {
             return self.clone();
         }
+        self.with_holes_segment(center, center, radius, hole)
+    }
+
+    /// The ground with every cell within `radius` of the segment `[from, to]` (as well as every
+    /// cell pierced by the centerline `[from, to]` itself, even when `radius < pitch / 2`) cut
+    /// out as a hole (`hole == true`) or filled back in (`hole == false`).
+    #[must_use]
+    pub fn with_holes_segment(&self, from: Vec2, to: Vec2, radius: f32, hole: bool) -> Self {
+        if !from.is_finite() || !to.is_finite() || !radius.is_finite() {
+            return self.clone();
+        }
+        let radius = radius.max(0.0);
         let mut map = self.clone();
-        let half_cell = Vec2::splat(self.grid.pitch / 2.0);
-        let under = self.local(center);
-        let under = (grid_index(under.x), grid_index(under.y));
-        let (x_range, z_range) = self.span(center, radius, 0);
+        let cell_size = Vec2::splat(self.grid.pitch);
+        let half_cell = cell_size * 0.5;
+        let (x_range, z_range) = self.span_box(from.min(to), from.max(to), radius, 0);
         let (across, deep) = self.cells();
-        for z in z_range.start().to_owned()..=(*z_range.end()).min(deep - 1) {
-            for x in x_range.start().to_owned()..=(*x_range.end()).min(across - 1) {
-                let middle = self.position(x, z) + half_cell;
-                if (x, z) != under && middle.distance(center) > radius {
-                    continue;
+        let x_end = (*x_range.end()).min(across - 1);
+        let z_end = (*z_range.end()).min(deep - 1);
+        for z in *z_range.start()..=z_end {
+            for x in *x_range.start()..=x_end {
+                let min = self.position(x, z);
+                let middle = min + half_cell;
+                if distance_to_segment(middle, from, to) <= radius
+                    || segment_intersects_rect(from, to, min, min + cell_size)
+                {
+                    let slot = self.slot(x, z);
+                    map.holes[slot] = hole;
                 }
-                let slot = self.slot(x, z);
-                map.holes[slot] = hole;
             }
         }
         map
@@ -812,5 +913,76 @@ mod tests {
         let map = flat();
         assert!((map.highest_under(&[]) - map.lowest()).abs() < 1e-6);
         assert!((map.highest_under(&[Vec2::new(0.0, 3.0)]) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn degenerate_and_non_finite_segments_behave_safely() {
+        let base = flat();
+        let center = Vec2::new(1.0, 3.0);
+        let brush = mound(center, 1.0);
+        assert_eq!(base.raised(&brush), base.raised_segment(center, center, &brush));
+
+        // Non-finite endpoints or non-positive radius are no-ops.
+        let nan_seg = base.raised_segment(Vec2::NAN, center, &brush);
+        assert_eq!(nan_seg, base);
+        let zero_radius = Brush {
+            radius: 0.0,
+            ..brush
+        };
+        assert_eq!(
+            base.raised_segment(Vec2::new(0.0, 2.0), Vec2::new(2.0, 4.0), &zero_radius),
+            base
+        );
+        assert_eq!(base.with_holes_segment(Vec2::NAN, center, 0.5, true), base);
+    }
+
+    mod segment_props {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn raised_and_hole_segments_have_zero_interior_gaps(
+                fx in -1.5_f32..3.0,
+                fz in 0.5_f32..5.5,
+                tx in -1.5_f32..3.0,
+                tz in 0.5_f32..5.5,
+                radius in 0.1_f32..1.5,
+            ) {
+                let base = flat();
+                let from = Vec2::new(fx, fz);
+                let to = Vec2::new(tx, tz);
+                let brush = Brush {
+                    center: Vec2::ZERO,
+                    radius: radius.max(base.pitch() * 1.25),
+                    amount: 1.0,
+                    falloff: 1.0,
+                };
+                let sculpted = base.raised_segment(from, to, &brush);
+                let holed = base.with_holes_segment(from, to, radius, true);
+                let refilled = holed.with_holes_segment(from, to, radius, false);
+
+                // Every sample along the segment inside the grid must be strictly raised and holed.
+                for i in 0..=24 {
+                    let p = from.lerp(to, i as f32 / 24.0);
+                    if base.contains(p) {
+                        prop_assert!(
+                            sculpted.surface(p) > base.base(),
+                            "gap in raised_segment at {p}: {}",
+                            sculpted.surface(p)
+                        );
+                        prop_assert!(
+                            holed.is_hole(p),
+                            "gap in with_holes_segment at {p}"
+                        );
+                        prop_assert!(
+                            !refilled.is_hole(p),
+                            "refill failed at {p}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

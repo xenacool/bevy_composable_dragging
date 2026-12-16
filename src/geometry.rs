@@ -380,14 +380,22 @@ impl std::hash::Hash for Geometry {
             #[cfg(feature = "gradmesh")]
             Self::Sdf(material) => {
                 let u = &material.uniform;
-                for v in &[
+                let fixed = [
                     u.color,
                     u.secondary_color,
                     u.shape,
                     u.size,
                     u.gradient,
                     u.dash,
-                ] {
+                    u.params,
+                    u.border_color,
+                    u.ramp_stops,
+                ];
+                for v in fixed
+                    .iter()
+                    .chain(u.vertices.iter())
+                    .chain(u.ramp_colors.iter())
+                {
                     v.x.to_bits().hash(state);
                     v.y.to_bits().hash(state);
                     v.z.to_bits().hash(state);
