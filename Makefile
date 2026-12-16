@@ -1,15 +1,12 @@
-EXAMPLES = hello toggle three_way reorder_list ring_of_beads slider clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations gizmo_3d gradient_hanoi_3d gradient_kanban_2d constellation dag heightmap_brush widgets_and_selection cozy_castle kart_racer_editor physics_lab
+EXAMPLES = toggle three_way reorder_list ring_of_beads slider clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations gizmo_3d gradient_hanoi_3d gradient_kanban_2d constellation dag heightmap_brush widgets_and_selection cozy_castle kart_racer_editor physics_lab
 
-# Examples that produce animated GIF (all except hello, which is a still GIF)
+# Examples that produce animated GIF
 ANIMATIONS = toggle three_way reorder_list ring_of_beads slider clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations gizmo_3d gradient_hanoi_3d gradient_kanban_2d constellation dag heightmap_brush widgets_and_selection cozy_castle kart_racer_editor physics_lab
 
 .PHONY: $(EXAMPLES) all-examples screenshots clean cozy_castle_tour kart_racer_editor_tour
 
 all-examples:
 	cargo build --examples --features shapes-2d,shapes-3d,basic-terrain,shared-graph
-
-hello:
-	cargo run --example hello --features pbr
 
 toggle:
 	cargo run --example toggle --features pbr
@@ -88,7 +85,6 @@ OUT_DIR ?= screenshots-new
 ANIMATION_WIDTH ?= 960
 
 # Feature map for single-example `make screenshot-<name>` targets.
-feat_hello = pbr
 feat_toggle = pbr
 feat_three_way = pbr
 feat_reorder_list = pbr
@@ -173,10 +169,6 @@ define capture_tour
 endef
 
 # Single-example screenshot targets: `make screenshot-<name>` refreshes just that file.
-screenshot-hello:
-	@mkdir -p $(OUT_DIR)
-	$(call capture_screenshot,hello,$(feat_hello))
-
 $(addprefix screenshot-,$(filter-out cozy_castle kart_racer_editor,$(ANIMATIONS))): screenshot-%:
 	@mkdir -p $(OUT_DIR)
 	$(call capture_animation,$*,$(feat_$*))
@@ -192,8 +184,6 @@ screenshots:
 	@echo "=== Building all examples ==="
 	cargo build --examples --features shapes-2d,shapes-3d,basic-terrain,shared-graph
 	@mkdir -p $(OUT_DIR)
-	@echo ""
-	$(call capture_screenshot,hello,pbr)
 	@echo ""
 	$(call capture_animation,toggle,pbr)
 	@echo ""
@@ -229,7 +219,7 @@ screenshots:
 	@echo ""
 	$(call capture_animation,dag,gradmesh)
 	@echo ""
-	$(call capture_animation,heightmap_brush,"shapes-3d,basic-terrain")
+	$(call capture_animation,heightmap_brush,$(feat_heightmap_brush))
 	@echo ""
 	$(call capture_animation,widgets_and_selection,shapes-2d)
 	@echo ""
