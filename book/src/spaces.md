@@ -48,19 +48,21 @@ Drag across an arbitrary curved surface, multi-story floor deck, collider, or te
 ```rust
 use bevy_composable_dragging::{DragSpace, SurfaceSpace};
 
-// Custom analytic or collider-backed surface
-let surface = DragSpace::surface(
-    Vec3::ZERO,
-    Dir3::Y,
-    |ray| intersect_my_surface(ray),
-    |point| project_onto_my_surface(point),
+// Minimal custom raycast surface:
+let simple = DragSpace::surface(|ray| intersect_my_surface(ray));
+
+// Full surface with point projection and per-point outward normals:
+let globe = DragSpace::surface_space(
+    SurfaceSpace::new(|ray| intersect_sphere(ray, 2.0))
+        .with_project(|p| p.normalize_or(Vec3::Y) * 2.0)
+        .with_normal_fn(|p| Dir3::new(p).unwrap_or(Dir3::Y)),
 );
 
 // Or wrap a `Heightmap` directly (requires `basic-terrain`):
 let terrain_space = DragSpace::heightfield(heightmap.clone());
 ```
 
-Use `SurfaceSpace::new(...).with_normal(...)` to supply a surface normal function queried via `DragSpace::normal_at(world)`.
+Query the surface normal at any world point with `DragSpace::normal_at(world)` (or `SurfaceSpace::normal_at(world)`). Run `cargo run --example surface_globe --features shapes-3d` to see pins gliding across a sphere with normal-aligned orientations and mid-drag axis switching.
 
 ## Switching Spaces Mid-Drag
 

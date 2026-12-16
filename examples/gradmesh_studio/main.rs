@@ -800,9 +800,7 @@ pub fn run(app: &mut App) {
         .insert_resource(LabelsResource::<Studio>::new(studio_labels, LABEL_LAYER))
         .add_plugins(LabelPlugin::<Studio>::default())
         .add_plugins(
-            AutoScreenshotPlugin::new("screenshot_gradmesh_studio.png")
-                .with_title("Gradmesh Studio")
-                .with_description("Interactive shape & PBR gradient material studio"),
+            AutoScreenshotPlugin::new("screenshot_gradmesh_studio.png").wait_frames(5),
         )
         .add_systems(Startup, spawn_scene);
 }

@@ -265,6 +265,12 @@ path = "examples/widgets_and_selection.rs"
 required-features = ["shapes-2d"]
 test = true
 
+[[example]]
+name = "surface_globe"
+path = "examples/surface_globe.rs"
+required-features = ["shapes-3d"]
+test = true
+
 [[test]]
 name = "shared_graph"
 path = "tests/shared_graph.rs"

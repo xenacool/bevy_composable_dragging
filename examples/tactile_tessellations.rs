@@ -162,9 +162,6 @@ fn normalize_angle(radians: f32) -> f32 {
 // State
 // ---------------------------------------------------------------------------------------------
 
-/// The number of sides of a regular polygon tile.
-type TileKind = u32;
-
 #[derive(Clone, Debug, PartialEq)]
 struct Tile {
     id: u32,
@@ -396,7 +393,7 @@ fn tile_node<S>(
     sides: u32,
     color: Color,
 ) -> ViewNode<S> {
-    ViewNode::grad(id, tile_shape(sides)).with_style(Style::shaded(color, 1.0))
+    ViewNode::grad(id, tile_shape(sides)).with_style(Style::opaque(color).with_unlit(true))
 }
 
 /// A tile shape with its outline: the outline is a larger shape of the stroke color behind it.
@@ -539,7 +536,7 @@ pub fn run(app: &mut App) {
                 .animation(600),
         )
         .add_systems(Startup, |mut commands: Commands| {
-            common::spawn_cameras(&mut commands, CANVAS_HEIGHT);
+            common::spawn_cameras(&mut commands, CANVAS_HEIGHT + 2.0);
         });
 }
 

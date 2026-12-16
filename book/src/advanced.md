@@ -225,7 +225,23 @@ DraggablePlugin::new(initial, view).with_touch_config(
 
 - **Pause / resume a plugin without `bevy_state`:** configure `.with_active(false)` on `DraggablePlugin` or toggle `ResMut<DraggableActive<S>>::set_active(bool)` at runtime. Deactivating mid-drag cancels any active session cleanly.
 - **Layered `Escape` handling:** check `model.consumed_escape()` (or `model.cancelled_this_frame()`) in `Update` systems so pressing `Escape` during a drag cancels only the drag without also closing an overlay or clearing selection on the same frame. Both flags clear automatically in `Last` without waking `DragModel` change detection.
-- **Click-lock over external UI:** click-lock drop detection consults Bevy's `HoverMap`, so clicking a pickable non-`DragNode<S>` widget or overlay button does not accidentally drop the drag onto the scene behind it.
+- **Click-lock mode:** enable click-to-grab / click-to-drop globally with `DraggablePlugin::with_click_lock(true)`, per-node with `ViewNode::with_click_lock(bool)`, or at runtime via `DragModel::set_click_lock(bool)` / `DragModel::click_lock()`. Click-lock drop detection consults Bevy's `HoverMap`, so clicking a pickable non-`DragNode<S>` widget or overlay button does not accidentally drop the drag onto the scene behind it.
+
+## Programmatic & Headless Model API
+
+Drive or inspect `DragModel<S>` directly from Bevy systems or headless tests without a window or GPU:
+
+- **Lifecycle events (`DragLifecycleEvent<S>`):** peek pending `Started`, `Committed`, and `Cancelled` events with `model.events()` (used by `DragHistoryPlugin`) or drain them with `model.take_events()`.
+- **Non-drag mutations (`patch_state`):** mutate external fields in-place via `model.patch_state(|s| ...)` without cancelling an active drag or triggering a full transition tween.
+- **Headless gestures:** `model.begin_drag(id, point)`, `model.update_drag(point)`, `model.commit_drag()`, and `model.cancel_drag()` exercise the exact same drag state machine used by pointer input.
+
+## Render Quantization (`RenderConfig`)
+
+When using `gradmesh`, insert or configure the `RenderConfig` resource to tune mesh/material quantization:
+
+- `morph_steps` (default `32.0`): quantization buckets for `Shape::lerp` morphing — higher values give smoother morphs at the cost of more distinct cached meshes.
+- `alpha_steps` (default `16.0`): quantization buckets for opacity fades on gradient materials.
+- `gradient_shade` (default `0.35`): bottom shade factor for nodes that specify a flat color without an explicit `Style`.
 
 ## Performance
 
@@ -255,6 +271,8 @@ The test cases of Dragology's `closest.test.tsx`, `userOps.test.tsx`, `math/dela
 
 ## Gallery
 
+See the complete [Examples Index](./examples.md) for all 37 runnable examples and their Cargo feature flags, including `surface_globe`, `orbiting_planet`, `gears`, `carousel`, `scene_3d`, and `gradmesh_showcase`.
+
 | Example | Description |
 |---|---|
 | `toggle` | `between` |
@@ -281,6 +299,7 @@ The test cases of Dragology's `closest.test.tsx`, `userOps.test.tsx`, `math/dela
 | `curve_handles_demo` | all five `CurveHandles` tools (`move_point`, `raise_point`, `insert_point`, `width`, `roll`) on a 3D spline ribbon |
 | `heightmap_brush` | 3x3-chunk `Heightmap` terrain sculpted with `DragSpace::heightfield`, `ops::paint_stroke`, `raised_segment`, `with_holes_segment` (`HoleEdge::Smooth`), and `DragHistory` |
 | `widgets_and_selection` | 2D SDF widgets (`slider`, `range_slider`, `xy_pad`, `pill_button`, curved `wire`), `HudPlugin::with_overlay_camera`, `LabelSpace::HudLayer`, `marquee_select`, `group_translate`, typed `wire_port`, and `DragHistory` |
+| `surface_globe` | custom `DragSpace::surface_space` + `SurfaceSpace::normal_at` on a 3D sphere, mid-drag `set_active_space`, and click-lock toggle |
 | `hud_and_radial` | minimal standalone `HudPlugin` and `RadialMenuPlugin` controlling a 3D gradmesh sculpture |
 | `physics_lab` | 3D physics shapes dragged onto a grid, simulated with avian |
 | `graspable_math` | equation manipulation by dragging terms across the equals sign |

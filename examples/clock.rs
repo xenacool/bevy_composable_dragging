@@ -101,7 +101,7 @@ pub fn run(app: &mut App) {
                 .animation(600),
         )
         .add_systems(Startup, |mut commands: Commands| {
-            common::spawn_cameras(&mut commands, 6.0);
+            common::spawn_cameras(&mut commands, 6.8);
         });
 }
 

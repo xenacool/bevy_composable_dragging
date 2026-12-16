@@ -389,7 +389,8 @@ pub fn run(app: &mut App) {
         .add_plugins(
             AutoScreenshotPlugin::new("screenshot_tactile_tessellations_3d.gif")
                 .with_title("tactile_tessellations_3d")
-                .with_description("substate: one tile's pose snaps face-to-face"),
+                .with_description("substate: one tile's pose snaps face-to-face")
+                .animation(600),
         )
         .add_systems(Startup, |mut commands: Commands| {
             spawn_scene(&mut commands);

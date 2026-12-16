@@ -16,8 +16,10 @@ use bevy_composable_dragging::{DraggablePlugin, View, ViewNode};
 use bevy_gradmesh::{Shape, ShapeDetail, Style};
 
 mod common;
+use common::HudCamera;
 use common::screenshot::AutoScreenshotPlugin;
 use common::spawn_hud_camera;
+use common::tour::{Tour, TourPlugin, node};
 
 const HUD_HEIGHT: f32 = 720.0;
 
@@ -224,7 +226,7 @@ impl RadialHost for Studio {
     }
 
     fn status(&self) -> String {
-        format!("Sculpture\n{:?} · {:?}", self.kind, self.palette)
+        format!("Sculpture\n{:?} | {:?}", self.kind, self.palette)
     }
 }
 
@@ -302,6 +304,23 @@ fn setup(mut commands: Commands) {
     ));
 }
 
+fn scripted_tour() -> Tour {
+    Tour::new()
+        .wait(0.3)
+        // Open Shapes ring and switch from Torus to Cuboid.
+        .click(node::<Studio, HudCamera>("menu/root/open-shapes"))
+        .wait(0.35)
+        .click(node::<Studio, HudCamera>("menu/shapes/kind-cuboid"))
+        .wait(0.4)
+        // Reopen radial menu from hub, switch to Palettes ring, and pick Neon.
+        .click(node::<Studio, HudCamera>("menu/hub"))
+        .wait(0.35)
+        .click(node::<Studio, HudCamera>("menu/root/open-palettes"))
+        .wait(0.35)
+        .click(node::<Studio, HudCamera>("menu/palettes/pal-neon"))
+        .wait(0.45)
+}
+
 /// Run this example. Called by the WASM runner.
 pub fn run(app: &mut App) {
     let theme = Theme::default();
@@ -313,11 +332,8 @@ pub fn run(app: &mut App) {
         )
         .add_plugins(HudPlugin::<Studio>::new(HUD_HEIGHT))
         .add_plugins(RadialMenuPlugin::<Studio>::new(theme))
-        .add_plugins(
-            AutoScreenshotPlugin::new("screenshot_hud_and_radial.png")
-                .with_title("hud_and_radial")
-                .with_description("HudPlugin + RadialMenuPlugin"),
-        )
+        .add_plugins(TourPlugin::new(scripted_tour))
+        .add_plugins(AutoScreenshotPlugin::new("screenshot_hud_and_radial.gif").animation(600))
         .add_systems(Startup, setup);
 }
 

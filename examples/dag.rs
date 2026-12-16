@@ -9,6 +9,7 @@ use bevy::prelude::*;
 use bevy_composable_dragging::label::{Label, LabelPlugin, LabelsResource};
 use bevy_composable_dragging::ops::{Lens, closest_states, substate, vary};
 use bevy_composable_dragging::{DragSpec, DraggablePlugin, Frame, Param, View, ViewNode, param};
+use bevy_gradmesh::Style;
 
 mod common;
 use common::screenshot::AutoScreenshotPlugin;
@@ -92,7 +93,7 @@ fn focus_ring(id: String, radius: f32) -> impl Fn(&Frame<Dag>) -> Vec<ViewNode<D
                 vec![
                     ViewNode::ring("focus", radius, radius * 0.88)
                         .at_xy(at.truncate())
-                        .with_color(Color::srgb(1.0, 0.85, 0.2)),
+                        .with_style(Style::opaque(Color::srgb(1.0, 0.85, 0.2)).with_unlit(true)),
                 ]
             })
             .unwrap_or_default()
@@ -196,7 +197,7 @@ fn view(dag: &Dag) -> View<Dag> {
                 .at_xy(base)
                 .with_z(0.05)
                 .with_rotation_xy(direction.to_angle())
-                .with_color(steel)
+                .with_style(Style::opaque(steel).with_unlit(true))
                 .draggable(move || head_spec(&snapshot, index)),
         );
     }
@@ -207,7 +208,7 @@ fn view(dag: &Dag) -> View<Dag> {
             ViewNode::circle(format!("node-{index}"), NODE_RADIUS * 2.0)
                 .at_xy(position)
                 .with_z(0.1)
-                .with_color(Color::srgb(0.15, 0.15, 0.2))
+                .with_color(Color::srgb(0.24, 0.29, 0.42))
                 .draggable(move || node_spec(&snapshot, index)),
         );
     }
@@ -273,7 +274,7 @@ pub fn run(app: &mut App) {
                 .animation(600),
         )
         .add_systems(Startup, |mut commands: Commands| {
-            common::spawn_cameras(&mut commands, 8.0);
+            common::spawn_cameras(&mut commands, 9.2);
         });
 }
 

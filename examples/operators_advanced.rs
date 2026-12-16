@@ -313,7 +313,14 @@ pub fn run(app: &mut App) {
                 .animation(600),
         )
         .add_systems(Startup, |mut commands: Commands| {
-            common::spawn_cameras(&mut commands, 8.2);
+            common::spawn_cameras(&mut commands, 9.0);
+            commands.spawn((
+                DirectionalLight {
+                    illuminance: 10_000.0,
+                    ..default()
+                },
+                Transform::from_xyz(1.5, 3.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
+            ));
         });
 }
 

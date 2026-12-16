@@ -8,6 +8,7 @@ use bevy::prelude::*;
 use bevy_composable_dragging::constraint::{and, in_range};
 use bevy_composable_dragging::ops::{Lens, substate, vary_constrained};
 use bevy_composable_dragging::{DragSpec, DraggablePlugin, View, ViewNode, param};
+use bevy_gradmesh::Style;
 
 mod common;
 use common::screenshot::AutoScreenshotPlugin;
@@ -58,7 +59,7 @@ fn star_spec(constellation: &Constellation, index: usize) -> DragSpec<Constellat
                 vec![
                     ViewNode::ring("focus", STAR_DIAMETER, STAR_DIAMETER * 0.85)
                         .at_xy(at.truncate())
-                        .with_color(Color::srgb(1.0, 0.95, 0.6)),
+                        .with_style(Style::opaque(Color::srgb(1.0, 0.95, 0.6)).with_unlit(true)),
                 ]
             })
             .unwrap_or_default()
