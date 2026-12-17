@@ -322,15 +322,12 @@ fn term_merges(eq: &Equation, side: usize, index: usize) -> Vec<(usize, Equation
             let (number, rest) = combined(&eq.graph, terms[index], terms[at])?;
             let merged = eq.edited(|graph, sides| {
                 let mut kept = terms.clone();
-                let remove_index = match from_coefficient(graph, number, rest) {
-                    Some(sum) => {
-                        kept[at] = sum;
-                        index
-                    }
-                    None => {
-                        kept.remove(at);
-                        if at < index { index - 1 } else { index }
-                    }
+                let remove_index = if let Some(sum) = from_coefficient(graph, number, rest) {
+                    kept[at] = sum;
+                    index
+                } else {
+                    kept.remove(at);
+                    if at < index { index - 1 } else { index }
                 };
                 sides[side] = graph.intern(Expr::Sum(without(&kept, remove_index)));
             });

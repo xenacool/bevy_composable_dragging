@@ -82,6 +82,7 @@ pub struct Reading {
     pub position: Vec3,
     /// The centre of mass in the world, which is the point that locked axes hold, and which
     /// differs from `position` when the mass is not centred on the origin of the body.
+    #[cfg(feature = "fuzz")]
     pub center: Vec3,
     pub velocity: Vec3,
     /// The lowest corner of the mesh in the world, or the bottom of the box around the collider
@@ -193,6 +194,7 @@ impl Lab {
 
     /// Holds the centre of mass of `entity` in its plane, as the lab does for the pieces it
     /// shows, so that it can only move in x and y.
+    #[cfg(feature = "fuzz")]
     pub fn lock_depth(&mut self, entity: Entity) {
         self.app
             .world_mut()
@@ -239,11 +241,13 @@ impl Lab {
                 .fold(f32::MAX, f32::min),
             None => body.get::<ColliderAabb>().map_or(position.y, |a| a.min.y),
         };
+        #[cfg(feature = "fuzz")]
         let local_center = body
             .get::<ComputedCenterOfMass>()
             .map_or(Vec3::ZERO, |c| c.0);
         Some(Reading {
             position,
+            #[cfg(feature = "fuzz")]
             center: position + rotation * local_center,
             velocity: body.get::<LinearVelocity>().map_or(Vec3::ZERO, |v| v.0),
             lowest,

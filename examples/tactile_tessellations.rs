@@ -416,8 +416,8 @@ fn palette_position(sides: u32) -> Vec2 {
     let x = match sides {
         3 => -5.0,
         4 => -2.5,
-        6 => 0.0,
         8 => 2.5,
+        // 6 and any fallback sit at x = 0.0.
         _ => 0.0,
     };
     let lowest = vertices(sides)
@@ -572,16 +572,16 @@ mod tests {
             let corners = vertices(sides);
             assert_eq!(corners.len(), sides as usize);
             for edge in edges(&corners) {
-                assert!((edge.length() - SIDE).abs() < 1e-4, "{}: {edge:?}", sides);
+                assert!((edge.length() - SIDE).abs() < 1e-4, "{sides}: {edge:?}");
             }
             let bottom = corners.iter().map(|v| v.y).fold(f32::MAX, f32::min);
             let flat = corners
                 .iter()
                 .filter(|v| (v.y - bottom).abs() < 1e-4)
                 .count();
-            assert_eq!(flat, 2, "{}: the bottom is one edge", sides);
+            assert_eq!(flat, 2, "{sides}: the bottom is one edge");
             let area: f32 = edges(&corners).iter().map(|e| e.a.perp_dot(e.b)).sum();
-            assert!(area > 0.0, "{}: counterclockwise", sides);
+            assert!(area > 0.0, "{sides}: counterclockwise");
         }
     }
 

@@ -17,8 +17,9 @@ use common::SceneCamera;
 use common::screenshot::AutoScreenshotPlugin;
 use common::tour::{Tour, TourPlugin, node, through_camera};
 
-/// Half-size of the ground grid in world units.
-const GRID_HALF: f32 = 4.0;
+/// Half-size of the ground grid in integer cells and world units.
+const GRID_HALF_CELLS: i32 = 4;
+const GRID_HALF: f32 = GRID_HALF_CELLS as f32;
 
 /// A box on the ground plane.
 #[derive(Clone, Copy)]
@@ -92,7 +93,7 @@ fn view(state: &Scene) -> View<Scene> {
     view.push(ground);
 
     // Grid lines
-    for i in (-GRID_HALF as i32)..=(GRID_HALF as i32) {
+    for i in -GRID_HALF_CELLS..=GRID_HALF_CELLS {
         let pos = i as f32;
         let mut line_x = ViewNode::cuboid(
             format!("grid-x-{i}"),

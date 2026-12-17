@@ -265,6 +265,8 @@ impl Geometry {
     /// Like [`lerp`](Self::lerp), but with an explicit morph step count.
     #[must_use]
     pub fn lerp_with(&self, other: &Self, t: f32, morph_steps: Option<f32>) -> Self {
+        #[cfg(not(feature = "gradmesh"))]
+        let _ = morph_steps;
         match (self, other) {
             #[cfg(feature = "gradmesh")]
             (Self::Grad(a), Self::Grad(b)) => {

@@ -82,15 +82,14 @@ fn tile_spec(board: &Board, id: usize) -> DragSpec<Board> {
         .collect();
     let tile = Lens::new(
         move |b: &Board| b.tiles.iter().find(|t| t.id == id).and_then(|t| t.cell),
-        move |b: &Board, cell: TileCell| match cell {
-            Some(cell) => {
+        move |b: &Board, cell: TileCell| {
+            if let Some(cell) = cell {
                 let mut b = b.clone();
                 if let Some(tile) = b.tiles.iter_mut().find(|t| t.id == id) {
                     tile.cell = Some(cell);
                 }
                 b
-            }
-            None => {
+            } else {
                 let mut b = b.clone();
                 b.tiles.retain(|t| t.id != id);
                 b

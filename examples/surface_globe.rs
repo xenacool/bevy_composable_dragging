@@ -136,6 +136,20 @@ fn pin_node_id(idx: usize) -> String {
     format!("pin-{idx}")
 }
 
+#[derive(Clone, Copy)]
+enum PinDragMode {
+    Surface {
+        origin_p: Vec3,
+        origin_dir: Vec3,
+        altitude: f32,
+    },
+    Axis {
+        origin_p: Vec3,
+        dir: Vec3,
+        origin_alt: f32,
+    },
+}
+
 fn view(globe: &GlobeState) -> View<GlobeState> {
     let mut view = View::new();
 
@@ -186,15 +200,65 @@ fn view(globe: &GlobeState) -> View<GlobeState> {
                     DragSpec::new(move |ctx: &DragContext<GlobeState>| {
                         let start = ctx.start_state().clone();
                         let ctx = ctx.clone();
+                        let start_pin = &start.pins[idx];
+                        let mut cur_dir = start_pin.dir.normalize_or(Vec3::Y);
+                        let mut cur_alt = start_pin.altitude;
+                        let mut prev_p = start_pin.world_pos();
+                        let mut mode = PinDragMode::Surface {
+                            origin_p: prev_p,
+                            origin_dir: cur_dir,
+                            altitude: cur_alt,
+                        };
                         Box::new(move |pointer| {
+                            let p = pointer.point;
+                            let dp = p - prev_p;
+                            let dp_len = dp.length();
+                            if dp_len > 1e-6 {
+                                let is_radial = (dp.dot(cur_dir) / dp_len).abs() >= 0.999;
+                                if is_radial {
+                                    if !matches!(mode, PinDragMode::Axis { .. }) {
+                                        mode = PinDragMode::Axis {
+                                            origin_p: prev_p,
+                                            dir: cur_dir,
+                                            origin_alt: cur_alt,
+                                        };
+                                    }
+                                    if let PinDragMode::Axis {
+                                        origin_p,
+                                        dir,
+                                        origin_alt,
+                                    } = mode
+                                    {
+                                        let delta_s = (p - origin_p).dot(dir);
+                                        cur_alt = (origin_alt + delta_s).clamp(0.0, MAX_ALTITUDE);
+                                        cur_dir = dir;
+                                    }
+                                } else {
+                                    if !matches!(mode, PinDragMode::Surface { .. }) {
+                                        mode = PinDragMode::Surface {
+                                            origin_p: prev_p,
+                                            origin_dir: cur_dir,
+                                            altitude: cur_alt,
+                                        };
+                                    }
+                                    if let PinDragMode::Surface {
+                                        origin_p,
+                                        origin_dir,
+                                        altitude,
+                                    } = mode
+                                    {
+                                        let r = GLOBE_RADIUS + altitude;
+                                        cur_dir = (origin_dir * r + (p - origin_p))
+                                            .normalize_or(origin_dir);
+                                        cur_alt = altitude;
+                                    }
+                                }
+                                prev_p = p;
+                            }
                             let mut next = start.clone();
                             if let Some(pin) = next.pins.get_mut(idx) {
-                                let p = pointer.point;
-                                let len = p.length();
-                                if len > 1e-4 {
-                                    pin.dir = p / len;
-                                    pin.altitude = (len - GLOBE_RADIUS).clamp(0.0, MAX_ALTITUDE);
-                                }
+                                pin.dir = cur_dir;
+                                pin.altitude = cur_alt;
                             }
                             let view = ctx.render(&next);
                             let gap = ctx.gap_in(&view, &pointer);
@@ -468,5 +532,88 @@ mod tests {
         assert!(model.update_drag(Vec3::new(-1.0, -1.0, 1.0).normalize() * GLOBE_RADIUS));
         assert!(model.cancel_drag());
         assert_eq!(model.state().pins[0], saved);
+    }
+
+    #[test]
+    fn off_center_head_grab_preserves_altitude_during_surface_glide_and_lifts_without_jump() {
+        let mut model = DragModel::new(GlobeState::initial(), view);
+        model.set_transition_duration(0.0);
+
+        let initial_pin = model.state().pins[0].clone();
+        assert!(initial_pin.altitude.abs() < 1e-6);
+
+        // Simulate clicking `pin-0-head` from the perspective camera: the ray through the head
+        // hits the globe shell at a displaced point, producing a non-zero 3D `grab_offset`.
+        let camera = Vec3::new(0.0, 1.5, 6.8);
+        let head_world = initial_pin.dir * (GLOBE_RADIUS + 0.42);
+        let grab_ray = Ray3d::new(camera, Dir3::new(head_world - camera).unwrap());
+        let grab_hit = ray_sphere_hit(grab_ray, GLOBE_RADIUS).expect("ray through head hits globe");
+        assert!(
+            grab_hit.distance(initial_pin.world_pos()) > 0.05,
+            "off-center head grab should produce a non-trivial chord grab_offset"
+        );
+        assert!(model.begin_drag("pin-0", grab_hit));
+
+        // 1. Grab frame has zero jump in direction or altitude.
+        assert!(model.update_drag(grab_hit));
+        let p0 = model.preview_drop_state().unwrap().pins[0].clone();
+        assert!(p0.dir.distance(initial_pin.dir) < 1e-5);
+        assert!(p0.altitude.abs() < 1e-5);
+
+        // 2. Gliding across multiple front-hemisphere points keeps altitude strictly flush at 0.0.
+        let waypoints = [
+            Vec3::new(-0.3, 1.2, 1.5).normalize() * GLOBE_RADIUS,
+            Vec3::new(0.4, 0.8, 1.75).normalize() * GLOBE_RADIUS,
+            Vec3::new(0.75, 0.5, 1.75).normalize() * GLOBE_RADIUS,
+        ];
+        for pt in waypoints {
+            assert!(model.update_drag(pt));
+            let cur = model.preview_drop_state().unwrap().pins[0].clone();
+            assert!(
+                cur.altitude.abs() < 1e-5,
+                "surface glide drifted altitude to {} at {pt:?}",
+                cur.altitude
+            );
+            assert!((cur.dir.length() - 1.0).abs() < 1e-5);
+        }
+
+        // 3. Switching mid-drag to radial axis causes zero jump, then lifts cleanly along normal.
+        let before_shift = model.preview_drop_state().unwrap().pins[0].clone();
+        let normal = Dir3::new(before_shift.dir).unwrap();
+        assert!(model.set_active_space(DragSpace::axis(before_shift.world_pos(), normal)));
+        let after_switch = model.preview_drop_state().unwrap().pins[0].clone();
+        assert!(after_switch.altitude.abs() < 1e-5);
+        assert!(after_switch.dir.distance(before_shift.dir) < 1e-5);
+
+        // Lift along the radial axis from the point `set_active_space` resolved from `last.ray`.
+        let axis_space = DragSpace::axis(before_shift.world_pos(), normal);
+        let last_wp = *waypoints.last().unwrap();
+        let axis_base = axis_space
+            .resolve(Ray3d::new(last_wp, Dir3::NEG_Z))
+            .unwrap_or_else(|| axis_space.project_point(last_wp));
+        assert!(model.update_drag(axis_base + before_shift.dir * 0.65));
+        let lifted = model.preview_drop_state().unwrap().pins[0].clone();
+        assert!((lifted.altitude - 0.65).abs() < 1e-3);
+        assert!(lifted.dir.distance(before_shift.dir) < 1e-4);
+
+        // Overshoot clamps cleanly to MAX_ALTITUDE and pulls back accurately to 0.50.
+        assert!(model.update_drag(axis_base + before_shift.dir * 4.0));
+        assert!((model.preview_drop_state().unwrap().pins[0].altitude - MAX_ALTITUDE).abs() < 1e-4);
+        assert!(model.update_drag(axis_base + before_shift.dir * 0.50));
+        let pulled_back = model.preview_drop_state().unwrap().pins[0].clone();
+        assert!((pulled_back.altitude - 0.50).abs() < 1e-3);
+
+        // 4. Switching back to the elevated surface shell keeps altitude locked at 0.50 while gliding.
+        let elevated_r = GLOBE_RADIUS + pulled_back.altitude;
+        assert!(model.set_active_space(sphere_surface_space(elevated_r)));
+        let post_return = model.preview_drop_state().unwrap().pins[0].clone();
+        assert!((post_return.altitude - 0.50).abs() < 1e-3);
+        let elevated_target = Vec3::new(-0.5, 0.2, 1.8).normalize() * elevated_r;
+        assert!(model.update_drag(elevated_target));
+        assert!(model.commit_drag().is_some());
+
+        let final_pin = model.state().pins[0].clone();
+        assert!((final_pin.altitude - 0.50).abs() < 1e-3);
+        assert!(final_pin.dir.distance(before_shift.dir) > 0.1);
     }
 }

@@ -373,7 +373,7 @@ mod tests {
         assert_eq!(select_branch(&[10.0, 7.0], Some(0), 0.0), 1);
     }
 
-    /// A point orbiting one of two centers, matching the orbiting_planet example pattern.
+    /// A point orbiting one of two centers, matching the `orbiting_planet` example pattern.
     #[derive(Clone, Debug, PartialEq)]
     struct Orbit {
         center: usize,

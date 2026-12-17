@@ -839,8 +839,7 @@ mod tests {
             let mesh = shape.build().build();
             assert!(
                 mesh.count_vertices() > 0,
-                "{:?} produced empty mesh",
-                shape
+                "{shape:?} produced empty mesh"
             );
         }
     }

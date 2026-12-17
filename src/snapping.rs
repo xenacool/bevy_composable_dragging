@@ -47,6 +47,7 @@ pub struct Face {
 
 impl Polyhedron {
     /// Returns the number of faces.
+    #[must_use]
     pub fn face_count(&self) -> usize {
         self.faces.len()
     }
@@ -57,6 +58,7 @@ impl Polyhedron {
 /// Extracts the vertex positions and triangle indices from the mesh,
 /// then merges coplanar triangles into larger faces.
 /// Returns `None` if the mesh has no vertices or no triangles.
+#[must_use]
 pub fn build_polyhedron(shape: &Shape) -> Option<Polyhedron> {
     let mesh = shape.build();
     let mut positions: Vec<Vec3> = Vec::new();
@@ -77,10 +79,8 @@ pub fn build_polyhedron(shape: &Shape) -> Option<Polyhedron> {
     }
 
     // Extract triangle indices
-    if let Some(indices_ref) = mesh.indices() {
-        if let bevy::render::mesh::Indices::U32(idx) = indices_ref {
-            indices = idx.clone();
-        }
+    if let Some(bevy::render::mesh::Indices::U32(idx)) = mesh.indices() {
+        indices.clone_from(idx);
     }
     if indices.is_empty() {
         return None;
@@ -101,31 +101,6 @@ pub fn build_polyhedron(shape: &Shape) -> Option<Polyhedron> {
 /// Merge coplanar triangles that share edges into larger polygonal faces.
 fn merge_coplanar_triangles(positions: &[Vec3], indices: &[u32]) -> Vec<Face> {
     const EPSILON: f32 = 1e-4;
-
-    // Build a list of triangles with their normals
-    let mut triangles: Vec<[usize; 3]> = Vec::new();
-    let mut tri_normals: Vec<Vec3> = Vec::new();
-
-    for chunk in indices.chunks_exact(3) {
-        let a = positions[chunk[0] as usize];
-        let b = positions[chunk[1] as usize];
-        let c = positions[chunk[2] as usize];
-        let normal = (b - a).cross(c - a);
-        let len = normal.length();
-        if len < EPSILON {
-            continue; // degenerate triangle
-        }
-        triangles.push([chunk[0] as usize, chunk[1] as usize, chunk[2] as usize]);
-        tri_normals.push(normal / len);
-    }
-
-    if triangles.is_empty() {
-        return Vec::new();
-    }
-
-    // Union-find to merge coplanar, adjacent triangles
-    let n = triangles.len();
-    let mut parent: Vec<usize> = (0..n).collect();
 
     fn find(parent: &[usize], mut x: usize) -> usize {
         while parent[x] != x {
@@ -154,6 +129,31 @@ fn merge_coplanar_triangles(positions: &[Vec3], indices: &[u32]) -> Vec<Face> {
         }
         shared >= 2
     }
+
+    // Build a list of triangles with their normals
+    let mut triangles: Vec<[usize; 3]> = Vec::new();
+    let mut tri_normals: Vec<Vec3> = Vec::new();
+
+    for chunk in indices.chunks_exact(3) {
+        let a = positions[chunk[0] as usize];
+        let b = positions[chunk[1] as usize];
+        let c = positions[chunk[2] as usize];
+        let normal = (b - a).cross(c - a);
+        let len = normal.length();
+        if len < EPSILON {
+            continue; // degenerate triangle
+        }
+        triangles.push([chunk[0] as usize, chunk[1] as usize, chunk[2] as usize]);
+        tri_normals.push(normal / len);
+    }
+
+    if triangles.is_empty() {
+        return Vec::new();
+    }
+
+    // Union-find to merge coplanar, adjacent triangles
+    let n = triangles.len();
+    let mut parent: Vec<usize> = (0..n).collect();
 
     // Merge triangles that are coplanar and share an edge.
     // Coplanar means the normals point in the same direction (not opposite),
@@ -267,6 +267,7 @@ pub struct Snap3D {
 /// * `dragged_poly` - The convex polyhedron of the dragged tile.
 /// * `tiles` - Slice of board tiles with their polyhedra and transforms.
 /// * `exclude_id` - Optional tile ID to exclude from snap targets (the dragged tile itself).
+#[must_use]
 pub fn compute_snaps_3d(
     dragged_poly: &Polyhedron,
     tiles: &[Tile3D],
@@ -283,14 +284,12 @@ pub fn compute_snaps_3d(
                 }
 
                 // Compute snap transform
-                if let Some(snap) = snap_for_faces(board_face, drag_face, tile.pos, tile.rotation) {
-                    // Check no 3D overlap with any other tile (exclude both the dragged tile
-                    // and the board tile we're snapping against, since they will touch)
-                    let exclude_board = Some(tile.id);
-                    if !overlaps_any_3d(dragged_poly, snap.pos, snap.rotation, tiles, exclude_board)
-                    {
-                        snaps.push(snap);
-                    }
+                let snap = snap_for_faces(board_face, drag_face, tile.pos, tile.rotation);
+                // Check no 3D overlap with any other tile (exclude both the dragged tile
+                // and the board tile we're snapping against, since they will touch)
+                let exclude_board = Some(tile.id);
+                if !overlaps_any_3d(dragged_poly, snap.pos, snap.rotation, tiles, exclude_board) {
+                    snaps.push(snap);
                 }
             }
         }
@@ -335,6 +334,7 @@ fn polygon_area(vertices: &[Vec3]) -> f32 {
 /// Returns a value in [0, 1] where 1.0 means the faces have identical area
 /// (ideal match) and values near 0 mean very different sizes (poor match).
 /// The ratio is `min(area_a, area_b) / max(area_a, area_b)`.
+#[must_use]
 pub fn contact_area_ratio(board_face: &Face, drag_face: &Face) -> f32 {
     let max_area = board_face.area.max(drag_face.area);
     if max_area < 1e-6 {
@@ -352,7 +352,7 @@ fn snap_for_faces(
     drag_face: &Face,
     board_pos: Vec3,
     board_rotation: Quat,
-) -> Option<Snap3D> {
+) -> Snap3D {
     // Face normals in local space
     let board_normal_local = board_face.normal;
     let drag_normal_local = drag_face.normal;
@@ -383,15 +383,16 @@ fn snap_for_faces(
 
     let snap_rotation = rotation_arc;
 
-    Some(Snap3D {
+    Snap3D {
         pos: snap_pos,
         rotation: snap_rotation,
         face_normal: board_normal_dir,
-    })
+    }
 }
 
 /// Check if a tile at the given position and rotation overlaps any board tile
 /// using the separating axis theorem (SAT) for convex polyhedra.
+#[must_use]
 pub fn overlaps_any_3d(
     dragged_poly: &Polyhedron,
     pos: Vec3,
@@ -688,7 +689,8 @@ mod tests {
             ("Star", Shape::star(5, 0.5, 0.25, ShapeDetail::Low)),
         ];
         for (name, shape) in &shapes {
-            let poly = build_polyhedron(shape).expect(&format!("{name} should build"));
+            let poly =
+                build_polyhedron(shape).unwrap_or_else(|| panic!("{name} should build"));
             eprintln!(
                 "{name}: {} verts, {} faces",
                 poly.vertices.len(),

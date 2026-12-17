@@ -41,8 +41,10 @@ struct Carousel {
 
 /// Round the slide value to the nearest integer index.
 fn slide_index(slide: f32) -> usize {
-    let idx = slide.round().max(0.0) as usize;
-    idx % NUM_SLIDES
+    let wrapped = slide.round().rem_euclid(NUM_SLIDES as f32);
+    (0..NUM_SLIDES)
+        .find(|&i| (i as f32 - wrapped).abs() < 0.5)
+        .unwrap_or(0)
 }
 
 /// The angle of slide `idx` relative to the active slide.
@@ -88,10 +90,9 @@ fn view(state: &Carousel) -> View<Carousel> {
     view.push(ground);
 
     // Cards
-    for idx in 0..NUM_SLIDES {
+    for (idx, &(_, (hue, sat, lit))) in SLIDES.iter().enumerate() {
         let pos = slide_position(idx, state);
         let angle = slide_angle(idx, active);
-        let (hue, sat, lit) = SLIDES[idx].1;
         let is_active = idx == active;
         let start = state.clone();
 
