@@ -7,12 +7,10 @@ use std::collections::BTreeSet;
 use bevy::color::Color;
 use bevy::math::{Dir3, Mat3, Quat, Vec2, Vec3};
 
-use crate::behavior::{DragContext, Frame};
-use crate::ops::button::button;
+use crate::core::{DragContext, DragSpec, Frame, NodeId, View, ViewNode};
+use crate::ops::button::button_from_start;
 use crate::ops::value::{Tracked, across_plane, along_axis, around_axis};
 use crate::owned::owned_fn;
-use crate::spec::DragSpec;
-use crate::view::{NodeId, View, ViewNode};
 
 /// Deterministic, value-semantic selection set suitable for embedding directly in drag state `S`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -338,67 +336,23 @@ impl<S: Clone + Send + Sync + 'static> MarqueeSelect<S> {
     pub fn into_spec(self) -> DragSpec<S> {
         DragSpec::new(move |context: &DragContext<S>| {
             let context = context.clone();
-            let base_view = context.render(context.start_state());
+            let (start_state, base_view) = context.start_snapshot();
             let dragged_id = context.dragged().to_owned();
             let grab_offset = context.grab_offset();
             let space = context.space().clone();
-            let (axis_u, axis_v) = space.basis();
-            let axis_w = axis_u.cross(axis_v).normalize_or_zero();
-            let plane_rotation = if axis_w.length_squared() > 0.5 {
-                Quat::from_mat3(&Mat3::from_cols(axis_u, axis_v, axis_w))
-            } else {
-                Quat::IDENTITY
-            };
+            let plane_rotation = plane_basis_rotation(&space);
 
-            let canvas_layer = base_view
-                .get(&dragged_id)
-                .map_or(0, |node| node.layer);
+            let canvas_layer = base_view.get(&dragged_id).map_or(0, |node| node.layer);
             let canvas_rendering = base_view
                 .get(&dragged_id)
                 .and_then(|node| node.rendering);
-
-            let initial_world = base_view
-                .world_position(&dragged_id)
-                .map(|anchor| space.project_point(anchor) + grab_offset)
-                .filter(|p| p.is_finite());
-
-            // Precompute selectable candidate projections in the drag space's local 2D basis once.
-            let worlds = base_view.world_transforms();
-            let visibilities = base_view.effective_visibilities();
-            let candidates: Vec<(NodeId, Vec2, Vec2, Vec2)> = base_view
-                .nodes()
-                .iter()
-                .filter(|node| {
-                    node.id.as_ref() != dragged_id
-                        && node.pickable
-                        && visibilities.get(node.id.as_ref()).copied().unwrap_or(true)
-                        && self.filter.as_ref().is_none_or(|pred| pred.call(&node.id))
-                })
-                .filter_map(|node| {
-                    let world = worlds.get(node.id.as_ref())?;
-                    if !world.translation.is_finite() {
-                        return None;
-                    }
-                    let center = space.local(world.translation);
-                    let bounds = node.geometry.bounds();
-                    let h = bounds.half_extents;
-                    let mut bmin = Vec2::splat(f32::INFINITY);
-                    let mut bmax = Vec2::splat(f32::NEG_INFINITY);
-                    for sx in [-1.0_f32, 1.0] {
-                        for sy in [-1.0_f32, 1.0] {
-                            for sz in [-1.0_f32, 1.0] {
-                                let corner = world.transform_point(
-                                    bounds.center + Vec3::new(sx * h.x, sy * h.y, sz * h.z),
-                                );
-                                let local = space.local(corner);
-                                bmin = bmin.min(local);
-                                bmax = bmax.max(local);
-                            }
-                        }
-                    }
-                    Some((node.id.clone(), center, bmin, bmax))
-                })
-                .collect();
+            let initial_world = context.pointer_anchor(&base_view);
+            let candidates = collect_marquee_candidates(
+                &base_view,
+                &dragged_id,
+                &space,
+                self.filter.as_ref(),
+            );
 
             let options = self.options.clone();
             let apply = self.apply.clone();
@@ -408,67 +362,35 @@ impl<S: Clone + Send + Sync + 'static> MarqueeSelect<S> {
             Box::new(move |pointer| {
                 let current_world = pointer.point + grab_offset;
                 if !current_world.is_finite() {
-                    return Frame::new(base_view.clone(), context.start_state().clone(), 0.0);
+                    return Frame::new(base_view.clone(), start_state.clone(), 0.0);
                 }
                 let start_world = *anchor_world.get_or_insert(current_world);
-                let a = space.local(start_world);
-                let b = space.local(current_world);
-                let min = a.min(b);
-                let max = a.max(b);
-                let size = max - min;
-                let mid = (min + max) * 0.5;
-                let center_world = space.from_local(mid) + *space.normal() * options.lift;
-
-                let rect = MarqueeRect {
-                    min,
-                    max,
-                    center_world,
-                    size,
-                    rotation: plane_rotation,
-                };
-
-                let is_drag = size.length() >= options.min_drag;
-                let hits: Vec<NodeId> = if is_drag {
-                    candidates
-                        .iter()
-                        .filter(|(_, center, bmin, bmax)| match options.mode {
-                            MarqueeMode::Center => {
-                                center.x >= min.x
-                                    && center.x <= max.x
-                                    && center.y >= min.y
-                                    && center.y <= max.y
-                            }
-                            MarqueeMode::Intersects => {
-                                bmax.x >= min.x
-                                    && bmin.x <= max.x
-                                    && bmax.y >= min.y
-                                    && bmin.y <= max.y
-                            }
-                        })
-                        .map(|(id, _, _, _)| id.clone())
-                        .collect()
+                let rect = build_marquee_rect(
+                    &space,
+                    plane_rotation,
+                    options.lift,
+                    start_world,
+                    current_world,
+                );
+                let is_drag = rect.size.length() >= options.min_drag;
+                let hits = if is_drag {
+                    filter_marquee_hits(&candidates, rect.min, rect.max, options.mode)
                 } else {
                     Vec::new()
                 };
 
-                let next_state = apply.call(context.start_state(), &hits);
+                let next_state = apply.call(&start_state, &hits);
                 let mut view = context.render(&next_state);
-                if is_drag && options.show_overlay {
-                    let mut rect_node =
-                        ViewNode::rectangle(options.overlay_id.clone(), size.max(Vec2::splat(1e-3)))
-                            .at(center_world)
-                            .with_rotation(plane_rotation)
-                            .with_color(options.fill_color)
-                            .on_layer(canvas_layer)
-                            .pickable(false)
-                            .casts_shadow(false);
-                    rect_node.rendering = canvas_rendering;
-                    view.push(rect_node);
-                }
-                if is_drag && let Some(make_overlay) = &custom_overlay {
-                    for node in make_overlay.call(rect, &hits) {
-                        view.push(node);
-                    }
+                if is_drag {
+                    push_marquee_overlays(
+                        &mut view,
+                        &options,
+                        rect,
+                        &hits,
+                        canvas_layer,
+                        canvas_rendering,
+                        custom_overlay.as_ref(),
+                    );
                 }
                 let mut frame = Frame::new(view, next_state, 0.0);
                 frame.branch_transition = Some(0.0);
@@ -478,9 +400,154 @@ impl<S: Clone + Send + Sync + 'static> MarqueeSelect<S> {
     }
 }
 
-impl<S: Clone + Send + Sync + 'static> From<MarqueeSelect<S>> for DragSpec<S> {
-    fn from(marquee: MarqueeSelect<S>) -> Self {
-        marquee.into_spec()
+struct MarqueeCandidate {
+    id: NodeId,
+    center: Vec2,
+    bmin: Vec2,
+    bmax: Vec2,
+}
+
+fn plane_basis_rotation(space: &crate::space::DragSpace) -> Quat {
+    let (axis_u, axis_v) = space.basis();
+    let axis_w = axis_u.cross(axis_v).normalize_or_zero();
+    if axis_w.length_squared() > 0.5 {
+        Quat::from_mat3(&Mat3::from_cols(axis_u, axis_v, axis_w))
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+fn collect_marquee_candidates<S>(
+    base_view: &View<S>,
+    dragged_id: &str,
+    space: &crate::space::DragSpace,
+    filter: Option<&MarqueeFilter>,
+) -> Vec<MarqueeCandidate> {
+    // Precompute selectable candidate projections in the drag space's local 2D basis once.
+    let worlds = base_view.world_transforms();
+    let visibilities = base_view.effective_visibilities();
+    base_view
+        .nodes()
+        .iter()
+        .filter(|node| {
+            node.id.as_ref() != dragged_id
+                && node.pickable
+                && visibilities.get(node.id.as_ref()).copied().unwrap_or(true)
+                && filter.is_none_or(|pred| pred.call(&node.id))
+        })
+        .filter_map(|node| {
+            let world = worlds.get(node.id.as_ref())?;
+            if !world.translation.is_finite() {
+                return None;
+            }
+            let center = space.local(world.translation);
+            let bounds = node.geometry.bounds();
+            let h = bounds.half_extents;
+            let mut bmin = Vec2::splat(f32::INFINITY);
+            let mut bmax = Vec2::splat(f32::NEG_INFINITY);
+            for sx in [-1.0_f32, 1.0] {
+                for sy in [-1.0_f32, 1.0] {
+                    for sz in [-1.0_f32, 1.0] {
+                        let corner = world.transform_point(
+                            bounds.center + Vec3::new(sx * h.x, sy * h.y, sz * h.z),
+                        );
+                        let local = space.local(corner);
+                        bmin = bmin.min(local);
+                        bmax = bmax.max(local);
+                    }
+                }
+            }
+            Some(MarqueeCandidate {
+                id: node.id.clone(),
+                center,
+                bmin,
+                bmax,
+            })
+        })
+        .collect()
+}
+
+fn build_marquee_rect(
+    space: &crate::space::DragSpace,
+    plane_rotation: Quat,
+    lift: f32,
+    start_world: Vec3,
+    current_world: Vec3,
+) -> MarqueeRect {
+    let a = space.local(start_world);
+    let b = space.local(current_world);
+    let min = a.min(b);
+    let max = a.max(b);
+    let size = max - min;
+    let mid = (min + max) * 0.5;
+    let center_world = space.from_local(mid) + *space.normal() * lift;
+    MarqueeRect {
+        min,
+        max,
+        center_world,
+        size,
+        rotation: plane_rotation,
+    }
+}
+
+fn filter_marquee_hits(
+    candidates: &[MarqueeCandidate],
+    min: Vec2,
+    max: Vec2,
+    mode: MarqueeMode,
+) -> Vec<NodeId> {
+    candidates
+        .iter()
+        .filter(|c| match mode {
+            MarqueeMode::Center => {
+                c.center.x >= min.x
+                    && c.center.x <= max.x
+                    && c.center.y >= min.y
+                    && c.center.y <= max.y
+            }
+            MarqueeMode::Intersects => {
+                c.bmax.x >= min.x && c.bmin.x <= max.x && c.bmax.y >= min.y && c.bmin.y <= max.y
+            }
+        })
+        .map(|c| c.id.clone())
+        .collect()
+}
+
+fn push_marquee_overlays<S>(
+    view: &mut View<S>,
+    options: &MarqueeOptions,
+    rect: MarqueeRect,
+    hits: &[NodeId],
+    canvas_layer: usize,
+    canvas_rendering: Option<crate::rendering::Rendering>,
+    custom_overlay: Option<&MarqueeOverlayFn<S>>,
+) {
+    if options.show_overlay {
+        let mut rect_node =
+            ViewNode::rectangle(options.overlay_id.clone(), rect.size.max(Vec2::splat(1e-3)))
+                .at(rect.center_world)
+                .with_rotation(rect.rotation)
+                .with_color(options.fill_color)
+                .on_layer(canvas_layer)
+                .pickable(false)
+                .casts_shadow(false);
+        rect_node.rendering = canvas_rendering;
+        view.push(rect_node);
+    }
+    if let Some(make_overlay) = custom_overlay {
+        for node in make_overlay.call(rect, hits) {
+            view.push(node);
+        }
+    }
+}
+
+#[expect(
+    clippy::from_over_into,
+    reason = "keeps dependency direction strictly downward from ops::selection to core::DragSpec"
+)]
+impl<S: Clone + Send + Sync + 'static> Into<DragSpec<S>> for MarqueeSelect<S> {
+    fn into(self) -> DragSpec<S> {
+        self.into_spec()
     }
 }
 
@@ -496,10 +563,7 @@ pub fn toggle_or_drag<S: Clone + Send + Sync + 'static>(
     drag_spec: DragSpec<S>,
 ) -> DragSpec<S> {
     if toggle {
-        DragSpec::new(move |context: &DragContext<S>| {
-            let next = on_toggle(context.start_state());
-            button(next, f32::INFINITY).compile(context)
-        })
+        button_from_start(on_toggle, f32::INFINITY)
     } else {
         drag_spec
     }
@@ -636,7 +700,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::model::DragModel;
+    use crate::runtime::model::DragModel;
     use crate::space::DragSpace;
 
     #[derive(Clone, Debug, PartialEq)]

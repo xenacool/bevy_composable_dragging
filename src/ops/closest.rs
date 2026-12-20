@@ -2,10 +2,10 @@
 
 use bevy::math::Vec3;
 
-use crate::behavior::{DragBehavior, DragContext, Frame};
+use crate::core::{DragBehavior, DragContext, Frame};
 use crate::ops::state;
 use crate::space::Pointer;
-use crate::spec::DragSpec;
+use crate::core::DragSpec;
 
 /// Options of [`closest_with_options`]. The defaults match [`closest`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -242,7 +242,7 @@ mod tests {
     struct Dot(f32, f32);
 
     fn dot_context() -> DragContext<Dot> {
-        use crate::view::{View, ViewNode};
+        use crate::core::{View, ViewNode};
         DragContext::new(
             |dot: &Dot| {
                 View::new().with(ViewNode::circle("dot", 5.0).at_xy(Vec2::new(dot.0, dot.1)))

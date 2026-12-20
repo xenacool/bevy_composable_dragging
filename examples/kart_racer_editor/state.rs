@@ -4,13 +4,19 @@
 //! editing operations of the `TrackDesign`, so the limits of the track apply to every edit.
 
 use bevy::prelude::*;
-use bevy_composable_dragging::hud::{HudHost, Layout, Screen};
+use bevy_composable_dragging::handles::{CurveHandles, Lateral};
+use bevy_composable_dragging::hud::{HudHost, Layout, Screen, Theme};
 use bevy_composable_dragging::ops::Snap;
-use bevy_composable_dragging::radial::RadialHost;
+use bevy_composable_dragging::radial::glyph::{outline, rectangle};
+use bevy_composable_dragging::radial::{self, Petal, RadialHost, push_menu};
+use bevy_composable_dragging::{DragSpace, View};
+use bevy_gradmesh::{Shape, ShapeDetail};
 
 use crate::ground::{Brush, CHUNKS, Ground};
-use crate::menu::Ring;
 use crate::track::{BakedTrack, ControlPoint, RoadFrame, TrackDesign};
+
+/// The id of the node that the handles of the curve hang from.
+pub const TRACK: &str = "track";
 
 /// The radius of the gem of a control point on the screen, in HUD units.
 pub const HANDLE_HUD_RADIUS: f32 = 9.0;
@@ -167,6 +173,99 @@ impl Editor {
     /// The road at every control point.
     pub fn frames(&self) -> &[RoadFrame] {
         &self.report.frames
+    }
+
+    /// The world positions of every control point along the track.
+    pub fn control_positions(&self) -> Vec<Vec3> {
+        self.design
+            .control_points
+            .iter()
+            .map(|point| point.position)
+            .collect()
+    }
+
+    /// The swept road mesh of the current design.
+    pub fn road_shape(&self) -> Shape {
+        self.design.road_shape()
+    }
+
+    /// Where the camera sees the selected control point from, or the middle of the track when
+    /// nothing is selected. Handles seen edge-on or end-on from there are left out.
+    pub fn eye(&self) -> Option<Vec3> {
+        let at = self
+            .selected
+            .filter(|index| *index < self.design.control_points.len())
+            .map_or_else(|| self.middle(), |index| self.handle_position(index));
+        self.screen.eye_for(at)
+    }
+
+    /// The handles the chosen tool shows for the control points of the track.
+    pub fn curve_handles(&self) -> CurveHandles<Self> {
+        let tool = self.tool;
+        let points: Vec<Vec3> = (0..self.design.control_points.len())
+            .map(|index| self.handle_position(index))
+            .collect();
+        let lateral: Vec<Lateral> = self
+            .frames()
+            .iter()
+            .map(|frame| Lateral {
+                right: frame.right,
+                half_width: frame.width / 2.0,
+            })
+            .collect();
+        let mut handles = CurveHandles::new(TRACK, Transform::IDENTITY, &points)
+            .closed(true)
+            .selected(self.selected)
+            .with_radius(self.handle_radius())
+            .move_point(
+                if tool == Tool::Move {
+                    snap()
+                } else {
+                    Snap::NONE
+                },
+                move |editor: &Self, index, offset| match tool {
+                    Tool::Move => editor.moved(index, offset),
+                    Tool::Width | Tool::Hills => editor.with_selected(Some(index)),
+                },
+            );
+        if let Some(eye) = self.eye() {
+            handles = handles.seen_from(eye);
+        }
+        if tool == Tool::Width {
+            handles = handles.width(&lateral, snap(), |editor: &Self, index, change| {
+                editor.widened(index, change)
+            });
+        }
+        handles
+    }
+
+    /// Resolves a sculpting press ray onto the land, returning the vertical measurement axis,
+    /// ground center, and initial height along that axis.
+    pub fn land_grip(&self, ray: Ray3d) -> Option<(DragSpace, Vec2, f32)> {
+        let hit = self.ground.hit(ray)?;
+        let line = DragSpace::axis(Vec3::new(hit.x, 0.0, hit.z), Dir3::Y);
+        let start = line.resolve(ray).map_or(hit.y, |point| point.y);
+        Some((line, hit.xz(), start))
+    }
+
+    /// Translation and scale of the active sculpting brush column, if a cursor is shown.
+    pub fn cursor_cylinder(&self, min_thickness_ratio: f32) -> Option<(Vec3, Vec3)> {
+        let cursor = self.cursor?;
+        let surface = self.ground.surface(cursor.center);
+        let low = surface.min(surface + cursor.rise);
+        let high = surface
+            .max(surface + cursor.rise)
+            .max(low + cursor.radius * min_thickness_ratio);
+        Some((
+            Vec3::new(cursor.center.x, f32::midpoint(low, high), cursor.center.y),
+            Vec3::new(cursor.radius, high - low, cursor.radius),
+        ))
+    }
+
+    /// Adds the radial HUD menu to `view` using this editor's current screen projection.
+    pub fn push_menu(&self, view: &mut View<Self>, theme: Theme) {
+        let layout = Layout::new(&self.screen, theme);
+        push_menu(view, self, &layout, &theme);
     }
 
     /// The control point that is selected.
@@ -397,7 +496,9 @@ impl RadialHost for Editor {
         };
         match self.point() {
             Some((index, _)) if self.is_chip() => {
-                let avoid: Vec<Vec2> = crate::view::footprint(self, index)
+                let avoid: Vec<Vec2> = self
+                    .curve_handles()
+                    .footprint(index)
                     .into_iter()
                     .filter_map(|spot| self.screen.project(spot))
                     .collect();
@@ -417,6 +518,123 @@ impl RadialHost for Editor {
 
     fn status(&self) -> String {
         format!("{}\n{}", self.selection_lines(), self.tool.hint())
+    }
+}
+
+/// A ring of petals around the hub.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ring {
+    /// Opens the ring of tools.
+    Root,
+    /// The tools.
+    Tools,
+}
+
+impl radial::Ring<Editor> for Ring {
+    type Item = Item;
+
+    fn name(&self) -> String {
+        match self {
+            Self::Root => "root",
+            Self::Tools => "tools",
+        }
+        .into()
+    }
+
+    fn items(&self, _editor: &Editor) -> Vec<Item> {
+        match self {
+            Self::Root => vec![Item::Open(Self::Tools)],
+            Self::Tools => Tool::ALL.map(Item::Tool).to_vec(),
+        }
+    }
+
+    fn all(_editor: &Editor) -> Vec<Self> {
+        vec![Self::Root, Self::Tools]
+    }
+}
+
+/// A petal of the radial menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Item {
+    /// Opens a ring.
+    Open(Ring),
+    /// Chooses a tool.
+    Tool(Tool),
+}
+
+impl Petal<Editor> for Item {
+    fn name(&self) -> String {
+        match self {
+            Self::Open(ring) => radial::Ring::<Editor>::name(ring),
+            Self::Tool(tool) => format!("{tool:?}"),
+        }
+    }
+
+    fn label(&self, _editor: &Editor) -> String {
+        match self {
+            Self::Open(Ring::Root) => "Menu".into(),
+            Self::Open(Ring::Tools) => "Tools".into(),
+            Self::Tool(tool) => tool.label().into(),
+        }
+    }
+
+    fn accent(&self) -> Color {
+        match self {
+            Self::Open(Ring::Root) => Color::srgb(0.46, 0.48, 0.56),
+            Self::Open(Ring::Tools) | Self::Tool(Tool::Move) => Color::srgb(0.24, 0.42, 0.8),
+            Self::Tool(Tool::Width) => Color::srgb(0.2, 0.52, 0.32),
+            Self::Tool(Tool::Hills) => Color::srgb(0.36, 0.5, 0.22),
+        }
+    }
+
+    fn glyph(&self) -> Shape {
+        match self {
+            Self::Open(Ring::Root) => radial::glyph::hub(),
+            Self::Open(Ring::Tools) => Shape::polygon(6, 10.0, ShapeDetail::Low),
+            Self::Tool(tool) => tool_glyph(*tool),
+        }
+    }
+
+    fn is_active(&self, editor: &Editor) -> bool {
+        match self {
+            Self::Open(_) => false,
+            Self::Tool(tool) => editor.tool == *tool,
+        }
+    }
+
+    fn press(&self, editor: &Editor) -> Editor {
+        match self {
+            Self::Open(ring) => editor.with_menu(Some(*ring)),
+            Self::Tool(tool) => editor.with_menu(None).with_tool(*tool),
+        }
+    }
+}
+
+fn tool_glyph(tool: Tool) -> Shape {
+    match tool {
+        Tool::Move => Shape::compound(vec![
+            rectangle(-10.0, -1.5, 10.0, 1.5),
+            rectangle(-1.5, -10.0, 1.5, 10.0),
+        ]),
+        Tool::Width => outline(&[
+            (-10.0, 0.0),
+            (-4.0, 6.0),
+            (-4.0, 2.0),
+            (4.0, 2.0),
+            (4.0, 6.0),
+            (10.0, 0.0),
+            (4.0, -6.0),
+            (4.0, -2.0),
+            (-4.0, -2.0),
+            (-4.0, -6.0),
+        ]),
+        Tool::Hills => outline(&[
+            (-10.0, -8.0),
+            (-3.0, 7.0),
+            (1.0, 0.0),
+            (4.0, 4.0),
+            (10.0, -8.0),
+        ]),
     }
 }
 
@@ -519,5 +737,64 @@ mod tests {
             assert!(status.contains(tool.hint()), "{tool:?}");
             assert!(status.contains(tool.label()), "{tool:?}");
         }
+    }
+
+    fn ring_names(editor: &Editor, ring: Ring) -> Vec<String> {
+        use bevy_composable_dragging::radial::Ring as _;
+        ring.items(editor).iter().map(|item| item.name()).collect()
+    }
+
+    #[test]
+    fn the_root_ring_opens_the_tools_which_are_all_there_is_to_choose() {
+        use bevy_composable_dragging::radial::Ring as _;
+        let editor = Editor::initial();
+        assert_eq!(ring_names(&editor, Ring::Root), ["tools"]);
+        assert_eq!(ring_names(&editor, Ring::Tools), ["Move", "Width", "Hills"]);
+        assert_eq!(Ring::all(&editor).len(), 2);
+    }
+
+    #[test]
+    fn the_names_are_unique_within_a_ring_and_every_petal_reads_and_draws() {
+        use std::collections::HashSet;
+
+        use bevy_composable_dragging::radial::Ring as _;
+
+        let editor = Editor::initial();
+        for ring in Ring::all(&editor) {
+            let items = ring.items(&editor);
+            let unique: HashSet<String> = items.iter().map(Petal::name).collect();
+            assert_eq!(unique.len(), items.len(), "{ring:?}");
+            for item in items {
+                assert!(!item.label(&editor).is_empty(), "{item:?}");
+                let bounds = item.glyph().bounds();
+                let size = (bounds.max - bounds.min).truncate();
+                assert!(size.min_element() > 0.5, "{item:?} has a glyph: {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn pressing_a_tool_chooses_it_and_closes_the_menu() {
+        let editor = Editor::initial()
+            .with_selected(Some(1))
+            .with_menu(Some(Ring::Tools));
+        let chosen = Item::Tool(Tool::Width).press(&editor);
+        assert_eq!(chosen.tool, Tool::Width);
+        assert_eq!(chosen.menu, None);
+        assert!(Item::Tool(Tool::Width).is_active(&chosen));
+        assert!(!Item::Tool(Tool::Move).is_active(&chosen));
+        assert_eq!(chosen.selected, Some(1));
+        assert_eq!(
+            chosen.ground, editor.ground,
+            "choosing a tool shapes nothing"
+        );
+    }
+
+    #[test]
+    fn pressing_a_ring_opens_it_and_the_hub_goes_back_to_the_root() {
+        let opened = Item::Open(Ring::Tools).press(&Editor::initial());
+        assert_eq!(opened.menu, Some(Ring::Tools));
+        assert_eq!(opened.hub_pressed().menu, Some(Ring::Root));
+        assert_eq!(opened.hub_pressed().hub_pressed().menu, None);
     }
 }

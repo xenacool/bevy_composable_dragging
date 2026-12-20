@@ -5,75 +5,53 @@
 //! The engine renders the target states speculatively, finds the dragged node by id, and
 //! synthesizes the preview while dragging and the drop state on release.
 
-mod behavior;
-mod blend;
+mod anim;
 pub mod constraint;
-mod easing;
+mod core;
 mod geometry;
-#[cfg(feature = "gradmesh")]
-pub mod gizmo;
-#[cfg(feature = "shared-graph")]
-pub mod graph;
-#[cfg(feature = "gradmesh")]
-pub mod handles;
 #[cfg(feature = "basic-terrain")]
 pub mod heightmap;
-pub mod history;
-#[cfg(feature = "gradmesh")]
-pub mod hud;
-#[cfg(feature = "pbr")]
-mod input;
-#[cfg(feature = "gradmesh")]
-pub mod label;
-mod lerp;
-mod model;
 pub mod ops;
 mod owned;
 mod param;
-#[cfg(feature = "pbr")]
-mod plugin;
-#[cfg(feature = "gradmesh")]
-pub mod radial;
-#[cfg(feature = "pbr")]
-mod render;
 mod rendering;
-#[cfg(feature = "gradmesh")]
-mod sdf;
-#[cfg(feature = "pbr")]
-mod shapes;
-#[cfg(feature = "gradmesh")]
-pub mod snapping;
+mod runtime;
 mod solver;
 mod space;
-mod spec;
-mod transition;
-mod view;
-#[cfg(feature = "gradmesh")]
-pub mod widgets;
+mod tools;
+mod ui;
 
-pub use behavior::{Chaining, DragBehavior, DragContext, Frame, ViewFn};
+pub use anim::blend::Blend;
+pub use anim::lerp::{blend_views, lerp_transform, lerp_views};
 #[cfg(feature = "gradmesh")]
 pub use bevy_gradmesh::SdfMaterial2d;
-pub use blend::{Blend, Presence};
 pub use constraint::Constraint;
+pub use core::{
+    Chaining, DragBehavior, DragContext, DragFactory, DragSpec, Frame, GIZMO_LAYER, Hit, NodeId,
+    Presence, View, ViewFn, ViewNode,
+};
 #[cfg(feature = "pbr")]
 pub use geometry::MeshGeometry;
-pub use history::{DragHistory, DragHistoryPlugin};
 #[cfg(feature = "gradmesh")]
 pub use geometry::RenderConfig;
 pub use geometry::{Bounds, Geometry};
-#[cfg(feature = "pbr")]
-pub use input::{DragPlane, TouchConfig};
-pub use lerp::{blend_views, lerp_transform, lerp_views};
-pub use model::{DragLifecycleEvent, DragModel};
 pub use param::Param;
-#[cfg(feature = "pbr")]
-pub use plugin::{DraggableActive, DraggablePlugin};
-#[cfg(feature = "pbr")]
-pub use render::{DragNode, NodeEntities};
 pub use rendering::Rendering;
-#[cfg(feature = "gradmesh")]
-pub use sdf::SdfShape;
+pub use runtime::history;
+pub use runtime::history::{DragHistory, DragHistoryPlugin};
+#[cfg(feature = "pbr")]
+pub use runtime::input::{DragPlane, DraggableActive, TouchConfig};
+pub use runtime::model::{DragLifecycleEvent, DragModel};
+#[cfg(feature = "pbr")]
+pub use runtime::plugin::DraggablePlugin;
+#[cfg(feature = "pbr")]
+pub use runtime::render::{DragNode, NodeEntities};
 pub use space::{DragSpace, Pointer, SurfaceSpace};
-pub use spec::DragSpec;
-pub use view::{DragFactory, GIZMO_LAYER, Hit, NodeId, View, ViewNode};
+#[cfg(feature = "gradmesh")]
+pub use tools::{gizmo, handles, snapping};
+#[cfg(feature = "shared-graph")]
+pub use tools::graph;
+#[cfg(feature = "gradmesh")]
+pub use ui::sdf::SdfShape;
+#[cfg(feature = "gradmesh")]
+pub use ui::{hud, label, radial, widgets};

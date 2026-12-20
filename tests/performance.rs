@@ -1,15 +1,10 @@
-//! Performance of a crowded interface made of `bevy_gradmesh` shapes: what a pointer move costs
-//! while previewing, and what a headless app spends per frame, counting the meshes and the
-//! `bevy_gradmesh` materials it builds. The render statistics of `bevy_gradmesh`
-//! (`InstancedStats`) come from its render world, which a test without a GPU does not have.
-//!
-//! The limits are generous, because they must hold on a busy machine and in a debug build, but
-//! they are far below what a regression such as a mesh rebuilt on every frame would cost.
-//! Run `cargo test --release --features shapes-3d --test performance -- --nocapture` for the
-//! numbers. The labels of a crowded interface add little to a frame while their nodes move, and
-//! nothing while nothing moves.
+//! Deterministic caching and allocation invariants for a crowded interface made of
+//! `bevy_gradmesh` shapes: verifying compile-time-only branch rendering, single-build mesh and
+//! material sharing, one-time scene construction, idle label skip, and stable entity reuse across
+//! state transitions.
 
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bevy::asset::AssetPlugin;
 use bevy::math::{Vec2, Vec3};
@@ -19,7 +14,7 @@ use bevy::window::WindowEvent;
 use bevy_composable_dragging::label::{Label, LabelMarker, LabelPlugin, LabelsResource};
 use bevy_composable_dragging::ops::{closest, state};
 use bevy_composable_dragging::{
-    DragContext, DragModel, DragSpec, DraggablePlugin, Pointer, View, ViewNode,
+    DragContext, DragModel, DragSpec, DraggablePlugin, NodeEntities, Pointer, View, ViewNode,
 };
 use bevy_gradmesh::{GradMeshMaterial, GradMeshMaterialPool};
 
@@ -29,20 +24,11 @@ const NODES: usize = 240;
 /// Branches that `closest` evaluates for every pointer move.
 const BRANCHES: usize = 20;
 
-/// Budgets are ten times larger in a debug build, which is far slower.
-fn budget(release: Duration) -> Duration {
-    if cfg!(debug_assertions) {
-        release * 10
-    } else {
-        release
-    }
-}
-
 /// The state: how far the interface is shifted.
 #[derive(Clone, Debug, PartialEq)]
 struct Shift(usize);
 
-fn view(shift: &Shift) -> View<Shift> {
+fn build_view(shift: &Shift) -> View<Shift> {
     let mut view = View::new();
     for index in 0..NODES {
         let x = (index + shift.0) as f32 * 0.5;
@@ -61,37 +47,46 @@ fn view(shift: &Shift) -> View<Shift> {
     view
 }
 
-fn micros(duration: Duration, rounds: usize) -> f64 {
-    duration.as_secs_f64() * 1e6 / rounds as f64
-}
-
 #[test]
-fn a_pointer_move_over_many_branches_fits_in_a_frame() {
+fn a_pointer_move_over_many_branches_evaluates_without_rerendering() {
+    static VIEW_RENDERS: AtomicUsize = AtomicUsize::new(0);
+    fn counted_view(shift: &Shift) -> View<Shift> {
+        VIEW_RENDERS.fetch_add(1, Ordering::Relaxed);
+        build_view(shift)
+    }
+
     const MOVES: usize = 50;
+    VIEW_RENDERS.store(0, Ordering::Relaxed);
     let spec: DragSpec<Shift> = closest((0..BRANCHES).map(|index| state(Shift(index))));
-    let context = DragContext::new(view, "held".into(), Shift(0));
+    let context = DragContext::new(counted_view, "held".into(), Shift(0));
     let mut behavior = spec.compile(&context);
 
-    let start = Instant::now();
-    let mut gap = 0.0;
+    let after_compile = VIEW_RENDERS.load(Ordering::Relaxed);
+    assert_eq!(
+        after_compile, BRANCHES,
+        "each branch view should be rendered once at compile time"
+    );
+
+    let mut last_shift = 0_usize;
     for index in 0..MOVES {
         let frame = behavior(Pointer::from(Vec2::new(index as f32 * 0.4, -2.0)));
-        gap += frame.gap;
+        assert!(frame.gap.is_finite());
+        assert!(
+            frame.drop_state.0 >= last_shift,
+            "sweeping right must advance monotonically across branch targets"
+        );
+        last_shift = frame.drop_state.0;
     }
-    let elapsed = start.elapsed();
-    println!(
-        "{NODES} nodes, {BRANCHES} branches: {:.0} us per pointer move (gap sum {gap:.1})",
-        micros(elapsed, MOVES)
+
+    assert_eq!(
+        VIEW_RENDERS.load(Ordering::Relaxed),
+        after_compile,
+        "pointer moves across precompiled branches must trigger zero additional view renders"
     );
-    assert!(
-        elapsed / u32::try_from(MOVES).unwrap_or(u32::MAX) <= budget(Duration::from_millis(8)),
-        "a pointer move took {:.0} us",
-        micros(elapsed, MOVES)
-    );
+    assert_eq!(last_shift, BRANCHES - 1);
 }
 
-/// A headless app that draws `view` with `bevy_gradmesh` shapes, without a GPU. The plugin
-/// registers the gradmesh materials and their pool itself when there is no renderer.
+/// A headless app that draws `build_view` with `bevy_gradmesh` shapes, without a GPU.
 fn app() -> App {
     let mut app = App::new();
     app.add_plugins((
@@ -99,7 +94,7 @@ fn app() -> App {
         AssetPlugin::default(),
         TransformPlugin,
         bevy::input::InputPlugin,
-        DraggablePlugin::new(Shift(0), view).with_transition_duration(0.0),
+        DraggablePlugin::new(Shift(0), build_view).with_transition_duration(0.0),
     ))
     .add_message::<WindowEvent>();
     app.finish();
@@ -132,65 +127,72 @@ fn census(app: &mut App) -> Census {
 }
 
 #[test]
-fn a_shown_interface_builds_each_shape_once_and_keeps_its_frame_rate() {
+fn a_shown_interface_builds_each_shape_once_and_reuses_entities() {
     const FRAMES: usize = 120;
     let mut app = app();
     let warm = census(&mut app);
-    println!("warm: {warm:?}");
     assert_eq!(warm.nodes, NODES + 1, "every node has an entity");
     assert_eq!(
         warm.meshes, 3,
         "the cuboid, the small sphere and the held sphere are built once and shared by all nodes of that shape"
     );
+    let initial_entities: HashMap<String, Entity> = {
+        let lookup = app.world().resource::<NodeEntities<Shift>>();
+        (0..NODES)
+            .map(|i| {
+                let id = format!("n{i}");
+                let entity = lookup.get(&id).expect("node entity must exist");
+                (id, entity)
+            })
+            .collect()
+    };
 
-    let start = Instant::now();
-    let mut worst = Duration::ZERO;
     for frame in 0..FRAMES {
         app.world_mut()
             .resource_mut::<DragModel<Shift>>()
             .set_state(Shift(frame % BRANCHES));
-        let frame_start = Instant::now();
         app.update();
-        worst = worst.max(frame_start.elapsed());
     }
-    let elapsed = start.elapsed();
-    let fps = FRAMES as f64 / elapsed.as_secs_f64();
 
     let after = census(&mut app);
-    println!(
-        "{NODES} nodes: {fps:.0} fps ({:.0} us per frame, worst {:.0} us); {after:?}",
-        micros(elapsed, FRAMES),
-        worst.as_secs_f64() * 1e6,
-    );
     assert_eq!(
         after, warm,
         "moving the interface builds no mesh and no material, and keeps every entity"
     );
-    assert!(
-        elapsed / u32::try_from(FRAMES).unwrap_or(u32::MAX) <= budget(Duration::from_millis(16)),
-        "{fps:.0} fps is below 60"
-    );
+    let lookup = app.world().resource::<NodeEntities<Shift>>();
+    for (id, entity) in &initial_entities {
+        assert_eq!(
+            lookup.get(id),
+            Some(*entity),
+            "node `{id}` must reuse its existing entity across state changes"
+        );
+    }
 }
 
 /// A component that the app puts on every node with a scene.
 #[derive(Component, Default, Clone)]
 struct Tagged;
 
-fn tagged_view(shift: &Shift) -> View<Shift> {
-    let mut view = View::new();
-    for index in 0..NODES {
-        view.push(
-            ViewNode::sphere(format!("n{index}"), 0.2)
-                .at_xy(Vec2::new((index + shift.0) as f32 * 0.5, 0.0))
-                .with_scene(|| bsn! { Tagged }),
-        );
-    }
-    view
-}
-
 #[test]
 fn scenes_are_built_when_a_node_appears_and_not_when_the_interface_moves() {
+    static SCENE_BUILDS: AtomicUsize = AtomicUsize::new(0);
+    fn tagged_view(shift: &Shift) -> View<Shift> {
+        let mut view = View::new();
+        for index in 0..NODES {
+            view.push(
+                ViewNode::sphere(format!("n{index}"), 0.2)
+                    .at_xy(Vec2::new((index + shift.0) as f32 * 0.5, 0.0))
+                    .with_scene(|| {
+                        SCENE_BUILDS.fetch_add(1, Ordering::Relaxed);
+                        bsn! { Tagged }
+                    }),
+            );
+        }
+        view
+    }
+
     const FRAMES: usize = 120;
+    SCENE_BUILDS.store(0, Ordering::Relaxed);
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -203,31 +205,29 @@ fn scenes_are_built_when_a_node_appears_and_not_when_the_interface_moves() {
     app.finish();
     app.cleanup();
 
-    let start = Instant::now();
     app.update();
     app.update();
-    let appearing = start.elapsed();
     let warm = census(&mut app);
     let tagged = app.world_mut().query::<&Tagged>().iter(app.world()).count();
     assert_eq!(tagged, NODES, "every node got its scene");
+    assert_eq!(
+        SCENE_BUILDS.load(Ordering::Relaxed),
+        NODES,
+        "each node scene must be built exactly once on appearance"
+    );
 
-    let start = Instant::now();
     for frame in 0..FRAMES {
         app.world_mut()
             .resource_mut::<DragModel<Shift>>()
             .set_state(Shift(frame % BRANCHES));
         app.update();
     }
-    let elapsed = start.elapsed();
-    println!(
-        "{NODES} scenes appear in {:.0} us; {:.0} us per frame while they move",
-        appearing.as_secs_f64() * 1e6,
-        micros(elapsed, FRAMES),
-    );
+
     assert_eq!(census(&mut app), warm, "moving spawns and builds nothing");
-    assert!(
-        elapsed / u32::try_from(FRAMES).unwrap_or(u32::MAX) <= budget(Duration::from_millis(16)),
-        "scenes make a frame slower than 16 ms"
+    assert_eq!(
+        SCENE_BUILDS.load(Ordering::Relaxed),
+        NODES,
+        "moving nodes must trigger zero additional scene builds"
     );
 }
 
@@ -245,16 +245,19 @@ fn labelled_view(shift: &Shift) -> View<Shift> {
     view
 }
 
-fn labels(_state: &Shift, view: &View<Shift>) -> Vec<Label> {
-    view.nodes()
-        .iter()
-        .map(|node| Label::new(format!("label-{}", node.id), "text", node.id.to_string()))
-        .collect()
-}
-
 #[test]
-fn many_labels_keep_the_frame_rate_while_idle_and_while_they_move() {
+fn many_labels_skip_work_while_idle_and_reuse_entities_while_moving() {
+    static LABEL_FN_CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn counted_labels(_state: &Shift, view: &View<Shift>) -> Vec<Label> {
+        LABEL_FN_CALLS.fetch_add(1, Ordering::Relaxed);
+        view.nodes()
+            .iter()
+            .map(|node| Label::new(format!("label-{}", node.id), "text", node.id.to_string()))
+            .collect()
+    }
+
     const FRAMES: usize = 20;
+    LABEL_FN_CALLS.store(0, Ordering::Relaxed);
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -265,7 +268,7 @@ fn many_labels_keep_the_frame_rate_while_idle_and_while_they_move() {
         DraggablePlugin::new(Shift(0), labelled_view).with_transition_duration(0.0),
     ))
     .add_message::<WindowEvent>()
-    .insert_resource(LabelsResource::<Shift>::new(labels, 3))
+    .insert_resource(LabelsResource::<Shift>::new(counted_labels, 3))
     .add_plugins(LabelPlugin::<Shift>::default());
     app.add_systems(Startup, |mut commands: Commands| {
         commands.spawn((
@@ -276,46 +279,45 @@ fn many_labels_keep_the_frame_rate_while_idle_and_while_they_move() {
     });
     app.finish();
     app.cleanup();
-    let start = Instant::now();
     app.update();
     app.update();
-    let appearing = start.elapsed();
-    let count = app
-        .world_mut()
-        .query::<&LabelMarker>()
-        .iter(app.world())
-        .count();
-    assert_eq!(count, LABELS, "every label has an entity");
 
-    let start = Instant::now();
+    let initial_entities: Vec<Entity> = app
+        .world_mut()
+        .query_filtered::<Entity, With<LabelMarker>>()
+        .iter(app.world())
+        .collect();
+    assert_eq!(initial_entities.len(), LABELS, "every label has an entity");
+    let calls_after_init = LABEL_FN_CALLS.load(Ordering::Relaxed);
+    assert_eq!(calls_after_init, 1, "labels function runs once on startup");
+
     for _ in 0..FRAMES {
         app.update();
     }
-    let idle = start.elapsed();
+    assert_eq!(
+        LABEL_FN_CALLS.load(Ordering::Relaxed),
+        calls_after_init,
+        "idle frames must not re-invoke the labels function"
+    );
 
-    let start = Instant::now();
-    for frame in 0..FRAMES {
+    for frame in 1..=FRAMES {
         app.world_mut()
             .resource_mut::<DragModel<Shift>>()
             .set_state(Shift(frame % BRANCHES));
         app.update();
     }
-    let moving = start.elapsed();
-    println!(
-        "{LABELS} labels appear in {:.0} us; {:.0} us per idle frame, {:.0} us per frame while they move",
-        appearing.as_secs_f64() * 1e6,
-        micros(idle, FRAMES),
-        micros(moving, FRAMES),
+    assert_eq!(
+        LABEL_FN_CALLS.load(Ordering::Relaxed),
+        calls_after_init + FRAMES,
+        "labels function runs exactly once per state change"
     );
-    let frames = u32::try_from(FRAMES).unwrap_or(u32::MAX);
-    assert!(
-        idle / frames <= budget(Duration::from_millis(4)),
-        "idle labels make a frame slower than 4 ms: {:.0} us",
-        micros(idle, FRAMES)
-    );
-    assert!(
-        moving / frames <= budget(Duration::from_millis(16)),
-        "moving labels make a frame slower than 16 ms: {:.0} us",
-        micros(moving, FRAMES)
+    let final_entities: Vec<Entity> = app
+        .world_mut()
+        .query_filtered::<Entity, With<LabelMarker>>()
+        .iter(app.world())
+        .collect();
+    assert_eq!(
+        final_entities, initial_entities,
+        "moving labels must update existing Text2d entities in place without respawning"
     );
 }

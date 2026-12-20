@@ -21,8 +21,9 @@ use bevy_composable_dragging::{DragModel, DragSpace, DraggablePlugin, Presence, 
 use bevy_gradmesh::Style;
 
 mod common;
+use common::SceneCamera;
 use common::screenshot::AutoScreenshotPlugin;
-use common::script::ScriptedDragPlugin;
+use common::tour::{Point, Tour, TourPlugin, node, through_camera};
 
 const LABEL_LAYER: usize = 3;
 const SLIDER_HALF: f32 = 2.5;
@@ -295,23 +296,52 @@ fn sync_snap_flag(model: Res<DragModel<Lab>>, keys: Res<ButtonInput<KeyCode>>) {
     SNAP_ACTIVE.store(active, Ordering::Relaxed);
 }
 
-/// Run this example. Called by the WASM runner.
-pub fn run(app: &mut App) {
-    app.add_plugins(common::default_plugins("operators_advanced"))
-        .add_plugins(DraggablePlugin::new(Lab::default(), view))
+fn xy(pos: Vec2) -> Point {
+    through_camera::<SceneCamera>(move |_| Some(pos.extend(0.0)))
+}
+
+/// Interactive tour of all four controls: snapped `along_axis` rail, `around_axis` dial,
+/// `.during()` + `.on_drop_with()` puck with golden preview aura, and `ops::button` Snap/Reset.
+fn scripted_tour() -> Tour {
+    let dial_at = |angle: f32| xy(DIAL_CENTER + Vec2::new(angle.cos(), angle.sin()) * DIAL_RADIUS);
+    Tour::new()
+        .wait(0.25)
+        // 1. Slide top rail knob with Snap ON (steps of 0.5).
+        .drag(
+            node::<Lab, SceneCamera>("slider-knob"),
+            [xy(Vec2::new(1.5, SLIDER_Y))],
+        )
+        .wait(0.3)
+        // 2. Turn rotary dial around its ring (30-degree steps).
+        .drag(
+            node::<Lab, SceneCamera>("dial-knob"),
+            [dial_at(1.05), dial_at(2.1)],
+        )
+        .wait(0.3)
+        // 3. Drag the puck across slots, holding mid-drag so the golden `.during()` aura shows.
+        .glide(node::<Lab, SceneCamera>("during-puck"))
+        .press()
+        .glide(xy(PUCK_SLOTS[2]))
+        .wait(0.55)
+        .release()
+        .wait(0.35)
+        // 4. Toggle Snap OFF via `ops::button`, slide rail smoothly via `react_to`, then Reset.
+        .click(node::<Lab, SceneCamera>("btn-snap"))
+        .wait(0.25)
+        .drag(
+            node::<Lab, SceneCamera>("slider-knob"),
+            [xy(Vec2::new(-0.25, SLIDER_Y))],
+        )
+        .wait(0.3)
+        .click(node::<Lab, SceneCamera>("btn-reset"))
+        .wait(0.45)
+}
+
+fn setup_app(app: &mut App) {
+    app.add_plugins(DraggablePlugin::new(Lab::default(), view))
         .insert_resource(LabelsResource::<Lab>::new(labels, LABEL_LAYER))
         .add_plugins(LabelPlugin::<Lab>::default())
         .add_systems(Update, sync_snap_flag)
-        .add_plugins(ScriptedDragPlugin::straight(
-            Vec2::new(-1.0, SLIDER_Y),
-            Vec2::new(1.5, SLIDER_Y),
-        ))
-        .add_plugins(
-            AutoScreenshotPlugin::new("screenshot_operators_advanced.gif")
-                .with_title("operators_advanced")
-                .with_description("along_axis, around_axis, react_to, button, during")
-                .animation(600),
-        )
         .add_systems(Startup, |mut commands: Commands| {
             common::spawn_cameras(&mut commands, 9.0);
             commands.spawn((
@@ -324,8 +354,65 @@ pub fn run(app: &mut App) {
         });
 }
 
+/// Run this example. Called by the WASM runner.
+pub fn run(app: &mut App) {
+    app.add_plugins(common::default_plugins("operators_advanced"));
+    setup_app(app);
+    app.add_plugins(TourPlugin::new(scripted_tour)).add_plugins(
+        AutoScreenshotPlugin::new("screenshot_operators_advanced.gif")
+            .with_title("operators_advanced")
+            .with_description("along_axis, around_axis, react_to, button, during")
+            .animation(600),
+    );
+}
+
 fn main() {
     let mut app = App::new();
     run(&mut app);
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::mouse::Mouse;
+
+    #[test]
+    fn tour_exercises_slider_dial_during_puck_snap_toggle_and_reset() {
+        let mut mouse = Mouse::<Lab, SceneCamera>::new(setup_app);
+        let drag2d = |mouse: &mut Mouse<Lab, SceneCamera>, from: Vec2, to: Vec2| {
+            let p0 = mouse.scene_point(from.extend(0.0));
+            let p1 = mouse.scene_point(to.extend(0.0));
+            mouse.drag(p0, &[p0.lerp(p1, 0.5), p1]);
+        };
+
+        // 1. along_axis slider
+        drag2d(&mut mouse, Vec2::new(-1.0, SLIDER_Y), Vec2::new(1.5, SLIDER_Y));
+        assert!(mouse.state().slide > 1.0, "slide={}", mouse.state().slide);
+
+        // 2. around_axis dial
+        let d0 = DIAL_CENTER + Vec2::new(DIAL_RADIUS, 0.0);
+        let d1 = DIAL_CENTER + Vec2::new(1.05f32.cos(), 1.05f32.sin()) * DIAL_RADIUS;
+        let d2 = DIAL_CENTER + Vec2::new(2.1f32.cos(), 2.1f32.sin()) * DIAL_RADIUS;
+        let p0 = mouse.scene_point(d0.extend(0.0));
+        let p1 = mouse.scene_point(d1.extend(0.0));
+        let p2 = mouse.scene_point(d2.extend(0.0));
+        mouse.drag(p0, &[p1, p2]);
+        assert!(mouse.state().angle > 1.0, "angle={}", mouse.state().angle);
+
+        // 3. during() + on_drop_with() puck
+        drag2d(&mut mouse, PUCK_SLOTS[0], PUCK_SLOTS[2]);
+        assert_eq!(mouse.state().slot, 2);
+        assert!(!mouse.state().previewing);
+
+        // 4. ops::button Snap toggle & Reset
+        let snap_px = mouse.scene_position_of("btn-snap");
+        mouse.drag(snap_px, &[]);
+        assert!(!mouse.state().snap_enabled);
+
+        let reset_px = mouse.scene_position_of("btn-reset");
+        mouse.drag(reset_px, &[]);
+        assert!((mouse.state().slide - (-1.0)).abs() < 1e-4);
+        assert_eq!(mouse.state().slot, 0);
+    }
 }

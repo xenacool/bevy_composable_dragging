@@ -14,12 +14,13 @@ use std::f32::consts::{FRAC_PI_3, FRAC_PI_6};
 use bevy::prelude::*;
 use bevy_composable_dragging::handles::{CurveHandles, Lateral, Twist};
 use bevy_composable_dragging::ops::Snap;
-use bevy_composable_dragging::{DraggablePlugin, View, ViewNode};
+use bevy_composable_dragging::{DragModel, DraggablePlugin, View, ViewNode};
 use bevy_gradmesh::{CatmullRomSpline, Shape, ShapeDetail, Style, SweepOptions};
 
 mod common;
+use common::SceneCamera;
 use common::screenshot::AutoScreenshotPlugin;
-use common::script::ScriptedDragPlugin;
+use common::tour::{Point, Tour, TourPlugin, node, through_camera};
 
 const MIN_HALF_WIDTH: f32 = 0.25;
 const MAX_HALF_WIDTH: f32 = 1.6;
@@ -240,21 +241,77 @@ fn view(ribbon: &Ribbon) -> View<Ribbon> {
     view
 }
 
-/// Run this example. Called by the WASM runner.
-pub fn run(app: &mut App) {
-    app.add_plugins(common::default_plugins("curve_handles_demo"))
-        .insert_resource(ClearColor(Color::srgb(0.08, 0.1, 0.15)))
-        .add_plugins(DraggablePlugin::new(Ribbon::initial(), view))
-        .add_plugins(ScriptedDragPlugin::straight(
-            Vec2::new(-1.2, 0.5),
-            Vec2::new(-0.5, 1.2),
-        ))
-        .add_plugins(
-            AutoScreenshotPlugin::new("screenshot_curve_handles_demo.gif")
-                .with_title("curve_handles_demo")
-                .with_description("CurveHandles: move, raise, insert, width, roll")
-                .animation(600),
+fn node_offset(id: &'static str, offset: Vec3) -> Point {
+    through_camera::<SceneCamera>(move |world| {
+        let pos = world
+            .resource::<DragModel<Ribbon>>()
+            .view()
+            .world_position(id)?;
+        Some(pos + offset)
+    })
+}
+
+fn width_outward(index: usize, amount: f32) -> Point {
+    through_camera::<SceneCamera>(move |world| {
+        let model = world.resource::<DragModel<Ribbon>>();
+        let point_pos = model.view().world_position(&format!("ribbon/point-{index}"))?;
+        let width_pos = model.view().world_position(&format!("ribbon/width-{index}"))?;
+        let dir = (width_pos - point_pos).normalize_or(Vec3::Z);
+        Some(width_pos + dir * amount)
+    })
+}
+
+fn roll_target(index: usize, angle: f32) -> Point {
+    through_camera::<SceneCamera>(move |world| {
+        let model = world.resource::<DragModel<Ribbon>>();
+        let ribbon = model.state();
+        let (fwd, _) = ribbon.point_axes()[index];
+        let center = model.view().world_position(&format!("ribbon/roll-{index}"))?;
+        let mark = model.view().world_position(&format!("ribbon/roll-{index}/mark"))?;
+        let offset = mark - center;
+        Some(center + Quat::from_axis_angle(fwd, angle) * offset)
+    })
+}
+
+/// Interactive tour demonstrating all five `CurveHandles` tools: move, raise, width, roll, insert.
+fn scripted_tour() -> Tour {
+    Tour::new()
+        .wait(0.35)
+        // 1. Move control point 1 across the ground plane.
+        .drag(
+            node::<Ribbon, SceneCamera>("ribbon/point-1"),
+            [node_offset("ribbon/point-1", Vec3::new(0.5, 0.0, 0.9))],
         )
+        .wait(0.35)
+        // 2. Raise control point 1 along Y using the lift cone.
+        .drag(
+            node::<Ribbon, SceneCamera>("ribbon/lift-1"),
+            [node_offset("ribbon/lift-1", Vec3::new(0.0, 1.0, 0.0))],
+        )
+        .wait(0.35)
+        // 3. Widen the ribbon at point 1 using the green width cube.
+        .drag(
+            node::<Ribbon, SceneCamera>("ribbon/width-1"),
+            [width_outward(1, 0.55)],
+        )
+        .wait(0.35)
+        // 4. Bank/twist the ribbon at point 1 using the blue roll ring mark.
+        .drag(
+            node::<Ribbon, SceneCamera>("ribbon/roll-1/mark"),
+            [roll_target(1, 0.85)],
+        )
+        .wait(0.35)
+        // 5. Pull midpoint gem 2 out to insert a new control point.
+        .drag(
+            node::<Ribbon, SceneCamera>("ribbon/mid-2"),
+            [node_offset("ribbon/mid-2", Vec3::new(0.0, 0.0, 1.15))],
+        )
+        .wait(0.5)
+}
+
+fn setup_app(app: &mut App) {
+    app.insert_resource(ClearColor(Color::srgb(0.08, 0.1, 0.15)))
+        .add_plugins(DraggablePlugin::new(Ribbon::initial(), view))
         .add_systems(Startup, |mut commands: Commands| {
             common::spawn_perspective_scene(
                 &mut commands,
@@ -264,8 +321,121 @@ pub fn run(app: &mut App) {
         });
 }
 
+/// Run this example. Called by the WASM runner.
+pub fn run(app: &mut App) {
+    app.add_plugins(common::default_plugins("curve_handles_demo"));
+    setup_app(app);
+    app.add_plugins(TourPlugin::new(scripted_tour)).add_plugins(
+        AutoScreenshotPlugin::new("screenshot_curve_handles_demo.gif")
+            .with_title("curve_handles_demo")
+            .with_description("CurveHandles: move, raise, width, roll, insert")
+            .animation(600),
+    );
+}
+
 fn main() {
     let mut app = App::new();
     run(&mut app);
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::mouse::Mouse;
+
+    fn drag_handle(mouse: &mut Mouse<Ribbon, SceneCamera>, id: &str, target_world: Vec3) {
+        let from = mouse.scene_position_of(id);
+        let to = mouse.scene_point(target_world);
+        mouse.drag(from, &[from.lerp(to, 0.5), to]);
+    }
+
+    #[test]
+    fn tour_handles_hit_and_edit_all_five_curve_tools() {
+        let mut mouse = Mouse::<Ribbon, SceneCamera>::new(setup_app);
+        let start = mouse.state().clone();
+
+        // 1. move_point
+        let p1 = mouse
+            .app
+            .world()
+            .resource::<DragModel<Ribbon>>()
+            .view()
+            .world_position("ribbon/point-1")
+            .unwrap();
+        drag_handle(&mut mouse, "ribbon/point-1", p1 + Vec3::new(0.5, 0.0, 0.9));
+        assert!(
+            mouse.state().points[1].pos.z > start.points[1].pos.z + 0.4,
+            "move_point should move point 1 in +Z: {:?}",
+            mouse.state().points[1].pos
+        );
+
+        // 2. raise_point
+        let y_before = mouse.state().points[1].pos.y;
+        let lift = mouse
+            .app
+            .world()
+            .resource::<DragModel<Ribbon>>()
+            .view()
+            .world_position("ribbon/lift-1")
+            .unwrap();
+        drag_handle(&mut mouse, "ribbon/lift-1", lift + Vec3::new(0.0, 1.0, 0.0));
+        assert!(
+            mouse.state().points[1].pos.y > y_before + 0.4,
+            "raise_point should lift point 1: {} -> {}",
+            y_before,
+            mouse.state().points[1].pos.y
+        );
+
+        // 3. width
+        let w_before = mouse.state().points[1].half_width;
+        let (pt, wd) = {
+            let v = mouse.app.world().resource::<DragModel<Ribbon>>().view();
+            (
+                v.world_position("ribbon/point-1").unwrap(),
+                v.world_position("ribbon/width-1").unwrap(),
+            )
+        };
+        let dir = (wd - pt).normalize_or(Vec3::Z);
+        drag_handle(&mut mouse, "ribbon/width-1", wd + dir * 0.55);
+        assert!(
+            mouse.state().points[1].half_width > w_before + 0.15,
+            "width should widen point 1: {} -> {}",
+            w_before,
+            mouse.state().points[1].half_width
+        );
+
+        // 4. roll
+        let roll_before = mouse.state().points[1].roll;
+        let roll_to = {
+            let model = mouse.app.world().resource::<DragModel<Ribbon>>();
+            let (fwd, _) = model.state().point_axes()[1];
+            let c = model.view().world_position("ribbon/roll-1").unwrap();
+            let m = model.view().world_position("ribbon/roll-1/mark").unwrap();
+            c + Quat::from_axis_angle(fwd, 0.85) * (m - c)
+        };
+        drag_handle(&mut mouse, "ribbon/roll-1/mark", roll_to);
+        assert!(
+            (mouse.state().points[1].roll - roll_before).abs() > 0.2,
+            "roll should bank point 1: {} -> {}",
+            roll_before,
+            mouse.state().points[1].roll
+        );
+
+        // 5. insert_point
+        let count_before = mouse.state().points.len();
+        let mid = mouse
+            .app
+            .world()
+            .resource::<DragModel<Ribbon>>()
+            .view()
+            .world_position("ribbon/mid-2")
+            .unwrap();
+        drag_handle(&mut mouse, "ribbon/mid-2", mid + Vec3::new(0.0, 0.0, 1.15));
+        assert_eq!(
+            mouse.state().points.len(),
+            count_before + 1,
+            "insert_point should add a 5th control point"
+        );
+    }
 }

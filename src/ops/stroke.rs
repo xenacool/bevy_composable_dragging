@@ -6,8 +6,8 @@
 
 use bevy::math::Vec3;
 
-use crate::behavior::{DragContext, Frame};
-use crate::spec::DragSpec;
+use crate::core::{DragContext, Frame};
+use crate::core::DragSpec;
 
 /// Configuration for [`paint_stroke_with`] and [`paint_polyline_with`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,13 +92,8 @@ pub fn paint_stroke_with<S: Clone + Send + Sync + 'static>(
         let context = context.clone();
         let apply = apply.clone();
         let grab_offset = context.grab_offset();
-        let initial_point = context
-            .render(context.start_state())
-            .world_position(context.dragged())
-            .map(|anchor| context.space().project_point(anchor) + grab_offset)
-            .filter(|point| point.is_finite());
-
-        let mut accumulated = context.start_state().clone();
+        let (mut accumulated, start_view) = context.start_snapshot();
+        let initial_point = context.pointer_anchor(&start_view);
         let mut last_point: Option<Vec3> = None;
         let mut cached_view = None;
 
@@ -163,14 +158,11 @@ pub fn paint_polyline_with<S: Clone + Send + Sync + 'static>(
         let context = context.clone();
         let apply = apply.clone();
         let grab_offset = context.grab_offset();
-        let initial_point = context
-            .render(context.start_state())
-            .world_position(context.dragged())
-            .map(|anchor| context.space().project_point(anchor) + grab_offset)
-            .filter(|point| point.is_finite());
+        let (start_state, start_view) = context.start_snapshot();
+        let initial_point = context.pointer_anchor(&start_view);
 
         let mut points: Vec<Vec3> = Vec::new();
-        let mut last_state = context.start_state().clone();
+        let mut last_state = start_state.clone();
         let mut cached_view = None;
 
         Box::new(move |pointer| {
@@ -203,7 +195,7 @@ pub fn paint_polyline_with<S: Clone + Send + Sync + 'static>(
             };
 
             if changed {
-                last_state = apply(context.start_state(), &points);
+                last_state = apply(&start_state, &points);
                 let view = context.render(&last_state);
                 cached_view = Some(view.clone());
                 return Frame::new(view, last_state.clone(), 0.0);
@@ -275,9 +267,9 @@ mod tests {
     use bevy::math::{Vec2, Vec3};
 
     use super::*;
-    use crate::model::{DragLifecycleEvent, DragModel};
+    use crate::runtime::model::{DragLifecycleEvent, DragModel};
     use crate::space::DragSpace;
-    use crate::view::{View, ViewNode};
+    use crate::core::{View, ViewNode};
 
     #[derive(Clone, Debug, PartialEq)]
     struct Canvas {

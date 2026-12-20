@@ -16,31 +16,12 @@
 
 use bevy::prelude::*;
 use bevy_composable_dragging::hud::{HudHost, Layout, Screen};
-use bevy_composable_dragging::ops::{custom, state};
 use bevy_composable_dragging::radial::glyph::{outline, rectangle};
 use bevy_composable_dragging::radial::{self, RadialHost, Ring as _};
-use bevy_composable_dragging::{DragBehavior, DragSpec, Pointer};
 use bevy_gradmesh::{Shape, ShapeDetail};
 
-use crate::{Castle, PieceKind, move_spec, piece_id};
-
-/// What a press on a wall does.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tool {
-    /// Pressing selects.
-    Select,
-    /// The handles of the gizmo scale the selected wall.
-    Scale,
-}
-
-impl Tool {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Select => "Select",
-            Self::Scale => "Scale",
-        }
-    }
-}
+use crate::select::Tool;
+use crate::{Castle, PieceKind};
 
 /// A ring of petals around the hub.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -273,45 +254,6 @@ impl Castle {
         castle.add(kind, position.x, position.y);
         (castle, id)
     }
-}
-
-/// The drag of the ground: it places the armed piece, or else deselects.
-pub fn ground_spec(castle: &Castle) -> DragSpec<Castle> {
-    if let Some(kind) = castle.armed {
-        place(castle, kind)
-    } else {
-        state(castle.with_selected(None))
-    }
-}
-
-/// Places a new piece of `kind`: it appears under the pointer and is then dragged like any
-/// other piece. Releasing drops it, selects it and disarms.
-///
-/// The engine gives a drag the pointer minus the offset at which the dragged node was grabbed, so
-/// a node keeps its distance from the pointer. A new piece has no such distance: it is created
-/// under the pointer and carried by the pointer itself.
-fn place(castle: &Castle, kind: PieceKind) -> DragSpec<Castle> {
-    let castle = castle.clone();
-    custom(move |context| {
-        let context = context.clone();
-        let castle = castle.clone();
-        let mut dragging: Option<DragBehavior<Castle>> = None;
-        Box::new(move |pointer: Pointer| {
-            let pointer = pointer.moved_to(pointer.point + context.grab_offset());
-            let behavior = dragging.get_or_insert_with(|| {
-                let (placed, id) =
-                    castle.created(kind, Vec2::new(pointer.point.x, pointer.point.z));
-                let context = context
-                    .clone()
-                    .with_dragged(piece_id(id))
-                    .with_start_state(placed.clone());
-                move_spec(id).compile(&context)
-            });
-            let mut frame = behavior(pointer);
-            frame.drop_state = frame.drop_state.disarmed();
-            frame
-        })
-    })
 }
 
 const ARCH: [(f32, f32); 11] = [

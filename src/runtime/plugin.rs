@@ -1,0 +1,240 @@
+//! The Bevy plugin that wires everything together.
+
+use std::marker::PhantomData;
+
+use bevy::picking::input::PointerInputPlugin;
+use bevy::picking::mesh_picking::MeshPickingPlugin;
+use bevy::picking::{PickingPlugin, PickingSystems};
+use bevy::prelude::*;
+use bevy::scene::ScenePlugin;
+
+use crate::core::{View, ViewFn};
+#[cfg(feature = "gradmesh")]
+use crate::geometry::RenderConfig;
+use crate::runtime::input::{
+    DragInputState, DragPlane, DraggableActive, TouchConfig, clear_frame_capture,
+    deactivate_if_inactive, drive_click_lock, finish_pointer_input, is_plugin_active,
+    is_plugin_inactive, on_click, on_drag, on_drag_end, on_drag_start, on_press,
+};
+use crate::runtime::model::{DragModel, DragModelConfig};
+use crate::runtime::render::{NodeEntities, sync_nodes};
+use crate::rendering::Rendering;
+use crate::runtime::shapes::{MaterialCache, ShapeMeshes};
+
+/// Advances the running transition of the model, if any.
+fn advance_transitions<S: Clone + Send + Sync + 'static>(
+    time: Option<Res<Time>>,
+    mut model: ResMut<DragModel<S>>,
+) {
+    if let Some(time) = time
+        && model.is_transitioning()
+    {
+        model.advance_transition(time.delta_secs());
+    }
+}
+
+/// Makes the interface described by a view function over the state `S` draggable.
+///
+/// The plugin inserts a [`DragModel<S>`] resource, renders its view as mesh entities, and turns
+/// pointer events on the nodes that carry a drag spec into drags. The scene needs a camera; the
+/// drag plane defaults to the XY plane at `z = 0` (see [`DragPlane`]). Nodes are drawn as `Mesh3d`
+/// entities for a `Camera3d`, or as flat `Mesh2d` entities for a `Camera2d` with
+/// [`with_rendering`](Self::with_rendering).
+pub struct DraggablePlugin<S> {
+    initial: S,
+    view_fn: ViewFn<S>,
+    transition_duration: Option<f32>,
+    max_chains: Option<usize>,
+    click_lock: bool,
+    escape_cancel: bool,
+    active: bool,
+    touch_config: Option<TouchConfig>,
+    #[cfg(feature = "gradmesh")]
+    render_config: Option<RenderConfig>,
+    rendering: Rendering,
+}
+
+impl<S> DraggablePlugin<S> {
+    /// Creates the plugin for an interface that starts in `initial` and is drawn by `view_fn`.
+    pub fn new(
+        initial: S,
+        view_fn: impl Fn(&S) -> View<S> + Clone + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            initial,
+            view_fn: ViewFn::new(view_fn),
+            transition_duration: None,
+            max_chains: None,
+            click_lock: false,
+            escape_cancel: true,
+            active: true,
+            touch_config: None,
+            #[cfg(feature = "gradmesh")]
+            render_config: None,
+            rendering: Rendering::default(),
+        }
+    }
+
+    /// Chooses between `Mesh3d` entities for a `Camera3d` (the default) and flat `Mesh2d`
+    /// entities for a `Camera2d`. Single nodes override it with `ViewNode::flat` and
+    /// `ViewNode::spatial`. See [`Rendering`].
+    #[must_use]
+    pub fn with_rendering(mut self, rendering: Rendering) -> Self {
+        self.rendering = rendering;
+        self
+    }
+
+    /// Sets how long the animation after a drop takes, in seconds. Zero snaps instantly.
+    #[must_use]
+    pub fn with_transition_duration(mut self, seconds: f32) -> Self {
+        self.transition_duration = Some(seconds);
+        self
+    }
+
+    /// Sets how many times one pointer position may chain into a new drag before the engine stops.
+    /// The default is 16, which covers deeply nested chaining without looping indefinitely.
+    #[must_use]
+    pub fn with_max_chains(mut self, max: usize) -> Self {
+        self.max_chains = Some(max.max(1));
+        self
+    }
+
+    /// Enables or disables optional-hold (click-lock) dragging by default (click-to-grab → move →
+    /// click-to-drop). Disabled (`false`) by default; individual nodes may override it with
+    /// [`ViewNode::with_click_lock`](crate::ViewNode::with_click_lock).
+    #[must_use]
+    pub fn with_click_lock(mut self, enabled: bool) -> Self {
+        self.click_lock = enabled;
+        self
+    }
+
+    /// Enables or disables cancelling an active drag when `KeyCode::Escape` is pressed. Enabled
+    /// (`true`) by default.
+    #[must_use]
+    pub fn with_escape_cancel(mut self, enabled: bool) -> Self {
+        self.escape_cancel = enabled;
+        self
+    }
+
+    /// Sets whether this plugin starts active (`true` by default). Toggle at runtime through the
+    /// [`DraggableActive<S>`] resource.
+    #[must_use]
+    pub fn with_active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+
+    /// Configures touch hit-slop inflation and multi-touch camera handoff via [`TouchConfig`].
+    #[must_use]
+    pub fn with_touch_config(mut self, config: TouchConfig) -> Self {
+        self.touch_config = Some(config);
+        self
+    }
+
+    /// Sets render configuration for gradient shapes: morph steps, alpha steps, and gradient shade.
+    #[cfg(feature = "gradmesh")]
+    #[must_use]
+    pub fn with_render_config(mut self, config: RenderConfig) -> Self {
+        self.render_config = Some(config);
+        self
+    }
+}
+
+#[derive(Resource)]
+struct DraggablePluginRegistered<S: 'static>(PhantomData<fn() -> S>);
+
+impl<S: Clone + Send + Sync + 'static> Plugin for DraggablePlugin<S> {
+    fn is_unique(&self) -> bool {
+        false
+    }
+
+    fn build(&self, app: &mut App) {
+        if app
+            .world()
+            .contains_resource::<DraggablePluginRegistered<S>>()
+        {
+            return;
+        }
+        app.insert_resource(DraggablePluginRegistered::<S>(PhantomData));
+
+        // `DefaultPlugins` already contains the pointer input and picking plugins, but not the
+        // mesh backend this crate relies on, so each plugin is checked on its own.
+        // In bare headless apps without `WindowPlugin` or `AssetPlugin`, skip plugins that
+        // require `WindowEvent` or `AssetServer` so `app.update()` never panics.
+        if !app.is_plugin_added::<PointerInputPlugin>() && crate::runtime::app_support::has_window_events(app)
+        {
+            app.add_plugins(PointerInputPlugin);
+        }
+        if !app.is_plugin_added::<PickingPlugin>() {
+            app.add_plugins(PickingPlugin);
+        }
+        crate::runtime::app_support::ensure_asset::<Mesh>(app);
+        crate::runtime::app_support::ensure_asset::<StandardMaterial>(app);
+        if !app.is_plugin_added::<MeshPickingPlugin>() {
+            app.add_plugins(MeshPickingPlugin);
+        }
+        if !app.is_plugin_added::<ScenePlugin>() && crate::runtime::app_support::has_asset_server(app) {
+            app.add_plugins(ScenePlugin);
+        }
+        #[cfg(feature = "gradmesh")]
+        {
+            app.add_plugins(bevy_gradmesh::GradMeshPlugin);
+            crate::runtime::app_support::ensure_asset::<bevy::sprite_render::ColorMaterial>(app);
+        }
+        let model = DragModel::from_view_fn_with_config(
+            self.initial.clone(),
+            self.view_fn.clone(),
+            DragModelConfig {
+                click_lock: self.click_lock,
+                transition_duration: self.transition_duration,
+                max_chains: self.max_chains,
+            },
+        );
+        #[cfg(feature = "gradmesh")]
+        if let Some(config) = self.render_config {
+            app.insert_resource(config);
+        } else {
+            app.init_resource::<RenderConfig>();
+        }
+        if let Some(config) = self.touch_config {
+            app.insert_resource(config);
+        } else {
+            app.init_resource::<TouchConfig>();
+        }
+        app.insert_resource(model)
+            .insert_resource(DragInputState::<S>::new(self.escape_cancel))
+            .insert_resource(DraggableActive::<S>::new(self.active))
+            .insert_resource(self.rendering)
+            .init_resource::<DragPlane>()
+            .init_resource::<ShapeMeshes>()
+            .init_resource::<MaterialCache>()
+            .init_resource::<NodeEntities<S>>()
+            .add_observer(on_press::<S>)
+            .add_observer(on_click::<S>)
+            .add_observer(on_drag_start::<S>)
+            .add_observer(on_drag::<S>)
+            .add_observer(on_drag_end::<S>)
+            .add_systems(
+                PreUpdate,
+                (
+                    deactivate_if_inactive::<S>.run_if(is_plugin_inactive::<S>),
+                    drive_click_lock::<S>
+                        .in_set(PickingSystems::Hover)
+                        .after(bevy::picking::hover::generate_hovermap)
+                        .before(bevy::picking::events::pointer_events)
+                        .run_if(is_plugin_active::<S>),
+                    finish_pointer_input::<S>
+                        .after(PickingSystems::Hover)
+                        .after(bevy::input::InputSystems)
+                        .run_if(is_plugin_active::<S>),
+                ),
+            )
+            .add_systems(
+                Update,
+                (advance_transitions::<S>, sync_nodes::<S>)
+                    .chain()
+                    .run_if(is_plugin_active::<S>),
+            )
+            .add_systems(Last, clear_frame_capture::<S>);
+    }
+}

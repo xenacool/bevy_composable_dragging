@@ -14,10 +14,10 @@ use std::f32::consts::{PI, TAU};
 
 use bevy::math::{Vec2, Vec3};
 
-use crate::behavior::{DragContext, Frame};
+use crate::core::{DragContext, Frame};
 use crate::owned::owned_fn;
 use crate::space::{DragSpace, Pointer};
-use crate::spec::DragSpec;
+use crate::core::DragSpec;
 
 /// How a measured value settles onto steps: the preview is pulled towards the nearest multiple
 /// of `step` once the value is within `radius` of it, and a drop always commits that multiple.
@@ -421,7 +421,7 @@ mod tests {
 
     use super::*;
     use crate::ops::{closest, state};
-    use crate::view::{View, ViewNode};
+    use crate::core::{View, ViewNode};
 
     /// A node whose position, rotation and offset all come from the state.
     #[derive(Clone, Debug, Default, PartialEq)]

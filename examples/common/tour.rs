@@ -225,7 +225,14 @@ fn play(world: &mut World) {
                         playing.steps.push_front(Step::Glide(to));
                         return;
                     };
-                    let from = playing.cursor.unwrap_or(to);
+                    let raw_from = playing.cursor.unwrap_or(to);
+                    // When starting a glide on the exact release pixel of a prior drag, nudge by
+                    // one pixel so bevy_picking refreshes HoverMap before the next Press.
+                    let from = if raw_from.distance(to) < 1.0 {
+                        to + Vec2::X
+                    } else {
+                        raw_from
+                    };
                     let duration = (from.distance(to) / (FINGER_SPEED * height)).max(MIN_GLIDE);
                     playing.active = Some(Active::Glide {
                         from,

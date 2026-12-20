@@ -25,15 +25,16 @@ use bevy_composable_dragging::hud::{HudHost, HudPlugin, HudProjectionCamera, Lay
 use bevy_composable_dragging::label::{Label, LabelPlugin, LabelsResource};
 use bevy_composable_dragging::ops::{Snap, along_axis, around_axis, button};
 use bevy_composable_dragging::radial::{
-    Petal, RadialHost, RadialMenuPlugin, Ring, glyph, push_menu,
+    Petal, RadialHost, RadialMenuPlugin, Ring, glyph, petal_id, push_menu,
 };
-use bevy_composable_dragging::{DragSpace, DraggablePlugin, GIZMO_LAYER, View, ViewNode};
+use bevy_composable_dragging::{DragModel, DragSpace, DraggablePlugin, GIZMO_LAYER, View, ViewNode};
 use bevy_gradmesh::{DirectionSpace, MixSpace, Shape, ShapeDetail, ShapePart, Style};
 
 #[path = "../common/mod.rs"]
 mod common;
 use common::screenshot::AutoScreenshotPlugin;
-use common::spawn_hud_camera;
+use common::tour::{Point, Tour, TourPlugin, node, through_camera};
+use common::{HudCamera, SceneCamera, spawn_hud_camera};
 
 const HUD_HEIGHT: f32 = 720.0;
 const LABEL_LAYER: usize = 3;
@@ -555,9 +556,11 @@ fn push_slider(
     );
 }
 
-fn studio_view(state: &Studio) -> View<Studio> {
-    let mut view = View::new();
-    let (_, pos_col, rim_col) = state.palette.colors();
+impl Studio {
+    fn build_view(&self) -> View<Studio> {
+        let state = self;
+        let mut view = View::new();
+        let (_, pos_col, rim_col) = state.palette.colors();
 
     // Subtle studio floor slab beneath the pedestal.
     view.push(
@@ -577,7 +580,6 @@ fn studio_view(state: &Studio) -> View<Studio> {
             Shape::torus(1.58, 0.09, 0.0, TAU, ShapeDetail::High),
         )
         .at(turntable_pos)
-        .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2))
         .with_style(Style::dual_directional_up(
             Color::srgb(0.24, 0.34, 0.54),
             Color::srgb(0.55, 0.82, 1.0),
@@ -710,12 +712,13 @@ fn studio_view(state: &Studio) -> View<Studio> {
             .draggable(move || button(reset_target.clone(), 0.25)),
     );
 
-    // Radial menu HUD in the bottom-left corner.
-    let theme = Theme::default();
-    let layout = Layout::new(state.screen(), theme);
-    push_menu(&mut view, state, &layout, &theme);
+        // Radial menu HUD in the bottom-left corner.
+        let theme = Theme::default();
+        let layout = Layout::new(state.screen(), theme);
+        push_menu(&mut view, state, &layout, &theme);
 
-    view
+        view
+    }
 }
 
 fn studio_labels(state: &Studio, _view: &View<Studio>) -> Vec<Label> {
@@ -757,6 +760,7 @@ fn studio_labels(state: &Studio, _view: &View<Studio>) -> Vec<Label> {
 fn spawn_scene(mut commands: Commands) {
     let layers = RenderLayers::from_layers(&[0, GIZMO_LAYER]);
     commands.spawn((
+        SceneCamera,
         Camera3d::default(),
         layers,
         HudProjectionCamera,
@@ -786,23 +790,105 @@ fn spawn_scene(mut commands: Commands) {
     spawn_hud_camera(&mut commands, HUD_HEIGHT);
 }
 
-/// Run this example. Called by the WASM / showcase runner.
-pub fn run(app: &mut App) {
+fn studio_world(at: Vec3) -> Point {
+    through_camera::<SceneCamera>(move |_| Some(at))
+}
+
+fn studio_offset(id: &'static str, offset: Vec3) -> Point {
+    through_camera::<SceneCamera>(move |world| {
+        let pos = world
+            .resource::<DragModel<Studio>>()
+            .view()
+            .world_position(id)?;
+        Some(pos + offset)
+    })
+}
+
+fn studio_hud(id: String) -> Point {
+    through_camera::<HudCamera>(move |world| {
+        let pos = world
+            .resource::<DragModel<Studio>>()
+            .view()
+            .world_position(&id)?;
+        Some(pos.truncate().extend(0.0))
+    })
+}
+
+/// Interactive tour of the studio: spin the turntable, steer the gradient beacon, tune Stripes
+/// and Noise sliders, switch to the compound Lantern shape, and swap to the Ocean palette.
+fn scripted_tour() -> Tour {
+    let ring_y = -1.32;
+    let ring_r = 1.58;
+    let ring_start = Vec3::new(HERO_CENTER.x, ring_y, ring_r);
+    let ring_end = Vec3::new(HERO_CENTER.x + ring_r * 0.9, ring_y, ring_r * 0.43);
+    Tour::new()
+        .wait(0.3)
+        // 1. Spin the turntable ring around Y.
+        .drag(studio_world(ring_start), [studio_world(ring_end)])
+        .wait(0.3)
+        // 2. Orbit the gradient direction beacon around the sculpture.
+        .drag(
+            node::<Studio, SceneCamera>("light-handle"),
+            [studio_offset("light-handle", Vec3::new(-2.4, 0.0, 0.5))],
+        )
+        .wait(0.3)
+        // 3. Slide Stripes and Noise knobs right to reveal procedural surface effects.
+        .drag(
+            node::<Studio, SceneCamera>("stripes-knob"),
+            [studio_offset("stripes-knob", Vec3::new(1.4, 0.0, 0.0))],
+        )
+        .wait(0.25)
+        .drag(
+            node::<Studio, SceneCamera>("noise-knob"),
+            [studio_offset("noise-knob", Vec3::new(1.2, 0.0, 0.0))],
+        )
+        .wait(0.3)
+        // 4. Switch shape via the open radial menu (Root -> Shapes -> Lantern).
+        .click(studio_hud(petal_id::<Studio>(
+            &MenuRing::Root,
+            &MenuItem::Open(MenuRing::Shapes),
+        )))
+        .wait(0.45)
+        .click(studio_hud(petal_id::<Studio>(
+            &MenuRing::Shapes,
+            &MenuItem::Shape(HeroShape::Lantern),
+        )))
+        .wait(0.45)
+        // 5. Reopen radial menu and switch palette (Hub -> Palettes -> Ocean).
+        .click(studio_hud("menu/hub".into()))
+        .wait(0.45)
+        .click(studio_hud(petal_id::<Studio>(
+            &MenuRing::Root,
+            &MenuItem::Open(MenuRing::Palettes),
+        )))
+        .wait(0.45)
+        .click(studio_hud(petal_id::<Studio>(
+            &MenuRing::Palettes,
+            &MenuItem::Palette(Palette::Ocean),
+        )))
+        .wait(0.55)
+}
+
+fn setup_app(app: &mut App) {
     let theme = Theme::default();
-    app.add_plugins(common::default_plugins("gradmesh_studio"))
-        .insert_resource(ClearColor(Color::srgb(0.07, 0.08, 0.12)))
+    app.insert_resource(ClearColor(Color::srgb(0.07, 0.08, 0.12)))
         .add_plugins(
-            DraggablePlugin::new(Studio::initial(), studio_view)
+            DraggablePlugin::new(Studio::initial(), Studio::build_view)
                 .with_transition_duration(theme.tween_seconds),
         )
         .add_plugins(HudPlugin::<Studio>::new(HUD_HEIGHT))
         .add_plugins(RadialMenuPlugin::<Studio>::new(theme))
         .insert_resource(LabelsResource::<Studio>::new(studio_labels, LABEL_LAYER))
         .add_plugins(LabelPlugin::<Studio>::default())
-        .add_plugins(
-            AutoScreenshotPlugin::new("screenshot_gradmesh_studio.png").wait_frames(5),
-        )
         .add_systems(Startup, spawn_scene);
+}
+
+/// Run this example. Called by the WASM / showcase runner.
+pub fn run(app: &mut App) {
+    app.add_plugins(common::default_plugins("gradmesh_studio"));
+    setup_app(app);
+    app.add_plugins(TourPlugin::new(scripted_tour))
+        .add_plugins(AutoScreenshotPlugin::new("screenshot_gradmesh_studio.gif").animation(600));
 }
 
 fn main() {
@@ -846,7 +932,7 @@ mod tests {
 
     #[test]
     fn studio_view_contains_hero_sliders_and_reset() {
-        let view = studio_view(&Studio::initial());
+        let view = Studio::initial().build_view();
         for id in [
             "hero-sculpture",
             "turntable-ring",
@@ -860,5 +946,77 @@ mod tests {
         ] {
             assert!(view.get(id).is_some(), "missing node {id}");
         }
+    }
+
+    #[test]
+    fn tour_interactions_hit_turntable_light_sliders_and_radial_menu() {
+        use crate::common::mouse::Mouse;
+
+        let mut mouse = Mouse::<Studio, SceneCamera>::new(setup_app);
+        let yaw0 = mouse.state().turntable_yaw;
+        let ring_start = mouse.scene_point(Vec3::new(HERO_CENTER.x, -1.32, 1.58));
+        let ring_end = mouse.scene_point(Vec3::new(HERO_CENTER.x + 1.58 * 0.9, -1.32, 1.58 * 0.43));
+        mouse.drag(ring_start, &[ring_start.lerp(ring_end, 0.5), ring_end]);
+        assert!(
+            (mouse.state().turntable_yaw - yaw0).abs() > 0.1,
+            "turntable should spin: {} -> {}",
+            yaw0,
+            mouse.state().turntable_yaw
+        );
+
+        let light0 = mouse.state().light_angle;
+        let light_pos = mouse
+            .app
+            .world()
+            .resource::<DragModel<Studio>>()
+            .view()
+            .world_position("light-handle")
+            .unwrap();
+        let l0 = mouse.scene_point(light_pos);
+        let l1 = mouse.scene_point(light_pos + Vec3::new(-2.4, 0.0, 0.5));
+        mouse.drag(l0, &[l0.lerp(l1, 0.5), l1]);
+        assert!(
+            (mouse.state().light_angle - light0).abs() > 0.1,
+            "light handle should orbit: {} -> {}",
+            light0,
+            mouse.state().light_angle
+        );
+
+        let s_pos = mouse
+            .app
+            .world()
+            .resource::<DragModel<Studio>>()
+            .view()
+            .world_position("stripes-knob")
+            .unwrap();
+        let s0 = mouse.scene_point(s_pos);
+        let s1 = mouse.scene_point(s_pos + Vec3::new(1.4, 0.0, 0.0));
+        mouse.drag(s0, &[s0.lerp(s1, 0.5), s1]);
+        assert!(
+            mouse.state().stripes > 0.1,
+            "stripes slider should increase: {}",
+            mouse.state().stripes
+        );
+
+        mouse.click(&petal_id::<Studio>(
+            &MenuRing::Root,
+            &MenuItem::Open(MenuRing::Shapes),
+        ));
+        mouse.click(&petal_id::<Studio>(
+            &MenuRing::Shapes,
+            &MenuItem::Shape(HeroShape::Lantern),
+        ));
+        assert_eq!(mouse.state().shape, HeroShape::Lantern);
+
+        mouse.click("menu/hub");
+        mouse.click(&petal_id::<Studio>(
+            &MenuRing::Root,
+            &MenuItem::Open(MenuRing::Palettes),
+        ));
+        mouse.click(&petal_id::<Studio>(
+            &MenuRing::Palettes,
+            &MenuItem::Palette(Palette::Ocean),
+        ));
+        assert_eq!(mouse.state().palette, Palette::Ocean);
     }
 }

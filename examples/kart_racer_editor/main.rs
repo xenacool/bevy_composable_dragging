@@ -43,7 +43,6 @@ mod common;
 use common::screenshot::AutoScreenshotPlugin;
 use common::tour::TourPlugin;
 mod ground;
-mod menu;
 mod state;
 mod tour;
 mod track;

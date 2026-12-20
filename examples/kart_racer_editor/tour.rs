@@ -12,8 +12,7 @@ use bevy_composable_dragging::radial::petal_id;
 use crate::camera::EditorCamera;
 use crate::common::HudCamera;
 use crate::common::tour::{Point, Tour, through_camera};
-use crate::menu::{Item, Ring};
-use crate::state::{Editor, Tool};
+use crate::state::{Editor, Item, Ring, Tool};
 use crate::track::{TrackDesign, on_the_map};
 use crate::view::GROUND_HEIGHT;
 
@@ -84,7 +83,7 @@ fn hud(id: String) -> Point {
 /// The pixel of the land under the middle of the loop, `rise` metres above the ground.
 fn land_above(rise: f32) -> Point {
     through_camera::<EditorCamera>(move |world| {
-        let middle = editor(world).ground.middle();
+        let (middle, _) = editor(world).terrain_square();
         Some(Vec3::new(middle.x, GROUND_HEIGHT + rise, middle.y))
     })
 }

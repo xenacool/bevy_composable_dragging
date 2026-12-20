@@ -7,21 +7,18 @@
 //! which handles are there.
 
 use bevy::prelude::*;
-use bevy_composable_dragging::handles::{CurveHandles, Lateral};
-use bevy_composable_dragging::hud::{Layout, Theme};
-use bevy_composable_dragging::ops::{Snap, custom, state};
-use bevy_composable_dragging::radial::{RadialHost, push_menu};
+use bevy_composable_dragging::hud::Theme;
+use bevy_composable_dragging::ops::{custom, state};
+use bevy_composable_dragging::radial::RadialHost;
 use bevy_composable_dragging::{DragSpace, DragSpec, Frame, Pointer, View, ViewNode};
 
 use crate::blueprint;
 use crate::common::HUD_LAYER;
 use crate::ground::BASE;
-use crate::state::{Cursor, Editor, Tool, snap};
+use crate::state::{Cursor, Editor, TRACK, Tool, snap};
 
 /// The id of the node that is the road.
 pub const ROAD: &str = "road";
-/// The id of the node that the handles of the curve hang from.
-pub const TRACK: &str = "track";
 /// The id of the node that is the terrain.
 pub const TERRAIN: &str = "terrain";
 /// The id of the node that shows the brush.
@@ -66,12 +63,10 @@ fn sculpt(editor: &Editor) -> DragSpec<Editor> {
         let mut grip: Option<Option<Grip>> = None;
         Box::new(move |pointer: Pointer| {
             let grip = grip.get_or_insert_with(|| {
-                let hit = editor.ground.hit(pointer.ray)?;
-                let line = DragSpace::axis(Vec3::new(hit.x, 0.0, hit.z), Dir3::Y);
-                let start = line.resolve(pointer.ray).map_or(hit.y, |point| point.y);
+                let (line, center, start) = editor.land_grip(pointer.ray)?;
                 Some(Grip {
                     line,
-                    center: hit.xz(),
+                    center,
                     start,
                 })
             });
@@ -104,20 +99,11 @@ fn sculpt(editor: &Editor) -> DragSpec<Editor> {
 /// The column that shows the brush: from the land up to how far the drag has raised it, or down
 /// to how far it has lowered it, as wide as the brush.
 fn cursor(editor: &Editor) -> Option<ViewNode<Editor>> {
-    let cursor = editor.cursor?;
-    let surface = editor.ground.surface(cursor.center);
-    let low = surface.min(surface + cursor.rise);
-    let high = surface
-        .max(surface + cursor.rise)
-        .max(low + cursor.radius * CURSOR_THIN);
+    let (center, scale) = editor.cursor_cylinder(CURSOR_THIN)?;
     Some(
         ViewNode::cylinder(CURSOR, 1.0, 1.0)
-            .at(Vec3::new(
-                cursor.center.x,
-                f32::midpoint(low, high),
-                cursor.center.y,
-            ))
-            .scaled(Vec3::new(cursor.radius, high - low, cursor.radius))
+            .at(center)
+            .scaled(scale)
             .with_color(CURSOR_COLOR)
             .pickable(false)
             .casts_shadow(false),
@@ -150,65 +136,9 @@ fn terrain(editor: &Editor) -> ViewNode<Editor> {
         )
 }
 
-/// The handles the chosen tool shows for the control points of the track.
-fn curve_handles(editor: &Editor) -> CurveHandles<Editor> {
-    let tool = editor.tool;
-    let points: Vec<Vec3> = (0..editor.design.control_points.len())
-        .map(|index| editor.handle_position(index))
-        .collect();
-    let lateral: Vec<Lateral> = editor
-        .frames()
-        .iter()
-        .map(|frame| Lateral {
-            right: frame.right,
-            half_width: frame.width / 2.0,
-        })
-        .collect();
-    let mut handles = CurveHandles::new(TRACK, Transform::IDENTITY, &points)
-        .closed(true)
-        .selected(editor.selected)
-        .with_radius(editor.handle_radius())
-        .move_point(
-            if tool == Tool::Move {
-                snap()
-            } else {
-                Snap::NONE
-            },
-            move |editor: &Editor, index, offset| match tool {
-                Tool::Move => editor.moved(index, offset),
-                Tool::Width | Tool::Hills => editor.with_selected(Some(index)),
-            },
-        );
-    if let Some(eye) = eye(editor) {
-        handles = handles.seen_from(eye);
-    }
-    if tool == Tool::Width {
-        handles = handles.width(&lateral, snap(), |editor: &Editor, index, change| {
-            editor.widened(index, change)
-        });
-    }
-    handles
-}
-
-/// Where the camera sees the selected control point from, or the middle of the track when
-/// nothing is selected. The handles that are seen edge-on or end-on from there are left out.
-fn eye(editor: &Editor) -> Option<Vec3> {
-    let at = editor
-        .selected
-        .filter(|index| *index < editor.design.control_points.len())
-        .map_or_else(|| editor.middle(), |index| editor.handle_position(index));
-    editor.screen.eye_for(at)
-}
-
-/// The points of the world that the handles of the chosen tool occupy around control point
-/// `index`: the gem and the width handle. The chip of the menu keeps clear of them.
-pub fn footprint(editor: &Editor, index: usize) -> Vec<Vec3> {
-    curve_handles(editor).footprint(index)
-}
-
 /// The road of the design: a strip swept along the curve through the control points.
 fn road(editor: &Editor) -> ViewNode<Editor> {
-    ViewNode::grad(ROAD, editor.design.road_shape())
+    ViewNode::grad(ROAD, editor.road_shape())
         .with_color(ROAD_COLOR)
         .pickable(false)
         .casts_shadow(false)
@@ -224,10 +154,8 @@ pub fn view(editor: &Editor) -> View<Editor> {
     }
     blueprint::push(&mut view, editor);
     view.push(anchor(TRACK, Vec3::ZERO));
-    curve_handles(editor).add_to(&mut view);
-    let theme = theme();
-    let layout = Layout::new(&editor.screen, theme);
-    push_menu(&mut view, editor, &layout, &theme);
+    editor.curve_handles().add_to(&mut view);
+    editor.push_menu(&mut view, theme());
     view
 }
 
@@ -444,7 +372,7 @@ mod tests {
 
     #[test]
     fn pressing_the_terrain_clears_the_selection_and_closes_the_menu() {
-        let editor = with_tool(Tool::Move, Some(2)).with_menu(Some(crate::menu::Ring::Root));
+        let editor = with_tool(Tool::Move, Some(2)).with_menu(Some(crate::state::Ring::Root));
         let cleared = drag(&editor, TERRAIN, |at| at);
         assert_eq!((cleared.selected, cleared.menu), (None, None));
     }

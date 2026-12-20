@@ -50,8 +50,9 @@ use bevy_composable_dragging::{Constraint, DragSpec, DraggablePlugin, View, View
 use bevy_gradmesh::{Shape, ShapeDetail, Style};
 
 mod common;
+use common::SceneCamera;
 use common::screenshot::AutoScreenshotPlugin;
-use common::script::ScriptedDragPlugin;
+use common::tour::{Point, Tour, TourPlugin, node, through_camera};
 
 /// The side length of every polygon (50 px in the original).
 const SIDE: f32 = 1.0;
@@ -500,10 +501,40 @@ fn spawn_tile_colliders(mut commands: Commands, tiles: Query<(Entity, &Name), Wi
     }
 }
 
+fn canvas_pt(pos: Vec2) -> Point {
+    through_camera::<SceneCamera>(move |_| Some(pos.extend(0.0)))
+}
+
+fn scripted_tour() -> Tour {
+    let hex_pos = Vec2::new(-1.0, -1.2);
+    let hex_edges = edges(&world_vertices(6, hex_pos, 0.0));
+    let square_target = hex_edges[5].mid() + Vec2::new(-0.3, 0.2);
+    let tri_target = hex_edges[2].mid() + Vec2::new(0.25, -0.2);
+    Tour::new()
+        .wait(0.25)
+        // 1. Pull a square out of the palette and snap it flush against the hexagon.
+        .drag(
+            node::<Board, SceneCamera>("palette-4"),
+            [canvas_pt(square_target)],
+        )
+        .wait(0.35)
+        // 2. Pull a triangle out of the palette and snap it flush against another edge.
+        .drag(
+            node::<Board, SceneCamera>("palette-3"),
+            [canvas_pt(tri_target)],
+        )
+        .wait(0.35)
+        // 3. Drag the placed square (shape-2) onto the trash bin to delete it.
+        .drag(
+            node::<Board, SceneCamera>("shape-2"),
+            [node::<Board, SceneCamera>(TRASH)],
+        )
+        .wait(0.45)
+}
+
 /// Run this example. Called by the WASM runner.
 pub fn run(app: &mut App) {
-    // A hexagon with a triangle and a square snapped to it, and a square waiting in the palette
-    // to be dragged against the other side.
+    // A hexagon with a triangle snapped to it, ready for the tour to snap new tiles and delete one.
     let hexagon = Tile {
         id: 0,
         sides: 6,
@@ -513,7 +544,7 @@ pub fn run(app: &mut App) {
     let triangle = compute_snaps(3, std::slice::from_ref(&hexagon), None)[0];
     let board = Board {
         tiles: vec![
-            hexagon.clone(),
+            hexagon,
             Tile {
                 id: 1,
                 sides: 3,
@@ -523,12 +554,11 @@ pub fn run(app: &mut App) {
         ],
         next_id: 2,
     };
-    let target = edges(&world_vertices(6, hexagon.pos, 0.0))[5].mid() + Vec2::new(-0.3, 0.2);
     app.add_plugins(common::default_plugins("tactile_tessellations"))
         .add_plugins(PhysicsPlugins::default())
         .add_plugins(DraggablePlugin::new(board, view))
         .add_systems(Startup, spawn_tile_colliders)
-        .add_plugins(ScriptedDragPlugin::straight(palette_position(4), target))
+        .add_plugins(TourPlugin::new(scripted_tour))
         .add_plugins(
             AutoScreenshotPlugin::new("screenshot_tactile_tessellations.gif")
                 .with_title("tactile_tessellations")

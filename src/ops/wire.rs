@@ -11,10 +11,8 @@ use std::hash::Hash;
 
 use bevy::math::{Vec2, Vec3};
 
-use crate::behavior::{DragContext, Frame};
+use crate::core::{DragContext, DragSpec, Frame, NodeId, ViewNode};
 use crate::owned::owned_fn;
-use crate::spec::DragSpec;
-use crate::view::{NodeId, ViewNode};
 
 /// Default magnetic snap radius (in world/HUD units) for [`wire_port`].
 const DEFAULT_WIRE_SNAP_RADIUS: f32 = 0.75;
@@ -247,41 +245,43 @@ where
         self
     }
 
+    fn resolve_valid_targets(&self, base_view: &crate::core::View<S>) -> Vec<(PortId, Vec3)> {
+        self.targets
+            .iter()
+            .filter(|target| {
+                self.compatible
+                    .as_ref()
+                    .is_none_or(|pred| pred.call(&self.source_kind, &target.kind))
+            })
+            .filter(|target| {
+                self.reject
+                    .as_ref()
+                    .is_none_or(|pred| !pred.call(&self.source_port, &target.port))
+            })
+            .filter_map(|target| {
+                let pos = target.position.or_else(|| {
+                    target
+                        .node_id
+                        .as_deref()
+                        .and_then(|id| base_view.world_position(id))
+                })?;
+                pos.is_finite().then(|| (target.port.clone(), pos))
+            })
+            .collect()
+    }
+
     /// Compiles this builder into a [`DragSpec<S>`].
     #[must_use]
     pub fn into_spec(self) -> DragSpec<S> {
         DragSpec::new(move |context: &DragContext<S>| {
             let context = context.clone();
-            let base_view = context.render(context.start_state());
+            let (start_state, base_view) = context.start_snapshot();
             let grab_offset = context.grab_offset();
             let from = self
                 .source_position
                 .or_else(|| base_view.world_position(context.dragged()))
                 .unwrap_or(Vec3::ZERO);
-
-            let valid_targets: Vec<(PortId, Vec3)> = self
-                .targets
-                .iter()
-                .filter(|target| {
-                    self.compatible
-                        .as_ref()
-                        .is_none_or(|pred| pred.call(&self.source_kind, &target.kind))
-                })
-                .filter(|target| {
-                    self.reject
-                        .as_ref()
-                        .is_none_or(|pred| !pred.call(&self.source_port, &target.port))
-                })
-                .filter_map(|target| {
-                    let pos = target.position.or_else(|| {
-                        target
-                            .node_id
-                            .as_deref()
-                            .and_then(|id| base_view.world_position(id))
-                    })?;
-                    pos.is_finite().then(|| (target.port.clone(), pos))
-                })
-                .collect();
+            let valid_targets = self.resolve_valid_targets(&base_view);
 
             let source_port = self.source_port.clone();
             let snap_radius = self.snap_radius;
@@ -293,23 +293,13 @@ where
             Box::new(move |pointer| {
                 let raw_tip = pointer.point + grab_offset;
                 let tip_point = if raw_tip.is_finite() { raw_tip } else { from };
-
-                // Find nearest valid target within `snap_radius`.
-                let mut best: Option<(usize, f32, Vec3)> = None;
-                for (index, (_, pos)) in valid_targets.iter().enumerate() {
-                    let dist = tip_point.distance(*pos);
-                    if dist <= snap_radius && best.is_none_or(|(_, best_dist, _)| dist < best_dist)
-                    {
-                        best = Some((index, dist, *pos));
-                    }
-                }
-
-                let (snapped_index, snapped_port, tip, gap) = match best {
-                    Some((idx, dist, pos)) => {
-                        (Some(idx), Some(valid_targets[idx].0.clone()), pos, dist)
-                    }
-                    None => (None, None, tip_point, 0.0),
-                };
+                let (snapped_index, snapped_port, tip, gap) =
+                    match nearest_wire_target(&valid_targets, tip_point, snap_radius) {
+                        Some((idx, dist, pos)) => {
+                            (Some(idx), Some(valid_targets[idx].0.clone()), pos, dist)
+                        }
+                        None => (None, None, tip_point, 0.0),
+                    };
 
                 let preview = WirePreview {
                     from,
@@ -317,27 +307,19 @@ where
                     snapped: snapped_port.clone(),
                     valid_targets: valid_targets.clone(),
                 };
-
                 let drop_state = match &snapped_port {
-                    Some(target) => on_connect.call(context.start_state(), &source_port, target),
+                    Some(target) => on_connect.call(&start_state, &source_port, target),
                     None => match &on_loose {
-                        Some(loose) => loose.call(context.start_state(), &source_port, tip),
-                        None => context.start_state().clone(),
+                        Some(loose) => loose.call(&start_state, &source_port, tip),
+                        None => start_state.clone(),
                     },
                 };
-
                 let mut view = match &preview_fn {
                     Some(make_preview) => {
-                        let preview_state = make_preview.call(context.start_state(), &preview);
-                        context.render(&preview_state)
+                        context.render(&make_preview.call(&start_state, &preview))
                     }
-                    None => {
-                        if snapped_port.is_some() {
-                            context.render(&drop_state)
-                        } else {
-                            base_view.clone()
-                        }
-                    }
+                    None if snapped_port.is_some() => context.render(&drop_state),
+                    None => base_view.clone(),
                 };
                 if let Some(make_overlay) = &overlay_fn {
                     for node in make_overlay.call(&preview) {
@@ -356,14 +338,33 @@ where
     }
 }
 
-impl<S, PortId, PortType> From<WirePort<S, PortId, PortType>> for DragSpec<S>
+fn nearest_wire_target<PortId>(
+    valid_targets: &[(PortId, Vec3)],
+    tip_point: Vec3,
+    snap_radius: f32,
+) -> Option<(usize, f32, Vec3)> {
+    let mut best: Option<(usize, f32, Vec3)> = None;
+    for (index, (_, pos)) in valid_targets.iter().enumerate() {
+        let dist = tip_point.distance(*pos);
+        if dist <= snap_radius && best.is_none_or(|(_, best_dist, _)| dist < best_dist) {
+            best = Some((index, dist, *pos));
+        }
+    }
+    best
+}
+
+#[expect(
+    clippy::from_over_into,
+    reason = "keeps dependency direction strictly downward from ops::wire to core::DragSpec"
+)]
+impl<S, PortId, PortType> Into<DragSpec<S>> for WirePort<S, PortId, PortType>
 where
     S: Clone + Send + Sync + 'static,
     PortId: Clone + PartialEq + Send + Sync + 'static,
     PortType: Clone + Send + Sync + 'static,
 {
-    fn from(wire: WirePort<S, PortId, PortType>) -> Self {
-        wire.into_spec()
+    fn into(self) -> DragSpec<S> {
+        self.into_spec()
     }
 }
 
@@ -372,9 +373,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::model::DragModel;
+    use crate::core::{View, ViewNode};
+    use crate::runtime::model::DragModel;
     use crate::space::DragSpace;
-    use crate::view::{View, ViewNode};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum PortKind {
