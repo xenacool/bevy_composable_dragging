@@ -493,7 +493,7 @@ struct Morph {
     resting_depth: f32,
     pop: f32,
     asleep: bool,
-    rebuild_ms: f32,
+    avg_vertices: usize,
 }
 
 /// Grows a cuboid resting on the ground into a larger, rounder one over `duration` seconds,
@@ -522,19 +522,18 @@ fn morph_on_plane(body: RigidBody, duration: f32, detail: ShapeDetail, swap: Swa
         resting_depth: 0.0,
         pop: 0.0,
         asleep: false,
-        rebuild_ms: 0.0,
+        avg_vertices: 0,
     };
     let steps = steps_in(duration, rig.step);
-    let mut spent = std::time::Duration::ZERO;
+    let mut total_vertices = 0_usize;
     for step in 1..=steps {
         let blend = from.lerp(&to, step as f32 / steps as f32);
         if blend != current {
             let Geometry::Grad(shape) = &blend else {
                 unreachable!("a blend of gradmesh shapes is a gradmesh shape")
             };
-            let begun = std::time::Instant::now();
             let mesh = shape.build();
-            spent += begun.elapsed();
+            total_vertices += mesh.count_vertices();
             match swap {
                 Swap::InPlace => assert!(lab.replace_mesh(entity, &mesh, ColliderKind::ConvexHull)),
                 Swap::Reinserted => assert!(lab.swap_mesh(entity, &mesh, ColliderKind::ConvexHull)),
@@ -551,7 +550,7 @@ fn morph_on_plane(body: RigidBody, duration: f32, detail: ShapeDetail, swap: Swa
     let end = lab.read(entity).expect("the body exists");
     morph.resting_depth = (-end.lowest).max(0.0);
     morph.asleep = end.asleep;
-    morph.rebuild_ms = spent.as_secs_f32() * 1000.0 / morph.swaps.max(1) as f32;
+    morph.avg_vertices = total_vertices / morph.swaps.max(1);
     morph
 }
 
@@ -570,7 +569,7 @@ fn a_morph_swaps_colliders_under_a_resting_body_when_the_body_is_inserted_again(
             "resting_depth",
             "pop_speed",
             "asleep",
-            "rebuild_ms",
+            "avg_vertices",
         ],
     );
     let cases = [
@@ -607,7 +606,7 @@ fn a_morph_swaps_colliders_under_a_resting_body_when_the_body_is_inserted_again(
                     format!("{:.3}", morph.resting_depth),
                     format!("{:.2}", morph.pop),
                     yes(morph.asleep),
-                    format!("{:.3}", morph.rebuild_ms),
+                    morph.avg_vertices.to_string(),
                 ]);
             }
         }

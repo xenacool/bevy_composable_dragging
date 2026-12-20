@@ -21,9 +21,11 @@ use bevy::light::CascadeShadowConfigBuilder;
 use bevy::prelude::*;
 use bevy_composable_dragging::gizmo::GIZMO_LAYER;
 use bevy_composable_dragging::hud::{HudPlugin, Layout, Screen, Theme};
-use bevy_composable_dragging::ops::across_plane;
+use bevy_composable_dragging::ops::{across_plane, custom, state};
 use bevy_composable_dragging::radial::{RadialHost, RadialMenuPlugin, petal_id, push_menu};
-use bevy_composable_dragging::{DragModel, DragSpace, DragSpec, DraggablePlugin, View, ViewNode};
+use bevy_composable_dragging::{
+    DragBehavior, DragModel, DragSpace, DragSpec, DraggablePlugin, Pointer, View, ViewNode,
+};
 use bevy_gradmesh::{Shape, ShapeDetail};
 
 #[path = "../common/mod.rs"]
@@ -39,7 +41,8 @@ use common::screenshot::AutoScreenshotPlugin;
 use common::tour::{Point, Tour, TourPlugin, through_camera};
 use common::{HUD_LAYER, HudCamera, SceneCamera, spawn_hud_camera};
 use kit::{Fabric, build_parts};
-use menu::{Item, Ring, Tool, ground_spec};
+use menu::{Item, Ring};
+use select::Tool;
 use select::{select_spec, wall_gizmo};
 use wall::Wall;
 
@@ -261,6 +264,45 @@ fn move_spec(id: u32) -> DragSpec<Castle> {
     })
 }
 
+/// The drag of the ground: it places the armed piece, or else deselects.
+fn ground_spec(castle: &Castle) -> DragSpec<Castle> {
+    if let Some(kind) = castle.armed {
+        place(castle, kind)
+    } else {
+        state(castle.with_selected(None))
+    }
+}
+
+/// Places a new piece of `kind`: it appears under the pointer and is then dragged like any
+/// other piece. Releasing drops it, selects it and disarms.
+///
+/// The engine gives a drag the pointer minus the offset at which the dragged node was grabbed, so
+/// a node keeps its distance from the pointer. A new piece has no such distance: it is created
+/// under the pointer and carried by the pointer itself.
+fn place(castle: &Castle, kind: PieceKind) -> DragSpec<Castle> {
+    let castle = castle.clone();
+    custom(move |context| {
+        let context = context.clone();
+        let castle = castle.clone();
+        let mut dragging: Option<DragBehavior<Castle>> = None;
+        Box::new(move |pointer: Pointer| {
+            let pointer = pointer.moved_to(pointer.point + context.grab_offset());
+            let behavior = dragging.get_or_insert_with(|| {
+                let (placed, id) =
+                    castle.created(kind, Vec2::new(pointer.point.x, pointer.point.z));
+                let context = context
+                    .clone()
+                    .with_dragged(piece_id(id))
+                    .with_start_state(placed.clone());
+                move_spec(id).compile(&context)
+            });
+            let mut frame = behavior(pointer);
+            frame.drop_state = frame.drop_state.disarmed();
+            frame
+        })
+    })
+}
+
 /// The drag of piece or wall `id`: pieces are carried, walls are selected.
 fn scene_spec(castle: &Castle, id: u32) -> DragSpec<Castle> {
     if castle.piece(id).is_some() {
@@ -314,26 +356,32 @@ fn push_wall(view: &mut View<Castle>, piece: &WallPiece, castle: &Castle) {
     }
 }
 
+impl Castle {
+    fn build_view(&self) -> View<Castle> {
+        let mut view = View::new();
+        view.push(
+            ViewNode::grad(
+                "ground",
+                Shape::cuboid(Vec3::new(GROUND.x, 0.2, GROUND.y), 0.05, ShapeDetail::Low),
+            )
+            .at(Vec3::new(0.0, -0.1, 0.0))
+            .with_style(Fabric::Ground.style())
+            .draggable_by_in(ground_space(), ground_spec),
+        );
+        for piece in &self.walls {
+            push_wall(&mut view, piece, self);
+        }
+        for placed in &self.placed {
+            push_piece(&mut view, placed, self);
+        }
+        let layout = Layout::new(&self.screen, theme());
+        push_menu(&mut view, self, &layout, &theme());
+        view
+    }
+}
+
 fn view(castle: &Castle) -> View<Castle> {
-    let mut view = View::new();
-    view.push(
-        ViewNode::grad(
-            "ground",
-            Shape::cuboid(Vec3::new(GROUND.x, 0.2, GROUND.y), 0.05, ShapeDetail::Low),
-        )
-        .at(Vec3::new(0.0, -0.1, 0.0))
-        .with_style(Fabric::Ground.style())
-        .draggable_by_in(ground_space(), ground_spec),
-    );
-    for piece in &castle.walls {
-        push_wall(&mut view, piece, castle);
-    }
-    for placed in &castle.placed {
-        push_piece(&mut view, placed, castle);
-    }
-    let layout = Layout::new(&castle.screen, theme());
-    push_menu(&mut view, castle, &layout, &theme());
-    view
+    castle.build_view()
 }
 
 /// The look of the HUD: the library theme, drawn on the layer of the HUD camera.

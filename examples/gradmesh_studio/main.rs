@@ -555,9 +555,11 @@ fn push_slider(
     );
 }
 
-fn studio_view(state: &Studio) -> View<Studio> {
-    let mut view = View::new();
-    let (_, pos_col, rim_col) = state.palette.colors();
+impl Studio {
+    fn build_view(&self) -> View<Studio> {
+        let state = self;
+        let mut view = View::new();
+        let (_, pos_col, rim_col) = state.palette.colors();
 
     // Subtle studio floor slab beneath the pedestal.
     view.push(
@@ -710,12 +712,13 @@ fn studio_view(state: &Studio) -> View<Studio> {
             .draggable(move || button(reset_target.clone(), 0.25)),
     );
 
-    // Radial menu HUD in the bottom-left corner.
-    let theme = Theme::default();
-    let layout = Layout::new(state.screen(), theme);
-    push_menu(&mut view, state, &layout, &theme);
+        // Radial menu HUD in the bottom-left corner.
+        let theme = Theme::default();
+        let layout = Layout::new(state.screen(), theme);
+        push_menu(&mut view, state, &layout, &theme);
 
-    view
+        view
+    }
 }
 
 fn studio_labels(state: &Studio, _view: &View<Studio>) -> Vec<Label> {
@@ -792,7 +795,7 @@ pub fn run(app: &mut App) {
     app.add_plugins(common::default_plugins("gradmesh_studio"))
         .insert_resource(ClearColor(Color::srgb(0.07, 0.08, 0.12)))
         .add_plugins(
-            DraggablePlugin::new(Studio::initial(), studio_view)
+            DraggablePlugin::new(Studio::initial(), Studio::build_view)
                 .with_transition_duration(theme.tween_seconds),
         )
         .add_plugins(HudPlugin::<Studio>::new(HUD_HEIGHT))
@@ -846,7 +849,7 @@ mod tests {
 
     #[test]
     fn studio_view_contains_hero_sliders_and_reset() {
-        let view = studio_view(&Studio::initial());
+        let view = Studio::initial().build_view();
         for id in [
             "hero-sculpture",
             "turntable-ring",

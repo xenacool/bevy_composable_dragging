@@ -12,8 +12,8 @@
 use bevy::prelude::*;
 use bevy_composable_dragging::{View, ViewNode};
 
+use crate::ground::BASE as GROUND_HEIGHT;
 use crate::state::Editor;
-use crate::view::GROUND_HEIGHT;
 
 /// How many lines of the grid cross the space at most along each axis.
 const GRID_LINES: f32 = 40.0;
@@ -119,8 +119,7 @@ fn stilt(id: String, top: Vec3, width: f32, color: Color) -> ViewNode<Editor> {
 
 fn push_stilts(view: &mut View<Editor>, editor: &Editor) {
     let radius = editor.handle_radius();
-    for (index, point) in editor.design.control_points.iter().enumerate() {
-        let point = point.position;
+    for (index, point) in editor.control_positions().into_iter().enumerate() {
         view.push(stilt(
             format!("plan/stilt-{index}"),
             point,

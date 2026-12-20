@@ -11,9 +11,26 @@ use bevy_composable_dragging::DragSpec;
 use bevy_composable_dragging::gizmo::{Gizmo, GizmoReveal};
 use bevy_composable_dragging::ops::{Snap, state};
 
-use crate::menu::Tool;
 use crate::wall::Wall;
 use crate::{Castle, piece_id};
+
+/// What a press on a wall does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tool {
+    /// Pressing selects.
+    Select,
+    /// The handles of the gizmo scale the selected wall.
+    Scale,
+}
+
+impl Tool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Select => "Select",
+            Self::Scale => "Scale",
+        }
+    }
+}
 
 /// How much bigger than the height of a wall its gizmo is.
 const GIZMO_PER_HEIGHT: f32 = 2.5;
