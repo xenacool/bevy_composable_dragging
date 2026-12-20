@@ -11,10 +11,8 @@ use std::hash::Hash;
 
 use bevy::math::{Vec2, Vec3};
 
-use crate::behavior::{DragContext, Frame};
+use crate::core::{DragContext, DragSpec, Frame, NodeId, ViewNode};
 use crate::owned::owned_fn;
-use crate::spec::DragSpec;
-use crate::view::{NodeId, ViewNode};
 
 /// Default magnetic snap radius (in world/HUD units) for [`wire_port`].
 const DEFAULT_WIRE_SNAP_RADIUS: f32 = 0.75;
@@ -252,7 +250,7 @@ where
     pub fn into_spec(self) -> DragSpec<S> {
         DragSpec::new(move |context: &DragContext<S>| {
             let context = context.clone();
-            let base_view = context.render(context.start_state());
+            let (start_state, base_view) = context.start_snapshot();
             let grab_offset = context.grab_offset();
             let from = self
                 .source_position
@@ -319,16 +317,16 @@ where
                 };
 
                 let drop_state = match &snapped_port {
-                    Some(target) => on_connect.call(context.start_state(), &source_port, target),
+                    Some(target) => on_connect.call(&start_state, &source_port, target),
                     None => match &on_loose {
-                        Some(loose) => loose.call(context.start_state(), &source_port, tip),
-                        None => context.start_state().clone(),
+                        Some(loose) => loose.call(&start_state, &source_port, tip),
+                        None => start_state.clone(),
                     },
                 };
 
                 let mut view = match &preview_fn {
                     Some(make_preview) => {
-                        let preview_state = make_preview.call(context.start_state(), &preview);
+                        let preview_state = make_preview.call(&start_state, &preview);
                         context.render(&preview_state)
                     }
                     None => {
@@ -356,14 +354,18 @@ where
     }
 }
 
-impl<S, PortId, PortType> From<WirePort<S, PortId, PortType>> for DragSpec<S>
+#[expect(
+    clippy::from_over_into,
+    reason = "keeps dependency direction strictly downward from ops::wire to core::DragSpec"
+)]
+impl<S, PortId, PortType> Into<DragSpec<S>> for WirePort<S, PortId, PortType>
 where
     S: Clone + Send + Sync + 'static,
     PortId: Clone + PartialEq + Send + Sync + 'static,
     PortType: Clone + Send + Sync + 'static,
 {
-    fn from(wire: WirePort<S, PortId, PortType>) -> Self {
-        wire.into_spec()
+    fn into(self) -> DragSpec<S> {
+        self.into_spec()
     }
 }
 
@@ -372,9 +374,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::core::{View, ViewNode};
     use crate::model::DragModel;
     use crate::space::DragSpace;
-    use crate::view::{View, ViewNode};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum PortKind {

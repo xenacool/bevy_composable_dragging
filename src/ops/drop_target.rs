@@ -1,8 +1,8 @@
 //! The `drop_target` operator.
 
-use crate::behavior::Frame;
-use crate::spec::DragSpec;
-use crate::view::NodeId;
+use crate::core::Frame;
+use crate::core::DragSpec;
+use crate::core::NodeId;
 
 /// Drops into `state` when the pointer is over the node `target`, for example a trash bin.
 ///
@@ -88,8 +88,8 @@ mod tests {
 
     #[test]
     fn the_bounds_can_be_measured_in_another_state() {
-        use crate::behavior::DragContext;
-        use crate::view::{View, ViewNode};
+        use crate::core::DragContext;
+        use crate::core::{View, ViewNode};
         // The bin sits at x = 100 in slot 0 and has moved to x = 200 in slot 2.
         let view = |slot: &Slot| {
             let x = if slot.0 == 2 { 200.0 } else { 100.0 };

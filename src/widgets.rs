@@ -23,7 +23,7 @@ use crate::hud::{DEFAULT_LAYER, PETAL_DEPTH, Theme};
 use crate::ops::{Lens, Snap, across_plane, along_axis, button};
 use crate::sdf::{PADDING, SdfShape};
 use crate::space::DragSpace;
-use crate::view::{View, ViewNode};
+use crate::core::{View, ViewNode};
 
 /// Axis orientation for [`Slider`] and [`RangeSlider`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

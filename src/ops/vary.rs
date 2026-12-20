@@ -1,11 +1,11 @@
 //! The `vary` operator.
 
-use crate::behavior::Frame;
+use crate::core::Frame;
 use crate::constraint::Constraint;
 use crate::owned::owned_fn;
 use crate::param::Param;
 use crate::solver::{Evaluation, minimize};
-use crate::spec::DragSpec;
+use crate::core::DragSpec;
 
 owned_fn! {
     /// Reads a number a pin holds fixed.
@@ -211,10 +211,10 @@ mod tests {
     use bevy::math::Vec2;
 
     use super::*;
-    use crate::behavior::DragContext;
+    use crate::core::DragContext;
     use crate::constraint::{in_order, in_range};
     use crate::param;
-    use crate::view::{View, ViewNode};
+    use crate::core::{View, ViewNode};
 
     #[derive(Clone)]
     struct Slider {

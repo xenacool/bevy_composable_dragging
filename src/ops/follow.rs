@@ -1,8 +1,8 @@
 //! The `switch_to_state_and_follow` operator.
 
-use crate::behavior::{DragContext, Frame};
-use crate::spec::DragSpec;
-use crate::view::NodeId;
+use crate::core::{DragContext, Frame};
+use crate::core::DragSpec;
+use crate::core::NodeId;
 
 /// Switches to `state` right away and continues the drag with the node `dragged` of that state,
 /// using the drag spec attached to that node. This is how dragging out of a toolbar creates a
@@ -56,7 +56,7 @@ mod tests {
     use super::*;
     use crate::ops::{state, vary};
     use crate::param;
-    use crate::view::{View, ViewNode};
+    use crate::core::{View, ViewNode};
     #[derive(Clone)]
     struct Scene {
         present: bool,

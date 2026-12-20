@@ -1,9 +1,9 @@
 //! The `substate` operator.
 
-use crate::behavior::{Chaining, DragContext, Frame, ViewFn};
+use crate::core::{Chaining, DragContext, Frame, ViewFn};
 use crate::owned::owned_fn;
-use crate::spec::DragSpec;
-use crate::view::NodeId;
+use crate::core::DragSpec;
+use crate::core::NodeId;
 
 owned_fn! {
     /// Reads the part of a state that a [`Lens`] focuses on.
@@ -148,7 +148,7 @@ mod tests {
 
     use super::*;
     use crate::ops::{closest_states, state};
-    use crate::view::{View, ViewNode};
+    use crate::core::{View, ViewNode};
 
     /// The dragged item sits at `left`; a twin sits at `right`.
     #[derive(Clone, Debug, PartialEq)]
@@ -288,7 +288,7 @@ mod tests {
     /// on the XZ ground plane would move in the wrong direction.
     #[test]
     fn substate_propagates_drag_space() {
-        use crate::behavior::DragContext;
+        use crate::core::DragContext;
         use crate::ops::VaryOptions;
         use crate::ops::vary_func;
         use crate::space::{DragSpace, Pointer};

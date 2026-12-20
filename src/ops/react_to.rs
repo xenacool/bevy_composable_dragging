@@ -1,6 +1,6 @@
 //! The `react_to` operator.
 
-use crate::spec::DragSpec;
+use crate::core::DragSpec;
 
 /// Calls `getter` on every frame and compiles the spec that `build` returns for its value. The
 /// spec is compiled again, with its memory reset, whenever the value changes.

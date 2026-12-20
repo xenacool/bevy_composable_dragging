@@ -8,66 +8,29 @@ use bevy::picking::{PickingPlugin, PickingSystems};
 use bevy::prelude::*;
 use bevy::scene::ScenePlugin;
 
-use crate::behavior::ViewFn;
+use crate::core::{View, ViewFn};
 #[cfg(feature = "gradmesh")]
 use crate::geometry::RenderConfig;
 use crate::input::{
-    DragInputState, DragPlane, TouchConfig, clear_frame_capture, deactivate_if_inactive,
-    drive_click_lock, finish_pointer_input, on_click, on_drag, on_drag_end, on_drag_start,
-    on_press,
+    DragInputState, DragPlane, DraggableActive, TouchConfig, clear_frame_capture,
+    deactivate_if_inactive, drive_click_lock, finish_pointer_input, is_plugin_active,
+    is_plugin_inactive, on_click, on_drag, on_drag_end, on_drag_start, on_press,
 };
-use crate::model::DragModel;
+use crate::model::{DragModel, DragModelConfig};
 use crate::render::{NodeEntities, sync_nodes};
 use crate::rendering::Rendering;
 use crate::shapes::{MaterialCache, ShapeMeshes};
-use crate::transition::advance_transitions;
-use crate::view::View;
 
-/// Controls whether a [`DraggablePlugin<S>`]'s picking observers and update systems are active.
-///
-/// Insert or mutate this resource (`active.set_active(false)`) to pause one draggable interface
-/// while another mode or screen is active without depending on `bevy_state`. Deactivating mid-drag
-/// cleanly cancels any pending press or active drag session.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DraggableActive<S: 'static> {
-    active: bool,
-    marker: PhantomData<fn() -> S>,
-}
-
-impl<S: 'static> Default for DraggableActive<S> {
-    fn default() -> Self {
-        Self::new(true)
+/// Advances the running transition of the model, if any.
+fn advance_transitions<S: Clone + Send + Sync + 'static>(
+    time: Option<Res<Time>>,
+    mut model: ResMut<DragModel<S>>,
+) {
+    if let Some(time) = time
+        && model.is_transitioning()
+    {
+        model.advance_transition(time.delta_secs());
     }
-}
-
-impl<S: 'static> DraggableActive<S> {
-    /// Creates an activation resource with the given initial state.
-    #[must_use]
-    pub fn new(active: bool) -> Self {
-        Self {
-            active,
-            marker: PhantomData,
-        }
-    }
-
-    /// Whether [`DraggablePlugin<S>`] is currently active.
-    #[must_use]
-    pub fn is_active(&self) -> bool {
-        self.active
-    }
-
-    /// Enables or pauses [`DraggablePlugin<S>`].
-    pub fn set_active(&mut self, active: bool) {
-        self.active = active;
-    }
-}
-
-pub(crate) fn is_plugin_active<S: 'static>(active: Option<Res<DraggableActive<S>>>) -> bool {
-    active.is_none_or(|a| a.is_active())
-}
-
-pub(crate) fn is_plugin_inactive<S: 'static>(active: Option<Res<DraggableActive<S>>>) -> bool {
-    active.is_some_and(|a| !a.is_active())
 }
 
 /// Makes the interface described by a view function over the state `S` draggable.
@@ -218,14 +181,15 @@ impl<S: Clone + Send + Sync + 'static> Plugin for DraggablePlugin<S> {
             app.add_plugins(bevy_gradmesh::GradMeshPlugin);
             crate::app_support::ensure_asset::<bevy::sprite_render::ColorMaterial>(app);
         }
-        let mut model = DragModel::from_view_fn(self.initial.clone(), self.view_fn.clone());
-        model.set_click_lock(self.click_lock);
-        if let Some(seconds) = self.transition_duration {
-            model.set_transition_duration(seconds);
-        }
-        if let Some(max) = self.max_chains {
-            model.set_max_chains(max);
-        }
+        let model = DragModel::from_view_fn_with_config(
+            self.initial.clone(),
+            self.view_fn.clone(),
+            DragModelConfig {
+                click_lock: self.click_lock,
+                transition_duration: self.transition_duration,
+                max_chains: self.max_chains,
+            },
+        );
         #[cfg(feature = "gradmesh")]
         if let Some(config) = self.render_config {
             app.insert_resource(config);

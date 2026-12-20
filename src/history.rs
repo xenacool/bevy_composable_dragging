@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use bevy::prelude::{App, Plugin, PostUpdate, Res, ResMut, Resource, Time};
 
+use crate::core::NodeId;
 use crate::model::{DragLifecycleEvent, DragModel};
-use crate::view::NodeId;
 
 /// The default maximum number of undo steps retained by [`DragHistory`].
 pub const DEFAULT_MAX_HISTORY_DEPTH: usize = 128;
@@ -56,11 +56,15 @@ impl<S: Send + Sync + 'static> DragHistory<S> {
     /// Creates an empty history with room for at most `max_depth` undo entries.
     #[must_use]
     pub fn new(max_depth: usize) -> Self {
+        Self::from_config(max_depth, None)
+    }
+
+    pub(crate) fn from_config(max_depth: usize, coalesce_window: Option<Duration>) -> Self {
         Self {
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             max_depth,
-            coalesce_window: None,
+            coalesce_window,
             last_clock_secs: None,
         }
     }
@@ -164,18 +168,14 @@ impl<S: Clone + PartialEq + Send + Sync + 'static> DragHistory<S> {
     /// transition.
     pub fn record_events(&mut self, model: &mut DragModel<S>) {
         let now = self.last_clock_secs;
-        for event in model.drain_events() {
-            self.record_event_internal(&event, now);
-        }
+        model.for_each_event(|event| self.record_event_internal(event, now));
     }
 
     /// Drains queued [`DragLifecycleEvent`]s from `model` at timestamp `now_secs` and records
     /// every committed non-noop transition.
     pub fn record_events_at(&mut self, model: &mut DragModel<S>, now_secs: f64) {
         self.last_clock_secs = Some(now_secs);
-        for event in model.drain_events() {
-            self.record_event_internal(&event, Some(now_secs));
-        }
+        model.for_each_event(|event| self.record_event_internal(event, Some(now_secs)));
     }
 
     /// Applies a non-drag state mutation to `model` and records it as an undoable checkpoint
@@ -187,10 +187,7 @@ impl<S: Clone + PartialEq + Send + Sync + 'static> DragHistory<S> {
     pub fn checkpoint(&mut self, model: &mut DragModel<S>, next: S) {
         self.record_events(model);
         let before = model.state().clone();
-        model.set_state(next.clone());
-        // Discard any `Cancelled` event produced by `set_state` above so callers don't observe
-        // stale history noise, while keeping non-noop semantics exact.
-        let _ = model.drain_events();
+        model.replace_state_silently(next.clone());
         self.record_transition(before, next);
     }
 
@@ -226,8 +223,7 @@ impl<S: Clone + PartialEq + Send + Sync + 'static> DragHistory<S> {
         let Some(entry) = self.undo_stack.pop_back() else {
             return false;
         };
-        model.set_state(entry.before.clone());
-        let _ = model.drain_events();
+        model.replace_state_silently(entry.before.clone());
         self.redo_stack.push(entry);
         true
     }
@@ -242,8 +238,7 @@ impl<S: Clone + PartialEq + Send + Sync + 'static> DragHistory<S> {
         let Some(entry) = self.redo_stack.pop() else {
             return false;
         };
-        model.set_state(entry.after.clone());
-        let _ = model.drain_events();
+        model.replace_state_silently(entry.after.clone());
         if self.max_depth > 0 {
             self.undo_stack.push_back(entry);
             self.enforce_depth();
@@ -358,9 +353,10 @@ impl<S: Clone + PartialEq + Send + Sync + 'static> Plugin for DragHistoryPlugin<
         }
         app.insert_resource(DragHistoryPluginRegistered::<S>(PhantomData));
         if !app.world().contains_resource::<DragHistory<S>>() {
-            let mut history = DragHistory::<S>::new(self.max_depth);
-            history.set_coalesce_window(self.coalesce_window);
-            app.insert_resource(history);
+            app.insert_resource(DragHistory::<S>::from_config(
+                self.max_depth,
+                self.coalesce_window,
+            ));
         }
         app.add_systems(PostUpdate, record_drag_history::<S>);
     }
@@ -393,7 +389,7 @@ mod tests {
     use super::*;
     use crate::ops;
     use crate::space::DragSpace;
-    use crate::view::{View, ViewNode};
+    use crate::core::{View, ViewNode};
 
     #[allow(
         clippy::cast_possible_truncation,

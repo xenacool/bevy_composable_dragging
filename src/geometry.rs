@@ -3,11 +3,12 @@
 #[cfg(feature = "pbr")]
 use std::hash::{Hash, Hasher};
 
-use bevy::math::Vec3;
+use bevy::math::{Mat4, Vec3};
 #[cfg(feature = "pbr")]
 use bevy::mesh::VertexAttributeValues;
 #[cfg(feature = "pbr")]
 use bevy::prelude::{Assets, Handle, Mesh};
+use bevy::prelude::{Ray3d, Transform};
 #[cfg(feature = "gradmesh")]
 use bevy_gradmesh::Shape;
 
@@ -408,6 +409,101 @@ impl std::hash::Hash for Geometry {
             Self::Mesh(mesh) => mesh.handle.id().hash(state),
         }
     }
+}
+
+/// Squared perpendicular distance from `point` to the forward half-line of `ray`.
+pub(crate) fn ray_point_distance_sq(ray: Ray3d, point: Vec3) -> f32 {
+    let offset = point - ray.origin;
+    let along = offset.dot(*ray.direction).max(0.0);
+    let closest = ray.origin + *ray.direction * along;
+    point.distance_squared(closest)
+}
+
+/// The distance along `ray` at which it first enters the oriented `bounds` of a node with the
+/// given world transform (zero when it starts inside), inflated by `world_slop` world units.
+pub(crate) fn intersect(
+    ray: Ray3d,
+    world: &Transform,
+    geometry: &Geometry,
+    world_slop: f32,
+) -> Option<f32> {
+    let bounds = geometry.bounds();
+    let affine = world.compute_affine();
+    if affine.matrix3.determinant().abs() < f32::EPSILON {
+        return None;
+    }
+    // The ray in the local space of the node. The direction is not renormalized, so distances
+    // along the local ray are distances along the world ray.
+    let inverse = affine.inverse();
+    let origin = inverse.transform_point3(ray.origin) - bounds.center;
+    let direction = inverse.transform_vector3(*ray.direction);
+    let local_slop = if world_slop > 0.0 {
+        let sx = affine.matrix3.x_axis.length().max(f32::EPSILON);
+        let sy = affine.matrix3.y_axis.length().max(f32::EPSILON);
+        let sz = affine.matrix3.z_axis.length().max(f32::EPSILON);
+        Vec3::new(world_slop / sx, world_slop / sy, world_slop / sz)
+    } else {
+        Vec3::ZERO
+    };
+    let half = bounds.half_extents + local_slop;
+    if bounds.round {
+        let (o, d) = (origin / half, direction / half);
+        let a = d.length_squared();
+        let b = o.dot(d);
+        let discriminant = b * b - a * (o.length_squared() - 1.0);
+        if discriminant < 0.0 || a <= f32::EPSILON {
+            return None;
+        }
+        let root = discriminant.sqrt();
+        let (near, far) = ((-b - root) / a, (-b + root) / a);
+        return if near >= 0.0 {
+            Some(near)
+        } else if far >= 0.0 {
+            Some(0.0)
+        } else {
+            None
+        };
+    }
+    let mut enter = f32::NEG_INFINITY;
+    let mut leave = f32::INFINITY;
+    for axis in 0..3 {
+        let (o, d, h) = (origin[axis], direction[axis], half[axis]);
+        if d.abs() < f32::EPSILON {
+            if o.abs() > h {
+                return None;
+            }
+            continue;
+        }
+        let (t1, t2) = ((-h - o) / d, (h - o) / d);
+        enter = enter.max(t1.min(t2));
+        leave = leave.min(t1.max(t2));
+    }
+    let distance = (enter <= leave && leave >= 0.0).then_some(enter.max(0.0))?;
+    #[cfg(feature = "gradmesh")]
+    if world_slop <= 0.0 && geometry.is_outline_picked() {
+        // A drawn shape is only hit where it is drawn, as a press on a shape of an SVG is: the
+        // ray is met with the plane of the shape, and the point must be on the shape.
+        let local = origin + bounds.center;
+        if direction.z.abs() < f32::EPSILON {
+            return None;
+        }
+        let at = -local.z / direction.z;
+        let point = local + direction * at;
+        return (at >= 0.0 && geometry.outline_contains(point.truncate())).then_some(at);
+    }
+    Some(distance)
+}
+
+/// Expresses `world` relative to `parent_world`.
+pub(crate) fn to_local(world: Transform, parent_world: Option<Transform>) -> Transform {
+    let Some(parent_world) = parent_world else {
+        return world;
+    };
+    let parent = parent_world.compute_affine();
+    if parent.matrix3.determinant().abs() < f32::EPSILON {
+        return world;
+    }
+    Transform::from_matrix(Mat4::from(parent.inverse()) * world.to_matrix())
 }
 
 #[cfg(test)]

@@ -4,33 +4,23 @@
 //! [`with_floating`](crate::DragSpec::with_floating) are methods on the spec.
 
 mod between;
-mod branch;
 mod button;
-mod chaining;
-mod change;
 mod closest;
 mod drop_target;
-mod during;
-mod floating;
 mod follow;
-mod init_context;
-mod modifier;
-mod on_drop;
-mod overlay;
 mod react_to;
 mod selection;
-mod snap;
 mod state;
 mod stroke;
 mod substate;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 mod value;
 mod vary;
 mod weights;
-mod when_far;
 mod wire;
 
+pub use crate::core::{FloatingOptions, OverlayOptions, SnapOptions};
 pub use between::{BetweenOptions, DropRule, Interpolation, between, between_with};
 pub use button::button;
 pub use closest::{
@@ -38,18 +28,14 @@ pub use closest::{
     closest_with_stickiness,
 };
 pub use drop_target::{drop_target, drop_target_with_bounds};
-pub use floating::FloatingOptions;
 pub use follow::{switch_to_state_and_follow, switch_to_state_and_follow_with};
-pub use init_context::custom;
-pub use overlay::OverlayOptions;
 pub use react_to::react_to;
 pub use selection::{
     MarqueeMode, MarqueeOptions, MarqueeRect, MarqueeSelect, Selection, centroid, group_rotate,
     group_scale, group_translate, group_translate_axis, marquee_select, marquee_select_with,
     selection_centroid, toggle_or_drag,
 };
-pub use snap::SnapOptions;
-pub use state::state;
+pub use state::{custom, state};
 pub use stroke::{
     StrokeOptions, paint_polyline, paint_polyline_with, paint_stroke, paint_stroke_with,
 };

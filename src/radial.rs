@@ -678,13 +678,12 @@ type LabelQuery<'w, 's> = Query<
 
 /// Keeps one `Text2d` on the HUD layer for every label of the menu, following the petals as they
 /// bloom, and removes the labels of petals that are gone.
-fn sync_menu_labels<S: RadialHost>(
+fn sync_menu_labels(
     layer: usize,
     mut commands: Commands,
-    model: &DragModel<S>,
+    wanted: &[Label],
     mut existing: LabelQuery,
 ) {
-    let wanted = labels(model.state(), model.view());
     let mut seen = HashSet::new();
     for (entity, key, mut text, mut transform, mut visibility) in &mut existing {
         let Some(label) = wanted.iter().find(|label| label.key == key.0) else {
@@ -770,7 +769,8 @@ impl<S: RadialHost> Plugin for RadialMenuPlugin<S> {
                 let Some(model) = model else {
                     return;
                 };
-                sync_menu_labels(layer, commands, &model, existing);
+                let wanted = labels(model.state(), model.view());
+                sync_menu_labels(layer, commands, &wanted, existing);
             },
         );
     }

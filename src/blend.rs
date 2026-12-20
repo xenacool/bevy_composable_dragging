@@ -1,4 +1,4 @@
-//! Blending of node properties, and what happens to nodes that only exist in one of two views.
+//! Blending of node properties.
 //!
 //! Every animatable property of a [`ViewNode`](crate::ViewNode) implements [`Blend`], and
 //! [`lerp_views`](crate::lerp_views) is the only place that knows the layout of a node, like
@@ -10,7 +10,6 @@ use bevy::math::{Quat, Vec2, Vec3};
 use bevy::prelude::{Color, Transform};
 
 use crate::geometry::Geometry;
-use crate::view::NodeId;
 
 /// A value that can be blended with another value of the same type.
 pub trait Blend: Sized {
@@ -111,24 +110,6 @@ impl<T: Blend + Clone> Blend for Option<T> {
     }
 }
 
-/// What a node does when it exists in only one of the two views that are blended.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Presence {
-    /// Fades in or out by scaling its opacity, and is dropped once it is invisible. This is what
-    /// Dragology does with elements that exist in one state only.
-    #[default]
-    Fade,
-    /// Switches at the midpoint of the blend.
-    Pop,
-    /// Grows from (or shrinks into) the node with the given id: scale zero and opacity zero at
-    /// that node's transform, as `dragologyEmergeFrom` does.
-    Emerge {
-        /// The node the node emerges from.
-        from: NodeId,
-    },
-}
-
 #[cfg(test)]
 mod tests {
     use std::f32::consts::{FRAC_PI_2, PI};
@@ -207,10 +188,5 @@ mod tests {
             Geometry::Rectangle.blend(&Geometry::Circle, 0.25),
             Geometry::Rectangle
         );
-    }
-
-    #[test]
-    fn the_default_presence_fades() {
-        assert_eq!(Presence::default(), Presence::Fade);
     }
 }

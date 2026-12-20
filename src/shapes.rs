@@ -10,11 +10,11 @@ use bevy::color::LinearRgba;
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 
+use crate::core::ViewNode;
 use crate::geometry::Geometry;
 #[cfg(feature = "gradmesh")]
 use crate::geometry::RenderConfig;
-use crate::rendering::Rendering;
-use crate::view::{NodeMaterial, ViewNode};
+use crate::rendering::{NodeMaterial, Rendering};
 
 #[cfg(feature = "gradmesh")]
 use bevy::sprite_render::{AlphaMode2d, ColorMaterial, MeshMaterial2d};
@@ -307,7 +307,7 @@ fn flat_material(color: LinearRgba) -> StandardMaterial {
 /// The gradient of nodes without a style of their own: their color on top and a darker shade
 /// below. Blending their colors therefore blends their gradients too.
 #[cfg(feature = "gradmesh")]
-pub(crate) fn gradient_style(color: LinearRgba, shade: f32) -> Style {
+fn gradient_style(color: LinearRgba, shade: f32) -> Style {
     Style::shaded(Color::from(color), shade)
 }
 

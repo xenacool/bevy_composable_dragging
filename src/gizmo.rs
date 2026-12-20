@@ -18,12 +18,12 @@ use bevy::math::{Dir3, Quat, Vec3};
 use bevy::prelude::{Color, Transform};
 use bevy_gradmesh::Style;
 
-use crate::behavior::{DragContext, Frame};
+use crate::core::{DragContext, Frame};
 use crate::ops::{Snap, across_plane, along_axis, around_axis};
 use crate::owned::owned_fn;
 use crate::space::DragSpace;
-use crate::spec::DragSpec;
-use crate::view::{NodeId, View, ViewNode};
+use crate::core::DragSpec;
+use crate::core::{NodeId, View, ViewNode};
 
 /// The length of the shaft of a translate arrow, and the distance a scale handle travels to
 /// double the scale.
@@ -49,9 +49,9 @@ pub const EDGE_ON: f32 = 0.2;
 /// length, so [`Gizmo::seen_from`] leaves it out.
 pub const END_ON: f32 = 0.95;
 
-/// Re-exported from [`crate::view::GIZMO_LAYER`] so that code importing from this module
+/// Re-exported from [`crate::core::GIZMO_LAYER`] so that code importing from this module
 /// continues to work.
-pub use crate::view::GIZMO_LAYER;
+pub use crate::core::GIZMO_LAYER;
 
 /// One of the three axes of the target.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

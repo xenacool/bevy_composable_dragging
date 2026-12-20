@@ -5,10 +5,9 @@ use bevy::ecs::resource::Resource;
 use bevy::math::{Dir3, Vec3};
 use bevy::prelude::Ray3d;
 
-use crate::behavior::{DragBehavior, DragContext, Frame, ViewFn};
+use crate::core::{DragBehavior, DragContext, Frame, NodeId, View, ViewFn};
 use crate::space::{DragSpace, Pointer};
-use crate::transition::{DEFAULT_DURATION, Transition};
-use crate::view::{NodeId, View};
+use crate::transition::{DEFAULT_DURATION, Transition, pinned};
 
 /// The default maximum number of chains per drag.
 const DEFAULT_MAX_CHAINS: usize = 16;
@@ -131,6 +130,14 @@ pub struct DragModel<S: Send + Sync + 'static> {
     events: Vec<DragLifecycleEvent<S>>,
 }
 
+/// Construction options passed from `DraggablePlugin` to [`DragModel`].
+#[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+pub(crate) struct DragModelConfig {
+    pub(crate) click_lock: bool,
+    pub(crate) transition_duration: Option<f32>,
+    pub(crate) max_chains: Option<usize>,
+}
+
 impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     /// Creates a model that shows `state` rendered with `view_fn`.
     pub fn new(state: S, view_fn: impl Fn(&S) -> View<S> + Clone + Send + Sync + 'static) -> Self {
@@ -138,6 +145,22 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     }
 
     pub(crate) fn from_view_fn(state: S, view_fn: ViewFn<S>) -> Self {
+        Self::from_view_fn_with_config(
+            state,
+            view_fn,
+            DragModelConfig {
+                click_lock: false,
+                transition_duration: None,
+                max_chains: None,
+            },
+        )
+    }
+
+    pub(crate) fn from_view_fn_with_config(
+        state: S,
+        view_fn: ViewFn<S>,
+        config: DragModelConfig,
+    ) -> Self {
         let shown = view_fn.call(&state);
         Self {
             state,
@@ -146,9 +169,13 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             pending: None,
             session: None,
             transition: None,
-            transition_duration: DEFAULT_DURATION,
-            max_chains: DEFAULT_MAX_CHAINS,
-            click_lock: false,
+            transition_duration: config
+                .transition_duration
+                .map_or(DEFAULT_DURATION, |seconds| seconds.max(0.0)),
+            max_chains: config
+                .max_chains
+                .map_or(DEFAULT_MAX_CHAINS, |max| max.max(1)),
+            click_lock: config.click_lock,
             frame_capture: FrameCapture::default(),
             events: Vec::new(),
         }
@@ -235,14 +262,12 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
                 session.drop_transition = frame.drop_transition;
                 session.branch = Some(frame.branch);
                 if let Some(blend) = session.blend.as_mut() {
-                    blend.retarget(frame.view);
-                    self.shown = pinned(blend.current(), blend.target(), &session.node);
+                    self.shown = blend.retarget_pinned(frame.view, &session.node);
                 } else {
                     self.shown = frame.view;
                 }
             } else if let Some(blend) = session.blend.as_mut() {
-                blend.retarget(base);
-                self.shown = pinned(blend.current(), blend.target(), &session.node);
+                self.shown = blend.retarget_pinned(base, &session.node);
             } else {
                 self.shown = base;
             }
@@ -250,10 +275,23 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         }
         let target = self.view_fn.call(&self.state);
         if let Some(transition) = self.transition.as_mut() {
-            transition.retarget(target);
-            self.shown = transition.current();
+            self.shown = transition.retarget_view(target);
         } else {
             self.shown = target;
+        }
+    }
+
+    /// Replaces the state (cancelling any active drag) and discards the resulting cancellation
+    /// event so history undo/redo/checkpoint operations do not emit stale lifecycle noise.
+    pub(crate) fn replace_state_silently(&mut self, state: S) {
+        self.set_state(state);
+        self.events.clear();
+    }
+
+    /// Drains all queued lifecycle events and passes each one to `visit` in emission order.
+    pub(crate) fn for_each_event(&mut self, mut visit: impl FnMut(&DragLifecycleEvent<S>)) {
+        for event in std::mem::take(&mut self.events) {
+            visit(&event);
         }
     }
 
@@ -283,9 +321,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     /// otherwise the shown view.
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn interactive_view(&self) -> &View<S> {
-        self.transition
-            .as_ref()
-            .map_or(&self.shown, Transition::target)
+        Transition::resolve_target(self.transition.as_ref(), &self.shown)
     }
 
     /// The view that the one on screen settles on: the target of the animation that is running,
@@ -293,11 +329,12 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     /// blend of two views carries none.
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn settled_view(&self) -> &View<S> {
-        self.session
+        let active = self
+            .session
             .as_ref()
             .and_then(|session| session.blend.as_ref())
-            .or(self.transition.as_ref())
-            .map_or(&self.shown, Transition::target)
+            .or(self.transition.as_ref());
+        Transition::resolve_target(active, &self.shown)
     }
 
     /// Sets how long the animation after a drop takes. Zero snaps instantly.
@@ -316,28 +353,25 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     }
 
     /// Advances the drop animation by `seconds`.
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn advance_transition(&mut self, seconds: f32) {
         if let Some(session) = self.session.as_mut()
             && let Some(blend) = session.blend.as_mut()
         {
-            blend.advance(seconds);
-            if blend.is_finished() {
-                self.shown = blend.target().clone();
+            let (shown, finished) = blend.step_pinned(seconds, &session.node);
+            self.shown = shown;
+            if finished {
                 session.blend = None;
-            } else {
-                self.shown = pinned(blend.current(), blend.target(), &session.node);
             }
             return;
         }
         let Some(transition) = self.transition.as_mut() else {
             return;
         };
-        transition.advance(seconds);
-        if transition.is_finished() {
-            self.shown = self.view_fn.call(&self.state);
+        let (shown, finished) = transition.step_view(seconds, || self.view_fn.call(&self.state));
+        self.shown = shown;
+        if finished {
             self.transition = None;
-        } else {
-            self.shown = transition.current();
         }
     }
 
@@ -493,10 +527,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         default_space: DragSpace,
         visible: impl Fn(usize) -> bool,
     ) -> bool {
-        let interactive = self
-            .transition
-            .as_ref()
-            .map_or(&self.shown, Transition::target);
+        let interactive = Transition::resolve_target(self.transition.as_ref(), &self.shown);
         let picked = if interactive.get(hint).is_some() {
             interactive.draggable_ancestor(hint)
         } else {
@@ -647,10 +678,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         if self.session.is_some() || !space_point.is_finite() {
             return false;
         }
-        let interactive = self
-            .transition
-            .as_ref()
-            .map_or(&self.shown, Transition::target);
+        let interactive = Transition::resolve_target(self.transition.as_ref(), &self.shown);
         let Some(picked) = interactive.draggable_ancestor(node) else {
             return false;
         };
@@ -746,13 +774,15 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
                 .unwrap_or(self.transition_duration);
             session.blend = (duration > 0.0)
                 .then(|| Transition::new(self.shown.clone(), frame.view.clone(), duration));
+            self.shown = match session.blend.as_ref() {
+                Some(blend) => blend.current_pinned(&session.node),
+                None => frame.view,
+            };
         } else if let Some(blend) = session.blend.as_mut() {
-            blend.retarget(frame.view.clone());
+            self.shown = blend.retarget_pinned(frame.view, &session.node);
+        } else {
+            self.shown = frame.view;
         }
-        self.shown = match session.blend.as_ref() {
-            Some(blend) => pinned(blend.current(), blend.target(), &session.node),
-            None => frame.view,
-        };
     }
 
     /// Completes a press that was released without moving, a click: in standard mode the node is
@@ -906,27 +936,14 @@ fn follow_chains<S: Clone + Send + Sync + 'static>(
     }
 }
 
-/// The blended `view` with the dragged node taken straight from `latest`, so it never lags
-/// behind the pointer while the rest of the preview animates.
-fn pinned<S>(mut view: View<S>, latest: &View<S>, dragged: &str) -> View<S> {
-    if let (Some(latest), Some(mut world)) = (
-        latest.world_transform(dragged),
-        view.world_transform(dragged),
-    ) {
-        world.translation = latest.translation;
-        view.set_world_transform(dragged, world);
-    }
-    view
-}
-
 #[cfg(test)]
 mod tests {
     use bevy::math::Vec2;
     use bevy::prelude::Transform;
 
     use super::*;
+    use crate::core::ViewNode;
     use crate::ops::{between, closest_states};
-    use crate::view::ViewNode;
 
     /// The ray of a pointer that looks straight down at `point` of the XY plane.
     fn ray_at(point: Vec2) -> Ray3d {

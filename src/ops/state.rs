@@ -1,7 +1,6 @@
-//! The `state` operator.
+//! The `state` and `custom` leaf operators.
 
-use crate::behavior::Frame;
-use crate::spec::DragSpec;
+use crate::core::{DragBehavior, DragContext, DragSpec, Frame};
 
 /// A single target: the preview always shows `target`, and dropping switches to it.
 ///
@@ -9,9 +8,7 @@ use crate::spec::DragSpec;
 pub fn state<S: Clone + Send + Sync + 'static>(target: S) -> DragSpec<S> {
     DragSpec::new(move |context| {
         let view = context.render(&target);
-        let anchor = context
-            .anchor_in(&view)
-            .map(|anchor| context.space().project_point(anchor));
+        let anchor = context.projected_anchor(&view);
         let target = target.clone();
         Box::new(move |pointer| {
             Frame::new(
@@ -21,4 +18,13 @@ pub fn state<S: Clone + Send + Sync + 'static>(target: S) -> DragSpec<S> {
             )
         })
     })
+}
+
+/// Defines a drag from scratch: `compile` turns the [`DragContext`] into the behavior of one
+/// drag. This is the escape hatch for behaviors the other operators cannot express, and the
+/// counterpart of Dragology's `custom`; it is the same as [`DragSpec::new`].
+pub fn custom<S>(
+    compile: impl Fn(&DragContext<S>) -> DragBehavior<S> + Clone + Send + Sync + 'static,
+) -> DragSpec<S> {
+    DragSpec::new(compile)
 }

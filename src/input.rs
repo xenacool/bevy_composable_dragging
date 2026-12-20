@@ -13,9 +13,56 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 use crate::model::DragModel;
-use crate::plugin::{DraggableActive, is_plugin_active};
 use crate::render::DragNode;
 use crate::space::DragSpace;
+
+/// Controls whether a [`DraggablePlugin<S>`](crate::DraggablePlugin)'s picking observers and
+/// update systems are active.
+///
+/// Insert or mutate this resource (`active.set_active(false)`) to pause one draggable interface
+/// while another mode or screen is active without depending on `bevy_state`. Deactivating mid-drag
+/// cleanly cancels any pending press or active drag session.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraggableActive<S: 'static> {
+    active: bool,
+    marker: PhantomData<fn() -> S>,
+}
+
+impl<S: 'static> Default for DraggableActive<S> {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl<S: 'static> DraggableActive<S> {
+    /// Creates an activation resource with the given initial state.
+    #[must_use]
+    pub fn new(active: bool) -> Self {
+        Self {
+            active,
+            marker: PhantomData,
+        }
+    }
+
+    /// Whether [`DraggablePlugin<S>`](crate::DraggablePlugin) is currently active.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Enables or pauses [`DraggablePlugin<S>`](crate::DraggablePlugin).
+    pub fn set_active(&mut self, active: bool) {
+        self.active = active;
+    }
+}
+
+pub(crate) fn is_plugin_active<S: 'static>(active: Option<Res<DraggableActive<S>>>) -> bool {
+    active.is_none_or(|a| a.is_active())
+}
+
+pub(crate) fn is_plugin_inactive<S: 'static>(active: Option<Res<DraggableActive<S>>>) -> bool {
+    active.is_some_and(|a| !a.is_active())
+}
 
 /// Touch and mobile ergonomics configuration for [`DraggablePlugin`](crate::DraggablePlugin).
 ///
@@ -707,7 +754,7 @@ mod tests {
     use crate::geometry::Geometry;
     use crate::model::DragLifecycleEvent;
     use crate::ops::between;
-    use crate::view::{NodeId, View, ViewNode};
+    use crate::core::{NodeId, View, ViewNode};
 
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Switch {

@@ -5,9 +5,9 @@
 //! The engine renders the target states speculatively, finds the dragged node by id, and
 //! synthesizes the preview while dragging and the drop state on release.
 
-mod behavior;
 mod blend;
 pub mod constraint;
+mod core;
 mod easing;
 mod geometry;
 #[cfg(feature = "gradmesh")]
@@ -45,38 +45,37 @@ mod shapes;
 pub mod snapping;
 mod solver;
 mod space;
-mod spec;
 mod transition;
-mod view;
 #[cfg(feature = "gradmesh")]
 pub mod widgets;
 
-pub use behavior::{Chaining, DragBehavior, DragContext, Frame, ViewFn};
 #[cfg(feature = "gradmesh")]
 pub use bevy_gradmesh::SdfMaterial2d;
-pub use blend::{Blend, Presence};
+pub use blend::Blend;
 pub use constraint::Constraint;
+pub use core::{
+    Chaining, DragBehavior, DragContext, DragFactory, DragSpec, Frame, GIZMO_LAYER, Hit, NodeId,
+    Presence, View, ViewFn, ViewNode,
+};
 #[cfg(feature = "pbr")]
 pub use geometry::MeshGeometry;
-pub use history::{DragHistory, DragHistoryPlugin};
 #[cfg(feature = "gradmesh")]
 pub use geometry::RenderConfig;
 pub use geometry::{Bounds, Geometry};
+pub use history::{DragHistory, DragHistoryPlugin};
 #[cfg(feature = "pbr")]
-pub use input::{DragPlane, TouchConfig};
+pub use input::{DragPlane, DraggableActive, TouchConfig};
 pub use lerp::{blend_views, lerp_transform, lerp_views};
 pub use model::{DragLifecycleEvent, DragModel};
 pub use param::Param;
 #[cfg(feature = "pbr")]
-pub use plugin::{DraggableActive, DraggablePlugin};
+pub use plugin::DraggablePlugin;
 #[cfg(feature = "pbr")]
 pub use render::{DragNode, NodeEntities};
 pub use rendering::Rendering;
 #[cfg(feature = "gradmesh")]
 pub use sdf::SdfShape;
 pub use space::{DragSpace, Pointer, SurfaceSpace};
-pub use spec::DragSpec;
-pub use view::{DragFactory, GIZMO_LAYER, Hit, NodeId, View, ViewNode};
 
 /// Internal leaf helpers for headless-safe and asset-preserving Bevy `App` setup.
 #[cfg(feature = "pbr")]

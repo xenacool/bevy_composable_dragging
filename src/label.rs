@@ -75,7 +75,7 @@ use bevy::sprite::Anchor;
 use bevy::window::PrimaryWindow;
 
 use crate::DragModel;
-use crate::view::View;
+use crate::core::View;
 
 /// The default font size of a label, in pixels.
 const DEFAULT_LABEL_SIZE: f32 = 14.0;
@@ -722,7 +722,7 @@ mod tests {
 
     use super::*;
     use crate::GIZMO_LAYER;
-    use crate::view::ViewNode;
+    use crate::core::ViewNode;
 
     #[derive(Clone)]
     struct Demo {

@@ -1,10 +1,7 @@
 //! Animated transitions between views.
 
-use bevy::prelude::{Res, ResMut, Time};
-
+use crate::core::View;
 use crate::lerp::animate_views;
-use crate::model::DragModel;
-use crate::view::View;
 
 /// How long the default drop animation takes, in seconds.
 pub(crate) const DEFAULT_DURATION: f32 = 0.2;
@@ -30,44 +27,80 @@ impl<S: Clone> Transition<S> {
         }
     }
 
-    /// The view the transition ends in.
-    pub(crate) fn target(&self) -> &View<S> {
-        &self.to
+    /// Returns the active transition's target view when running, otherwise `fallback`.
+    pub(crate) fn resolve_target<'a>(
+        transition: Option<&'a Self>,
+        fallback: &'a View<S>,
+    ) -> &'a View<S> {
+        match transition {
+            Some(running) => &running.to,
+            None => fallback,
+        }
     }
 
-    /// Replaces the view the transition ends in, keeping the elapsed time.
+    /// Replaces the target view while keeping the elapsed time, returning the updated view.
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
-    pub(crate) fn retarget(&mut self, to: View<S>) {
+    pub(crate) fn retarget_view(&mut self, to: View<S>) -> View<S> {
         self.to = to;
+        self.current()
     }
 
-    /// Moves the animation forward by `seconds`.
-    pub(crate) fn advance(&mut self, seconds: f32) {
-        self.elapsed += seconds;
-    }
-
-    /// Whether the animation has reached its target.
-    pub(crate) fn is_finished(&self) -> bool {
-        self.elapsed >= self.duration
+    /// Replaces the target view while keeping `dragged` pinned to its target position.
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    pub(crate) fn retarget_pinned(&mut self, to: View<S>, dragged: &str) -> View<S> {
+        self.to = to;
+        self.current_pinned(dragged)
     }
 
     /// The view to show right now.
     pub(crate) fn current(&self) -> View<S> {
         animate_views(&self.from, &self.to, self.elapsed / self.duration)
     }
+
+    /// The view to show right now with `dragged` pinned to its target position so it never lags
+    /// behind the pointer while the rest of the preview animates.
+    pub(crate) fn current_pinned(&self, dragged: &str) -> View<S> {
+        pinned(self.current(), &self.to, dragged)
+    }
+
+    /// Advances a branch transition by `seconds`, returning `(shown_view, finished)`.
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    pub(crate) fn step_pinned(&mut self, seconds: f32, dragged: &str) -> (View<S>, bool) {
+        self.elapsed += seconds;
+        if self.elapsed >= self.duration {
+            (self.to.clone(), true)
+        } else {
+            (self.current_pinned(dragged), false)
+        }
+    }
+
+    /// Advances a drop transition by `seconds`, calling `on_finish` when the transition settles.
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    pub(crate) fn step_view(
+        &mut self,
+        seconds: f32,
+        on_finish: impl FnOnce() -> View<S>,
+    ) -> (View<S>, bool) {
+        self.elapsed += seconds;
+        if self.elapsed >= self.duration {
+            (on_finish(), true)
+        } else {
+            (self.current(), false)
+        }
+    }
 }
 
-/// Advances the running transition of the model, if any.
-#[cfg_attr(not(feature = "pbr"), allow(dead_code))]
-pub(crate) fn advance_transitions<S: Clone + Send + Sync + 'static>(
-    time: Option<Res<Time>>,
-    mut model: ResMut<DragModel<S>>,
-) {
-    if let Some(time) = time
-        && model.is_transitioning()
-    {
-        model.advance_transition(time.delta_secs());
+/// The blended `view` with the dragged node taken straight from `latest`, so it never lags
+/// behind the pointer while the rest of the preview animates.
+pub(crate) fn pinned<S>(mut view: View<S>, latest: &View<S>, dragged: &str) -> View<S> {
+    if let (Some(latest), Some(mut world)) = (
+        latest.world_transform(dragged),
+        view.world_transform(dragged),
+    ) {
+        world.translation = latest.translation;
+        view.set_world_transform(dragged, world);
     }
+    view
 }
 
 #[cfg(test)]
@@ -75,7 +108,7 @@ mod tests {
     use bevy::math::Vec2;
 
     use super::*;
-    use crate::view::ViewNode;
+    use crate::core::ViewNode;
 
     fn at(x: f32) -> View<()> {
         View::new().with(ViewNode::circle("n", 1.0).at_xy(Vec2::new(x, 0.0)))
@@ -85,15 +118,15 @@ mod tests {
     fn eases_from_start_to_target() {
         let mut transition = Transition::new(at(0.0), at(10.0), 1.0);
         assert!(transition.current().world_position("n").unwrap().x.abs() < 1e-5);
-        transition.advance(0.5);
-        let halfway = transition.current().world_position("n").unwrap().x;
+        let (mid, finished) = transition.step_view(0.5, || at(10.0));
+        let halfway = mid.world_position("n").unwrap().x;
         assert!(
             halfway > 5.0 && halfway < 10.0,
             "ease-out is ahead: {halfway}"
         );
-        assert!(!transition.is_finished());
-        transition.advance(0.5);
-        assert!(transition.is_finished());
-        assert!((transition.current().world_position("n").unwrap().x - 10.0).abs() < 1e-5);
+        assert!(!finished);
+        let (done, finished) = transition.step_view(0.5, || at(10.0));
+        assert!(finished);
+        assert!((done.world_position("n").unwrap().x - 10.0).abs() < 1e-5);
     }
 }

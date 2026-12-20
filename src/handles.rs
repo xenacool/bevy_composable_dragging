@@ -68,8 +68,8 @@ use crate::gizmo::{EDGE_ON, END_ON};
 use crate::ops::{Snap, across_plane, along_axis, around_axis};
 use crate::owned::owned_fn;
 use crate::space::DragSpace;
-use crate::spec::DragSpec;
-use crate::view::{NodeId, View, ViewNode};
+use crate::core::DragSpec;
+use crate::core::{NodeId, View, ViewNode};
 
 /// The radius of the gem of a control point, which the other handles are sized from.
 const GEM_RADIUS: f32 = 0.1;
@@ -637,7 +637,7 @@ mod tests {
     use std::f32::consts::FRAC_PI_2;
 
     use super::*;
-    use crate::behavior::DragContext;
+    use crate::core::DragContext;
     use crate::space::Pointer;
 
     /// A road through control points, with a width and a roll at each of them.

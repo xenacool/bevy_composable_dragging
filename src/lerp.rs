@@ -4,16 +4,16 @@ use std::collections::{HashMap, HashSet};
 
 use bevy::color::LinearRgba;
 use bevy::math::Vec3;
+#[cfg(feature = "gradmesh")]
+use bevy::prelude::Color;
 use bevy::prelude::Transform;
 #[cfg(feature = "gradmesh")]
 use bevy_gradmesh::Style;
 
-use crate::blend::{Blend, Presence};
+use crate::blend::Blend;
+use crate::core::{Presence, View, ViewNode};
 use crate::easing::{ease_out, ease_out_back};
-use crate::geometry::Geometry;
-#[cfg(feature = "gradmesh")]
-use crate::shapes::gradient_style;
-use crate::view::{View, ViewNode, to_local};
+use crate::geometry::{Geometry, to_local};
 
 /// A node whose opacity is below this is invisible and dropped from a blended view.
 const INVISIBLE: f32 = 0.01;
@@ -35,8 +35,12 @@ fn blend_styles<S>(a: &ViewNode<S>, b: &ViewNode<S>, t: f32) -> Option<Style> {
     match (&a.style, &b.style) {
         (None, None) => None,
         (Some(style_a), Some(style_b)) => Some(style_a.blend(style_b, t)),
-        (Some(style_a), None) => Some(style_a.blend(&gradient_style(b.color, 0.35), t)),
-        (None, Some(style_b)) => Some(gradient_style(a.color, 0.35).blend(style_b, t)),
+        (Some(style_a), None) => {
+            Some(style_a.blend(&Style::shaded(Color::from(b.color), 0.35), t))
+        }
+        (None, Some(style_b)) => {
+            Some(Style::shaded(Color::from(a.color), 0.35).blend(style_b, t))
+        }
     }
 }
 

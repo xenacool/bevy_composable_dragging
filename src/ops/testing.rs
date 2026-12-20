@@ -2,8 +2,8 @@
 
 use bevy::math::Vec2;
 
-use crate::behavior::DragContext;
-use crate::view::{View, ViewNode};
+use crate::core::DragContext;
+use crate::core::{View, ViewNode};
 
 /// The slot of a single draggable item, at x = 0, 10 or 20.
 #[derive(Clone, Debug, PartialEq)]

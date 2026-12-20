@@ -7,12 +7,10 @@ use std::collections::BTreeSet;
 use bevy::color::Color;
 use bevy::math::{Dir3, Mat3, Quat, Vec2, Vec3};
 
-use crate::behavior::{DragContext, Frame};
-use crate::ops::button::button;
+use crate::core::{DragContext, DragSpec, Frame, NodeId, View, ViewNode};
+use crate::ops::button::button_from_start;
 use crate::ops::value::{Tracked, across_plane, along_axis, around_axis};
 use crate::owned::owned_fn;
-use crate::spec::DragSpec;
-use crate::view::{NodeId, View, ViewNode};
 
 /// Deterministic, value-semantic selection set suitable for embedding directly in drag state `S`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -338,7 +336,7 @@ impl<S: Clone + Send + Sync + 'static> MarqueeSelect<S> {
     pub fn into_spec(self) -> DragSpec<S> {
         DragSpec::new(move |context: &DragContext<S>| {
             let context = context.clone();
-            let base_view = context.render(context.start_state());
+            let (start_state, base_view) = context.start_snapshot();
             let dragged_id = context.dragged().to_owned();
             let grab_offset = context.grab_offset();
             let space = context.space().clone();
@@ -408,7 +406,7 @@ impl<S: Clone + Send + Sync + 'static> MarqueeSelect<S> {
             Box::new(move |pointer| {
                 let current_world = pointer.point + grab_offset;
                 if !current_world.is_finite() {
-                    return Frame::new(base_view.clone(), context.start_state().clone(), 0.0);
+                    return Frame::new(base_view.clone(), start_state.clone(), 0.0);
                 }
                 let start_world = *anchor_world.get_or_insert(current_world);
                 let a = space.local(start_world);
@@ -451,7 +449,7 @@ impl<S: Clone + Send + Sync + 'static> MarqueeSelect<S> {
                     Vec::new()
                 };
 
-                let next_state = apply.call(context.start_state(), &hits);
+                let next_state = apply.call(&start_state, &hits);
                 let mut view = context.render(&next_state);
                 if is_drag && options.show_overlay {
                     let mut rect_node =
@@ -478,9 +476,13 @@ impl<S: Clone + Send + Sync + 'static> MarqueeSelect<S> {
     }
 }
 
-impl<S: Clone + Send + Sync + 'static> From<MarqueeSelect<S>> for DragSpec<S> {
-    fn from(marquee: MarqueeSelect<S>) -> Self {
-        marquee.into_spec()
+#[expect(
+    clippy::from_over_into,
+    reason = "keeps dependency direction strictly downward from ops::selection to core::DragSpec"
+)]
+impl<S: Clone + Send + Sync + 'static> Into<DragSpec<S>> for MarqueeSelect<S> {
+    fn into(self) -> DragSpec<S> {
+        self.into_spec()
     }
 }
 
@@ -496,10 +498,7 @@ pub fn toggle_or_drag<S: Clone + Send + Sync + 'static>(
     drag_spec: DragSpec<S>,
 ) -> DragSpec<S> {
     if toggle {
-        DragSpec::new(move |context: &DragContext<S>| {
-            let next = on_toggle(context.start_state());
-            button(next, f32::INFINITY).compile(context)
-        })
+        button_from_start(on_toggle, f32::INFINITY)
     } else {
         drag_spec
     }
