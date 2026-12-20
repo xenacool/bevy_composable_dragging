@@ -7,7 +7,7 @@ use bevy::prelude::Ray3d;
 
 use crate::core::{DragBehavior, DragContext, Frame, NodeId, View, ViewFn};
 use crate::space::{DragSpace, Pointer};
-use crate::transition::{DEFAULT_DURATION, Transition, pinned};
+use crate::anim::transition::{DEFAULT_DURATION, Transition, pinned};
 
 /// The default maximum number of chains per drag.
 const DEFAULT_MAX_CHAINS: usize = 16;

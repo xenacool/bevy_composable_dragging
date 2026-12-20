@@ -700,7 +700,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::model::DragModel;
+    use crate::runtime::model::DragModel;
     use crate::space::DragSpace;
 
     #[derive(Clone, Debug, PartialEq)]

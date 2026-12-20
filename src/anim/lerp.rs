@@ -10,9 +10,9 @@ use bevy::prelude::Transform;
 #[cfg(feature = "gradmesh")]
 use bevy_gradmesh::Style;
 
-use crate::blend::Blend;
+use crate::anim::blend::Blend;
 use crate::core::{Presence, View, ViewNode};
-use crate::easing::{ease_out, ease_out_back};
+use crate::anim::easing::{ease_out, ease_out_back};
 use crate::geometry::{Geometry, to_local};
 
 /// A node whose opacity is below this is invisible and dropped from a blended view.

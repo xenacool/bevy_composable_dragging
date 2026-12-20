@@ -2,9 +2,11 @@
 
 use bevy::math::Vec2;
 
-use super::weights::{hull_weights, natural_neighbor_weights, triangle_weights, triangulate};
+mod weights;
+
+use weights::{hull_weights, natural_neighbor_weights, triangle_weights, triangulate};
 use crate::core::Frame;
-use crate::lerp::blend_views;
+use crate::anim::lerp::blend_views;
 use crate::core::DragSpec;
 use crate::core::View;
 

@@ -12,8 +12,8 @@ use bevy::picking::pointer::{PointerAction, PointerButton, PointerId, PointerInp
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
-use crate::model::DragModel;
-use crate::render::DragNode;
+use crate::runtime::model::DragModel;
+use crate::runtime::render::DragNode;
 use crate::space::DragSpace;
 
 /// Controls whether a [`DraggablePlugin<S>`](crate::DraggablePlugin)'s picking observers and
@@ -791,7 +791,7 @@ mod tests {
     use super::*;
     use crate::DraggablePlugin;
     use crate::geometry::Geometry;
-    use crate::model::DragLifecycleEvent;
+    use crate::runtime::model::DragLifecycleEvent;
     use crate::ops::between;
     use crate::core::{NodeId, View, ViewNode};
 

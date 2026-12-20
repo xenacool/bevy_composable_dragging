@@ -17,7 +17,6 @@ mod substate;
 pub(crate) mod testing;
 mod value;
 mod vary;
-mod weights;
 mod wire;
 
 pub use crate::core::{FloatingOptions, OverlayOptions, SnapOptions};

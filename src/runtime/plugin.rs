@@ -11,15 +11,15 @@ use bevy::scene::ScenePlugin;
 use crate::core::{View, ViewFn};
 #[cfg(feature = "gradmesh")]
 use crate::geometry::RenderConfig;
-use crate::input::{
+use crate::runtime::input::{
     DragInputState, DragPlane, DraggableActive, TouchConfig, clear_frame_capture,
     deactivate_if_inactive, drive_click_lock, finish_pointer_input, is_plugin_active,
     is_plugin_inactive, on_click, on_drag, on_drag_end, on_drag_start, on_press,
 };
-use crate::model::{DragModel, DragModelConfig};
-use crate::render::{NodeEntities, sync_nodes};
+use crate::runtime::model::{DragModel, DragModelConfig};
+use crate::runtime::render::{NodeEntities, sync_nodes};
 use crate::rendering::Rendering;
-use crate::shapes::{MaterialCache, ShapeMeshes};
+use crate::runtime::shapes::{MaterialCache, ShapeMeshes};
 
 /// Advances the running transition of the model, if any.
 fn advance_transitions<S: Clone + Send + Sync + 'static>(
@@ -161,25 +161,25 @@ impl<S: Clone + Send + Sync + 'static> Plugin for DraggablePlugin<S> {
         // mesh backend this crate relies on, so each plugin is checked on its own.
         // In bare headless apps without `WindowPlugin` or `AssetPlugin`, skip plugins that
         // require `WindowEvent` or `AssetServer` so `app.update()` never panics.
-        if !app.is_plugin_added::<PointerInputPlugin>() && crate::app_support::has_window_events(app)
+        if !app.is_plugin_added::<PointerInputPlugin>() && crate::runtime::app_support::has_window_events(app)
         {
             app.add_plugins(PointerInputPlugin);
         }
         if !app.is_plugin_added::<PickingPlugin>() {
             app.add_plugins(PickingPlugin);
         }
-        crate::app_support::ensure_asset::<Mesh>(app);
-        crate::app_support::ensure_asset::<StandardMaterial>(app);
+        crate::runtime::app_support::ensure_asset::<Mesh>(app);
+        crate::runtime::app_support::ensure_asset::<StandardMaterial>(app);
         if !app.is_plugin_added::<MeshPickingPlugin>() {
             app.add_plugins(MeshPickingPlugin);
         }
-        if !app.is_plugin_added::<ScenePlugin>() && crate::app_support::has_asset_server(app) {
+        if !app.is_plugin_added::<ScenePlugin>() && crate::runtime::app_support::has_asset_server(app) {
             app.add_plugins(ScenePlugin);
         }
         #[cfg(feature = "gradmesh")]
         {
             app.add_plugins(bevy_gradmesh::GradMeshPlugin);
-            crate::app_support::ensure_asset::<bevy::sprite_render::ColorMaterial>(app);
+            crate::runtime::app_support::ensure_asset::<bevy::sprite_render::ColorMaterial>(app);
         }
         let model = DragModel::from_view_fn_with_config(
             self.initial.clone(),

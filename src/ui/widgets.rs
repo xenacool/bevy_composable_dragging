@@ -21,7 +21,7 @@ use bevy_gradmesh::SdfMaterial2d;
 
 use crate::hud::{DEFAULT_LAYER, PETAL_DEPTH, Theme};
 use crate::ops::{Lens, Snap, across_plane, along_axis, button};
-use crate::sdf::{PADDING, SdfShape};
+use crate::ui::sdf::{PADDING, SdfShape};
 use crate::space::DragSpace;
 use crate::core::{View, ViewNode};
 
@@ -1083,7 +1083,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::model::DragModel;
+    use crate::runtime::model::DragModel;
 
     #[derive(Clone, Debug, PartialEq)]
     struct Panel {

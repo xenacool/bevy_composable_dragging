@@ -15,7 +15,7 @@ use std::time::Duration;
 use bevy::prelude::{App, Plugin, PostUpdate, Res, ResMut, Resource, Time};
 
 use crate::core::NodeId;
-use crate::model::{DragLifecycleEvent, DragModel};
+use crate::runtime::model::{DragLifecycleEvent, DragModel};
 
 /// The default maximum number of undo steps retained by [`DragHistory`].
 pub const DEFAULT_MAX_HISTORY_DEPTH: usize = 128;

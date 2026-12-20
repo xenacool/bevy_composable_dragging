@@ -267,7 +267,7 @@ mod tests {
     use bevy::math::{Vec2, Vec3};
 
     use super::*;
-    use crate::model::{DragLifecycleEvent, DragModel};
+    use crate::runtime::model::{DragLifecycleEvent, DragModel};
     use crate::space::DragSpace;
     use crate::core::{View, ViewNode};
 

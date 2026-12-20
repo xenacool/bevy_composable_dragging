@@ -992,7 +992,7 @@ impl Theme {
         at: Vec3,
     ) -> ViewNode<S> {
         let material =
-            SdfMaterial2d::ellipse(Vec2::splat(radius)).with_padding(crate::sdf::PADDING);
+            SdfMaterial2d::ellipse(Vec2::splat(radius)).with_padding(crate::ui::sdf::PADDING);
         self.node(id, material, color, at)
     }
 
@@ -1007,7 +1007,7 @@ impl Theme {
     ) -> ViewNode<S> {
         let material = SdfMaterial2d::ellipse(Vec2::splat(radius))
             .with_rim(width)
-            .with_padding(crate::sdf::PADDING);
+            .with_padding(crate::ui::sdf::PADDING);
         self.node(id, material, color, at)
     }
 
@@ -1022,7 +1022,7 @@ impl Theme {
     ) -> ViewNode<S> {
         let material = SdfMaterial2d::rect(size)
             .with_corner_radius(corner)
-            .with_padding(crate::sdf::PADDING);
+            .with_padding(crate::ui::sdf::PADDING);
         self.node(id, material, color, at)
     }
 
@@ -1039,7 +1039,7 @@ impl Theme {
         let material = SdfMaterial2d::rect(size)
             .with_corner_radius(corner)
             .with_rim(width)
-            .with_padding(crate::sdf::PADDING);
+            .with_padding(crate::ui::sdf::PADDING);
         self.node(id, material, color, at)
     }
 

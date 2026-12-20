@@ -1,7 +1,7 @@
 //! Animated transitions between views.
 
 use crate::core::View;
-use crate::lerp::animate_views;
+use crate::anim::lerp::animate_views;
 
 /// How long the default drop animation takes, in seconds.
 pub(crate) const DEFAULT_DURATION: f32 = 0.2;

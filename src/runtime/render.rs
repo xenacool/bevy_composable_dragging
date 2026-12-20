@@ -9,9 +9,9 @@ use bevy::prelude::*;
 
 use crate::core::{NodeId, ViewNode};
 use crate::geometry::Geometry;
-use crate::model::DragModel;
+use crate::runtime::model::DragModel;
 use crate::rendering::{NodeMaterial, Rendering};
-use crate::shapes::Looks;
+use crate::runtime::shapes::Looks;
 
 /// Tracks declarative node visibility alongside temporary hiding while a dragged node is absent
 /// from a speculative preview.
@@ -470,8 +470,8 @@ mod tests {
 
     use super::*;
     use crate::geometry::{MeshGeometry, RenderConfig};
-    use crate::sdf::PADDING;
-    use crate::shapes::{MaterialCache, ShapeMeshes};
+    use crate::ui::sdf::PADDING;
+    use crate::runtime::shapes::{MaterialCache, ShapeMeshes};
     use crate::core::View;
 
     fn app(rendering: Rendering) -> App {

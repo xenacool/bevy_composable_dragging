@@ -374,7 +374,7 @@ mod tests {
 
     use super::*;
     use crate::core::{View, ViewNode};
-    use crate::model::DragModel;
+    use crate::runtime::model::DragModel;
     use crate::space::DragSpace;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
