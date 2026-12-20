@@ -181,7 +181,7 @@ fn sharpen(weights: &mut [f32], sharpness: f32) {
         return;
     }
     for weight in weights.iter_mut() {
-        *weight = weight.powf(sharpness);
+        *weight = weight.max(0.0).powf(sharpness);
     }
     let total: f32 = weights.iter().sum();
     if total > 0.0 {
@@ -304,5 +304,95 @@ mod tests {
     #[should_panic(expected = "sharpness")]
     fn a_non_positive_sharpness_is_rejected() {
         let _ = BetweenOptions::new().with_sharpness(0.0);
+    }
+
+    mod props {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn distinct_polygon(half: f32, sides: usize, phase: f32) -> Vec<Vec2> {
+            (0..sides)
+                .map(|i| {
+                    let angle = phase + std::f32::consts::TAU * i as f32 / sides as f32;
+                    Vec2::new(angle.cos() * half, angle.sin() * half)
+                })
+                .collect()
+        }
+
+        proptest! {
+            #[test]
+            fn sharpened_weights_stay_finite_unit_and_commit_exact_vertices(
+                half in 0.5f32..25.0,
+                sides in 3usize..=6,
+                phase in -std::f32::consts::PI..std::f32::consts::PI,
+                sharpness in 0.1f32..8.0,
+                qx in -30.0f32..30.0,
+                qy in -30.0f32..30.0,
+            ) {
+                let anchors = distinct_polygon(half, sides, phase);
+                let triangles = triangulate(&anchors);
+                let query = Vec2::new(qx, qy);
+
+                for interpolation in [
+                    Interpolation::Hull,
+                    Interpolation::Delaunay,
+                    Interpolation::NaturalNeighbor,
+                ] {
+                    // Arbitrary query points (interior, boundary, exterior) always yield finite,
+                    // non-negative weights summing to 1.0 after sharpening.
+                    let mut weights = match interpolation {
+                        Interpolation::Hull => hull_weights(&anchors, query),
+                        Interpolation::Delaunay => triangle_weights(&anchors, &triangles, query)
+                            .unwrap_or_else(|| hull_weights(&anchors, query)),
+                        Interpolation::NaturalNeighbor => {
+                            natural_neighbor_weights(&anchors, query)
+                        }
+                    };
+                    sharpen(&mut weights, sharpness);
+                    prop_assert!(
+                        weights.iter().all(|w| w.is_finite() && (0.0..=1.0).contains(w)),
+                        "{interpolation:?} sharpness={sharpness} query={query}: {weights:?}"
+                    );
+                    let sum: f32 = weights.iter().sum();
+                    prop_assert!(
+                        (sum - 1.0).abs() < 1e-4,
+                        "{interpolation:?} sharpness={sharpness} sum={sum}"
+                    );
+
+                    // Querying at any polygon vertex commits that exact vertex under both rules.
+                    let poly = anchors.clone();
+                    let render = move |corner: &Corner| {
+                        let at = poly[corner.0];
+                        View::new().with(
+                            crate::core::ViewNode::circle("item", 1.0).at_xy(at),
+                        )
+                    };
+                    for drop_rule in [DropRule::LargestWeight, DropRule::NearestTarget] {
+                        let options = BetweenOptions::new()
+                            .with_interpolation(interpolation)
+                            .with_drop_rule(drop_rule)
+                            .with_sharpness(sharpness);
+                        let context =
+                            crate::core::DragContext::new(render.clone(), "item".into(), Corner(0));
+                        let mut behavior =
+                            between_with((0..sides).map(Corner), options).compile(&context);
+                        for (idx, &vertex) in anchors.iter().enumerate() {
+                            let frame = behavior(Pointer::from(vertex));
+                            prop_assert_eq!(
+                                frame.drop_state,
+                                Corner(idx),
+                                "{:?} {:?} sharpness={} vertex={} ({})",
+                                interpolation,
+                                drop_rule,
+                                sharpness,
+                                idx,
+                                vertex
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

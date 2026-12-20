@@ -29,9 +29,12 @@ pub(crate) fn hull_weights(points: &[Vec2], q: Vec2) -> Vec<f32> {
         1 => weights[0] = 1.0,
         _ => {
             if let Some(([i, j, k], barycentric)) = enclosing_triangle(points, q) {
-                weights[i] = barycentric[0];
-                weights[j] = barycentric[1];
-                weights[k] = barycentric[2];
+                let clamped = barycentric.map(|w| w.max(0.0));
+                let sum: f32 = clamped.iter().sum();
+                let inv = if sum > 0.0 { 1.0 / sum } else { 1.0 };
+                weights[i] = clamped[0] * inv;
+                weights[j] = clamped[1] * inv;
+                weights[k] = clamped[2] * inv;
             } else {
                 let (i, j, s) = nearest_segment(points, q);
                 weights[i] = 1.0 - s;
