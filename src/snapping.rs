@@ -98,150 +98,142 @@ pub fn build_polyhedron(shape: &Shape) -> Option<Polyhedron> {
     })
 }
 
-/// Merge coplanar triangles that share edges into larger polygonal faces.
-fn merge_coplanar_triangles(positions: &[Vec3], indices: &[u32]) -> Vec<Face> {
-    const EPSILON: f32 = 1e-4;
+const COPLANAR_EPSILON: f32 = 1e-4;
 
-    fn find(parent: &[usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            x = parent[x];
-        }
-        x
+fn find_root(parent: &[usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        x = parent[x];
     }
+    x
+}
 
-    fn union(parent: &mut [usize], a: usize, b: usize) {
-        let ra = find(parent, a);
-        let rb = find(parent, b);
-        if ra != rb {
-            parent[ra] = rb;
+fn shares_edge(t1: [usize; 3], t2: [usize; 3]) -> bool {
+    let mut shared = 0;
+    for &a in &t1 {
+        for &b in &t2 {
+            if a == b {
+                shared += 1;
+            }
         }
     }
+    shared >= 2
+}
 
-    // Two triangles are adjacent if they share an edge
-    fn shares_edge(t1: [usize; 3], t2: [usize; 3]) -> bool {
-        let mut shared = 0;
-        for &a in &t1 {
-            for &b in &t2 {
-                if a == b {
-                    shared += 1;
+fn collect_non_degenerate_triangles(positions: &[Vec3], indices: &[u32]) -> (Vec<[usize; 3]>, Vec<Vec3>) {
+    let mut triangles = Vec::new();
+    let mut tri_normals = Vec::new();
+    for chunk in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (chunk[0] as usize, chunk[1] as usize, chunk[2] as usize);
+        let normal = (positions[i1] - positions[i0]).cross(positions[i2] - positions[i0]);
+        let len = normal.length();
+        if len >= COPLANAR_EPSILON {
+            triangles.push([i0, i1, i2]);
+            tri_normals.push(normal / len);
+        }
+    }
+    (triangles, tri_normals)
+}
+
+fn group_coplanar_triangles(triangles: &[[usize; 3]], tri_normals: &[Vec3]) -> Vec<Vec<usize>> {
+    let n = triangles.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    // Coplanar means normals point in the same direction (not opposite), keeping flat two-sided
+    // shapes separated into front and back faces.
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if tri_normals[i].dot(tri_normals[j]) > 1.0 - COPLANAR_EPSILON
+                && shares_edge(triangles[i], triangles[j])
+            {
+                let (ra, rb) = (find_root(&parent, i), find_root(&parent, j));
+                if ra != rb {
+                    parent[ra] = rb;
                 }
             }
         }
-        shared >= 2
     }
-
-    // Build a list of triangles with their normals
-    let mut triangles: Vec<[usize; 3]> = Vec::new();
-    let mut tri_normals: Vec<Vec3> = Vec::new();
-
-    for chunk in indices.chunks_exact(3) {
-        let a = positions[chunk[0] as usize];
-        let b = positions[chunk[1] as usize];
-        let c = positions[chunk[2] as usize];
-        let normal = (b - a).cross(c - a);
-        let len = normal.length();
-        if len < EPSILON {
-            continue; // degenerate triangle
-        }
-        triangles.push([chunk[0] as usize, chunk[1] as usize, chunk[2] as usize]);
-        tri_normals.push(normal / len);
-    }
-
-    if triangles.is_empty() {
-        return Vec::new();
-    }
-
-    // Union-find to merge coplanar, adjacent triangles
-    let n = triangles.len();
-    let mut parent: Vec<usize> = (0..n).collect();
-
-    // Merge triangles that are coplanar and share an edge.
-    // Coplanar means the normals point in the same direction (not opposite),
-    // so that a flat shape like a star keeps its two faces separate.
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let same_normal = tri_normals[i].dot(tri_normals[j]) > 1.0 - EPSILON;
-            if same_normal && shares_edge(triangles[i], triangles[j]) {
-                union(&mut parent, i, j);
-            }
-        }
-    }
-
-    // Group triangles by their root
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut group_map: Vec<Option<usize>> = vec![None; n];
     for i in 0..n {
-        let root = find(&parent, i);
-        if group_map[root].is_none() {
-            group_map[root] = Some(groups.len());
+        let root = find_root(&parent, i);
+        let slot = *group_map[root].get_or_insert_with(|| {
+            let idx = groups.len();
             groups.push(Vec::new());
-        }
-        if let Some(g) = group_map[root] {
-            groups[g].push(i);
-        }
+            idx
+        });
+        groups[slot].push(i);
     }
+    groups
+}
 
-    // Build faces from groups
-    let mut faces = Vec::new();
-    for group in &groups {
-        // Collect unique vertices in winding order
-        let mut vertex_set: Vec<usize> = Vec::new();
-        for &tri_idx in group {
-            for &v in &triangles[tri_idx] {
-                if !vertex_set.contains(&v) {
-                    vertex_set.push(v);
-                }
+fn build_face_from_group(
+    positions: &[Vec3],
+    triangles: &[[usize; 3]],
+    normal: Vec3,
+    group: &[usize],
+) -> Face {
+    let mut vertex_set: Vec<usize> = Vec::new();
+    for &tri_idx in group {
+        for &v in &triangles[tri_idx] {
+            if !vertex_set.contains(&v) {
+                vertex_set.push(v);
             }
         }
+    }
+    let center: Vec3 = vertex_set
+        .iter()
+        .map(|&v| positions[v])
+        .fold(Vec3::ZERO, |s, p| s + p)
+        / vertex_set.len() as f32;
+    let ref_axis = if normal.abs().dot(Vec3::Y) < 0.9 {
+        Vec3::Y
+    } else {
+        Vec3::X
+    };
+    let tangent = normal.cross(ref_axis).normalize();
+    let bitangent = normal.cross(tangent).normalize();
+    vertex_set.sort_by(|&a, &b| {
+        let pa = positions[a] - center;
+        let pb = positions[b] - center;
+        let angle_a = pa.dot(tangent).atan2(pa.dot(bitangent));
+        let angle_b = pb.dot(tangent).atan2(pb.dot(bitangent));
+        angle_a.total_cmp(&angle_b)
+    });
+    let vertices: Vec<Vec3> = vertex_set.iter().map(|&v| positions[v]).collect();
+    let area = polygon_area(&vertices);
+    Face {
+        vertex_indices: vertex_set,
+        normal,
+        center,
+        area,
+    }
+}
 
-        // Order vertices around the face center
-        let center: Vec3 = vertex_set
-            .iter()
-            .map(|&v| positions[v])
-            .fold(Vec3::ZERO, |s, p| s + p)
-            / vertex_set.len() as f32;
-
-        let normal = tri_normals[group[0]];
-        let ref_axis = if normal.abs().dot(Vec3::Y) < 0.9 {
-            Vec3::Y
-        } else {
-            Vec3::X
-        };
-        let tangent = normal.cross(ref_axis).normalize();
-        let bitangent = normal.cross(tangent).normalize();
-
-        vertex_set.sort_by(|&a, &b| {
-            let pa = positions[a] - center;
-            let pb = positions[b] - center;
-            let angle_a = pa.dot(tangent).atan2(pa.dot(bitangent));
-            let angle_b = pb.dot(tangent).atan2(pb.dot(bitangent));
-            angle_a.partial_cmp(&angle_b).unwrap()
-        });
-
-        let vertices: Vec<Vec3> = vertex_set.iter().map(|&v| positions[v]).collect();
-        let area = polygon_area(&vertices);
-
-        faces.push(Face {
-            vertex_indices: vertex_set.clone(),
-            normal,
-            center,
-            area,
-        });
-
-        // If this is a flat shape (all triangles in one group), also create
-        // a back face with reversed winding and opposite normal.
-        if groups.len() == 1 && group.len() == n {
-            let mut back_indices = vertex_set;
+/// Merge coplanar triangles that share edges into larger polygonal faces.
+fn merge_coplanar_triangles(positions: &[Vec3], indices: &[u32]) -> Vec<Face> {
+    let (triangles, tri_normals) = collect_non_degenerate_triangles(positions, indices);
+    if triangles.is_empty() {
+        return Vec::new();
+    }
+    let groups = group_coplanar_triangles(&triangles, &tri_normals);
+    let mut faces = Vec::with_capacity(groups.len());
+    for group in &groups {
+        let face = build_face_from_group(positions, &triangles, tri_normals[group[0]], group);
+        // Flat shapes (all triangles in one group) also get a back face with reversed winding.
+        if groups.len() == 1 && group.len() == triangles.len() {
+            let mut back_indices = face.vertex_indices.clone();
             back_indices.reverse();
-            faces.push(Face {
+            let back = Face {
                 vertex_indices: back_indices,
-                normal: -normal,
-                center,
-                area,
-            });
+                normal: -face.normal,
+                center: face.center,
+                area: face.area,
+            };
+            faces.push(face);
+            faces.push(back);
+        } else {
+            faces.push(face);
         }
     }
-
     faces
 }
 

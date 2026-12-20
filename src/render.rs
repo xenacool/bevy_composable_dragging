@@ -149,187 +149,193 @@ fn style_changed<S: 'static>(marker: &DragNode<S>, node: &ViewNode<S>) -> bool {
     }
 }
 
-/// Spawns, updates and despawns entities so they show the current view.
-pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
-    mut commands: Commands,
-    all_entities: &Entities,
-    model: Res<DragModel<S>>,
-    mut entities: ResMut<NodeEntities<S>>,
-    mut looks: Looks,
-    mut nodes: Query<(&mut DragNode<S>, &mut Transform)>,
-) {
-    if !model.is_changed() {
-        return;
-    }
-    let view = model.view();
-    let settled: HashMap<&str, &ViewNode<S>> = model
-        .settled_view()
-        .nodes()
-        .iter()
-        .map(|node| (node.id.as_ref(), node))
-        .collect();
-    let opacities = view.effective_opacities();
-    let ids: HashSet<&str> = view.nodes().iter().map(|node| node.id.as_ref()).collect();
-    let mut reparent: Vec<(Entity, Option<NodeId>)> = Vec::new();
+fn look_changed<S>(
+    marker: &DragNode<S>,
+    node: &ViewNode<S>,
+    opacity: f32,
+    mode: Rendering,
+) -> bool {
+    marker.geometry != node.geometry
+        || marker.color != node.color
+        || style_changed(marker, node)
+        || (marker.opacity - opacity).abs() > f32::EPSILON
+        || marker.casts_shadow != node.casts_shadow
+        || marker.pickable != node.pickable
+        || marker.mode != mode
+        || marker.layer != node.layer
+        || marker.material != node.material
+}
 
-    for node in view.nodes() {
-        let opacity = opacities[node.id.as_ref()];
-        let parent = node
-            .parent
-            .clone()
-            .filter(|parent| ids.contains(parent.as_ref()));
-        let mode = looks.mode_of(node.rendering);
-        if let Some(entity) = entities.active.get(&node.id).copied() {
-            let Ok((mut marker, mut transform)) = nodes.get_mut(entity) else {
-                continue;
-            };
-            if *transform != node.transform {
-                *transform = node.transform;
-            }
-            let visibility_changed =
-                marker.visibility.hidden_by_preview || marker.visibility.declared != node.visible;
-            if visibility_changed {
-                let declared_changed = marker.visibility.declared != node.visible;
-                marker.visibility = NodeVisibility {
-                    declared: node.visible,
-                    hidden_by_preview: false,
-                };
-                let mut entity_commands = commands.entity(entity);
-                entity_commands.insert(marker.visibility.to_bevy());
-                if declared_changed {
-                    entity_commands.insert(pickable(node.pickable, node.visible));
-                }
-            }
-            // A node that first showed up in a preview the settled view has no scene for gets it
-            // once the settled view has one, and what the engine writes is written over it again.
-            if marker.scene == SceneState::Waiting
-                && let Some(scene) = settled
-                    .get(node.id.as_ref())
-                    .and_then(|node| node.scene.as_ref())
-            {
-                let apply = scene();
-                commands
-                    .entity(entity)
-                    .queue(move |mut entity: EntityWorldMut| apply(&mut entity))
-                    .insert(node.transform);
-                marker.scene = SceneState::Applied;
-            }
-            if marker.geometry != node.geometry
-                || marker.color != node.color
-                || style_changed(&marker, node)
-                || (marker.opacity - opacity).abs() > f32::EPSILON
-                || marker.casts_shadow != node.casts_shadow
-                || marker.pickable != node.pickable
-                || marker.mode != mode
-                || marker.layer != node.layer
-                || marker.material != node.material
-            {
-                let mut entity_commands = commands.entity(entity);
-                if marker.geometry != node.geometry || marker.mode != mode {
-                    looks.apply_mesh(&mut entity_commands, &node.geometry, mode);
-                }
-                if marker.layer != node.layer {
-                    entity_commands.insert(RenderLayers::layer(node.layer));
-                }
-                looks.sync_material(
-                    &mut entity_commands,
-                    Some(&marker.material),
-                    node,
-                    opacity,
-                    mode,
-                );
-                marker.geometry.clone_from(&node.geometry);
-                marker.color = node.color;
-                marker.opacity = opacity;
-                marker.casts_shadow = node.casts_shadow;
-                if marker.pickable != node.pickable {
-                    entity_commands.insert(pickable(node.pickable, node.visible));
-                    marker.pickable = node.pickable;
-                }
-                marker.mode = mode;
-                marker.layer = node.layer;
-                marker.material.clone_from(&node.material);
-                #[cfg(feature = "gradmesh")]
-                marker.style.clone_from(&node.style);
-            }
-            if marker.parent != parent {
-                marker.parent.clone_from(&parent);
-                reparent.push((entity, parent));
-            }
-        } else {
-            let scene = settled
-                .get(node.id.as_ref())
-                .and_then(|node| node.scene.as_ref());
-            let next_visibility = NodeVisibility {
-                declared: node.visible,
-                hidden_by_preview: false,
-            };
-            let recycled = loop {
-                let Some(candidate) = entities.pool.pop() else {
-                    break None;
-                };
-                if all_entities.contains(candidate) {
-                    break Some(candidate);
-                }
-            };
-            let mut entity_commands = if let Some(entity) = recycled {
-                commands.entity(entity)
-            } else {
-                commands.spawn_empty()
-            };
-            // The scene goes on first, so that what the engine writes is written over it.
-            if let Some(scene) = scene {
-                let apply = scene();
-                entity_commands.queue(move |mut entity: EntityWorldMut| apply(&mut entity));
-            }
-            entity_commands.insert((
-                Name::new(node.id.to_string()),
-                node.transform,
-                DragNode::<S> {
-                    id: node.id.clone(),
-                    parent: parent.clone(),
-                    geometry: node.geometry.clone(),
-                    color: node.color,
-                    #[cfg(feature = "gradmesh")]
-                    style: node.style.clone(),
-                    opacity,
-                    casts_shadow: node.casts_shadow,
-                    pickable: node.pickable,
-                    visibility: next_visibility,
-                    mode,
-                    layer: node.layer,
-                    material: node.material.clone(),
-                    scene: if scene.is_some() {
-                        SceneState::Applied
-                    } else {
-                        SceneState::Waiting
-                    },
-                    state: PhantomData,
-                },
-                next_visibility.to_bevy(),
-                RenderLayers::layer(node.layer),
-                pickable(node.pickable, node.visible),
-            ));
-            looks.apply_mesh(&mut entity_commands, &node.geometry, mode);
-            looks.sync_material(&mut entity_commands, None, node, opacity, mode);
-            let entity = entity_commands.id();
-            entities.active.insert(node.id.clone(), entity);
-            if parent.is_some() {
-                reparent.push((entity, parent));
-            }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cohesive per-node ECS update helper factored out of sync_nodes"
+)]
+fn update_existing_node<S: Clone + Send + Sync + 'static>(
+    commands: &mut Commands,
+    looks: &mut Looks,
+    settled: &HashMap<&str, &ViewNode<S>>,
+    entity: Entity,
+    marker: &mut DragNode<S>,
+    transform: &mut Transform,
+    node: &ViewNode<S>,
+    opacity: f32,
+    parent: Option<NodeId>,
+    mode: Rendering,
+    reparent: &mut Vec<(Entity, Option<NodeId>)>,
+) {
+    if *transform != node.transform {
+        *transform = node.transform;
+    }
+    let visibility_changed =
+        marker.visibility.hidden_by_preview || marker.visibility.declared != node.visible;
+    if visibility_changed {
+        let declared_changed = marker.visibility.declared != node.visible;
+        marker.visibility = NodeVisibility {
+            declared: node.visible,
+            hidden_by_preview: false,
+        };
+        let mut entity_commands = commands.entity(entity);
+        entity_commands.insert(marker.visibility.to_bevy());
+        if declared_changed {
+            entity_commands.insert(pickable(node.pickable, node.visible));
         }
     }
-
-    // Re-parenting happens before despawning/pooling so children of removed nodes are not despawned.
-    for (entity, parent) in reparent {
-        match parent.and_then(|parent| entities.active.get(&parent).copied()) {
-            Some(parent) => commands.entity(entity).insert(ChildOf(parent)),
-            None => commands.entity(entity).remove::<ChildOf>(),
-        };
+    // A node that first showed up in a preview the settled view has no scene for gets it once the
+    // settled view has one, and what the engine writes is written over it again.
+    if marker.scene == SceneState::Waiting
+        && let Some(scene) = settled
+            .get(node.id.as_ref())
+            .and_then(|settled_node| settled_node.scene.as_ref())
+    {
+        let apply = scene();
+        commands
+            .entity(entity)
+            .queue(move |mut entity: EntityWorldMut| apply(&mut entity))
+            .insert(node.transform);
+        marker.scene = SceneState::Applied;
     }
+    if look_changed(marker, node, opacity, mode) {
+        let mut entity_commands = commands.entity(entity);
+        if marker.geometry != node.geometry || marker.mode != mode {
+            looks.apply_mesh(&mut entity_commands, &node.geometry, mode);
+        }
+        if marker.layer != node.layer {
+            entity_commands.insert(RenderLayers::layer(node.layer));
+        }
+        looks.sync_material(
+            &mut entity_commands,
+            Some(&marker.material),
+            node,
+            opacity,
+            mode,
+        );
+        marker.geometry.clone_from(&node.geometry);
+        marker.color = node.color;
+        marker.opacity = opacity;
+        marker.casts_shadow = node.casts_shadow;
+        if marker.pickable != node.pickable {
+            entity_commands.insert(pickable(node.pickable, node.visible));
+            marker.pickable = node.pickable;
+        }
+        marker.mode = mode;
+        marker.layer = node.layer;
+        marker.material.clone_from(&node.material);
+        #[cfg(feature = "gradmesh")]
+        marker.style.clone_from(&node.style);
+    }
+    if marker.parent != parent {
+        marker.parent.clone_from(&parent);
+        reparent.push((entity, parent));
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cohesive node spawn/recycle helper factored out of sync_nodes"
+)]
+fn spawn_or_recycle_node<S: Clone + Send + Sync + 'static>(
+    commands: &mut Commands,
+    all_entities: &Entities,
+    entities: &mut NodeEntities<S>,
+    looks: &mut Looks,
+    settled: &HashMap<&str, &ViewNode<S>>,
+    node: &ViewNode<S>,
+    opacity: f32,
+    parent: Option<NodeId>,
+    mode: Rendering,
+    reparent: &mut Vec<(Entity, Option<NodeId>)>,
+) {
+    let scene = settled
+        .get(node.id.as_ref())
+        .and_then(|settled_node| settled_node.scene.as_ref());
+    let next_visibility = NodeVisibility {
+        declared: node.visible,
+        hidden_by_preview: false,
+    };
+    let recycled = loop {
+        let Some(candidate) = entities.pool.pop() else {
+            break None;
+        };
+        if all_entities.contains(candidate) {
+            break Some(candidate);
+        }
+    };
+    let mut entity_commands = if let Some(entity) = recycled {
+        commands.entity(entity)
+    } else {
+        commands.spawn_empty()
+    };
+    // The scene goes on first, so that what the engine writes is written over it.
+    if let Some(scene) = scene {
+        let apply = scene();
+        entity_commands.queue(move |mut entity: EntityWorldMut| apply(&mut entity));
+    }
+    entity_commands.insert((
+        Name::new(node.id.to_string()),
+        node.transform,
+        DragNode::<S> {
+            id: node.id.clone(),
+            parent: parent.clone(),
+            geometry: node.geometry.clone(),
+            color: node.color,
+            #[cfg(feature = "gradmesh")]
+            style: node.style.clone(),
+            opacity,
+            casts_shadow: node.casts_shadow,
+            pickable: node.pickable,
+            visibility: next_visibility,
+            mode,
+            layer: node.layer,
+            material: node.material.clone(),
+            scene: if scene.is_some() {
+                SceneState::Applied
+            } else {
+                SceneState::Waiting
+            },
+            state: PhantomData,
+        },
+        next_visibility.to_bevy(),
+        RenderLayers::layer(node.layer),
+        pickable(node.pickable, node.visible),
+    ));
+    looks.apply_mesh(&mut entity_commands, &node.geometry, mode);
+    looks.sync_material(&mut entity_commands, None, node, opacity, mode);
+    let entity = entity_commands.id();
+    entities.active.insert(node.id.clone(), entity);
+    if parent.is_some() {
+        reparent.push((entity, parent));
+    }
+}
+
+fn retire_missing_nodes<S: Clone + Send + Sync + 'static>(
+    commands: &mut Commands,
+    entities: &mut NodeEntities<S>,
+    nodes: &mut Query<(&mut DragNode<S>, &mut Transform)>,
+    ids: &HashSet<&str>,
+    dragged: Option<&str>,
+) {
     // The entity being dragged keeps receiving pointer events, so it must outlive a preview that
     // removes its node (for example while hovering a trash bin). It is hidden instead.
-    let dragged = model.dragged_node();
     let mut to_despawn = Vec::new();
     let mut to_pool = Vec::new();
     let pooled_now = entities.pool.len();
@@ -373,6 +379,84 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
         // A node whose ancestor is removed too goes down with it, so its entity may already be gone.
         commands.entity(entity).try_despawn();
     }
+}
+
+/// Spawns, updates and despawns entities so they show the current view.
+pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
+    mut commands: Commands,
+    all_entities: &Entities,
+    model: Res<DragModel<S>>,
+    mut entities: ResMut<NodeEntities<S>>,
+    mut looks: Looks,
+    mut nodes: Query<(&mut DragNode<S>, &mut Transform)>,
+) {
+    if !model.is_changed() {
+        return;
+    }
+    let view = model.view();
+    let settled: HashMap<&str, &ViewNode<S>> = model
+        .settled_view()
+        .nodes()
+        .iter()
+        .map(|node| (node.id.as_ref(), node))
+        .collect();
+    let opacities = view.effective_opacities();
+    let ids: HashSet<&str> = view.nodes().iter().map(|node| node.id.as_ref()).collect();
+    let mut reparent: Vec<(Entity, Option<NodeId>)> = Vec::new();
+
+    for node in view.nodes() {
+        let opacity = opacities[node.id.as_ref()];
+        let parent = node
+            .parent
+            .clone()
+            .filter(|parent| ids.contains(parent.as_ref()));
+        let mode = looks.mode_of(node.rendering);
+        if let Some(entity) = entities.active.get(&node.id).copied() {
+            if let Ok((mut marker, mut transform)) = nodes.get_mut(entity) {
+                update_existing_node(
+                    &mut commands,
+                    &mut looks,
+                    &settled,
+                    entity,
+                    &mut marker,
+                    &mut transform,
+                    node,
+                    opacity,
+                    parent,
+                    mode,
+                    &mut reparent,
+                );
+            }
+        } else {
+            spawn_or_recycle_node(
+                &mut commands,
+                all_entities,
+                &mut entities,
+                &mut looks,
+                &settled,
+                node,
+                opacity,
+                parent,
+                mode,
+                &mut reparent,
+            );
+        }
+    }
+
+    // Re-parenting happens before despawning/pooling so children of removed nodes are not despawned.
+    for (entity, parent) in reparent {
+        match parent.and_then(|parent| entities.active.get(&parent).copied()) {
+            Some(parent) => commands.entity(entity).insert(ChildOf(parent)),
+            None => commands.entity(entity).remove::<ChildOf>(),
+        };
+    }
+    retire_missing_nodes(
+        &mut commands,
+        &mut entities,
+        &mut nodes,
+        &ids,
+        model.dragged_node(),
+    );
 }
 
 #[cfg(all(test, feature = "gradmesh"))]

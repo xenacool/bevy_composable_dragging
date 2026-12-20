@@ -309,8 +309,154 @@ fn try_touch_slop_press<S: Clone + Send + Sync + 'static>(
     false
 }
 
+/// Tracks active touch fingers and cancels any touch drag on multi-touch handoff.
+/// Returns `true` when the event is suppressed and should not be processed further.
+fn handle_multi_touch<S: Clone + Send + Sync + 'static>(
+    event: &PointerInput,
+    touch_cfg: TouchConfig,
+    input_state: &mut DragInputState<S>,
+    model: &mut DragModel<S>,
+) -> bool {
+    let PointerId::Touch(finger_id) = event.pointer_id else {
+        return false;
+    };
+    match event.action {
+        PointerAction::Press(_) => {
+            if !input_state.active_touches.contains(&finger_id) {
+                input_state.active_touches.push(finger_id);
+            }
+            if touch_cfg.cancel_on_multi_touch && input_state.active_touches.len() >= 2 {
+                input_state.multi_touch_suppressed = true;
+                if matches!(input_state.active_pointer, Some(PointerId::Touch(_)))
+                    || input_state.slop_touch_pointer.is_some()
+                {
+                    model.cancel_drag();
+                    model.cancel_pending();
+                    input_state.active_pointer = None;
+                    input_state.slop_touch_pointer = None;
+                }
+                return true;
+            }
+            false
+        }
+        PointerAction::Release(_) | PointerAction::Cancel => {
+            input_state.active_touches.retain(|id| *id != finger_id);
+            if input_state.multi_touch_suppressed {
+                if input_state.active_touches.is_empty() {
+                    input_state.multi_touch_suppressed = false;
+                }
+                return true;
+            }
+            false
+        }
+        PointerAction::Move { .. } | PointerAction::Scroll { .. } => {
+            input_state.multi_touch_suppressed
+        }
+    }
+}
+
+/// Drives a touch gesture acquired via hit-slop (where mesh picking missed the entity).
+/// Returns `true` if the event was consumed.
+fn drive_slop_touch_event<S: Clone + Send + Sync + 'static>(
+    event: &PointerInput,
+    cameras: &InputCameras,
+    input_state: &mut DragInputState<S>,
+    model: &mut DragModel<S>,
+) -> bool {
+    if input_state.slop_touch_pointer != Some(event.pointer_id) {
+        return false;
+    }
+    match event.action {
+        PointerAction::Move { .. } if !model.is_click_locked() => {
+            if model.pending_node().is_some() {
+                let _ = model.start_drag();
+            }
+            if let Some(camera) = model.drag_camera()
+                && let Ok((_, cam, transform, _, _)) = cameras.get(camera)
+                && let Ok(ray) = cam.viewport_to_world(transform, event.location.position)
+            {
+                model.drive(ray);
+            }
+            true
+        }
+        PointerAction::Release(PointerButton::Primary) => {
+            input_state.slop_touch_pointer = None;
+            if model.is_dragging() && !model.is_click_locked() {
+                model.drop_drag();
+                input_state.active_pointer = None;
+            } else if let Some(camera) = model.pending_camera()
+                && let Ok((_, cam, transform, _, _)) = cameras.get(camera)
+                && let Ok(ray) = cam.viewport_to_world(transform, event.location.position)
+                && model.tap(ray)
+                && !model.is_click_locked()
+            {
+                input_state.active_pointer = None;
+            }
+            true
+        }
+        PointerAction::Cancel => {
+            input_state.slop_touch_pointer = None;
+            model.cancel_drag();
+            model.cancel_pending();
+            input_state.active_pointer = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Drives an active click-locked gesture for `event`.
+fn drive_click_locked_event<S: Clone + Send + Sync + 'static>(
+    event: &PointerInput,
+    cameras: &InputCameras,
+    drop_targets: &Query<(), DropTargetFilter<S>>,
+    hover_map: Option<&HoverMap>,
+    input_state: &mut DragInputState<S>,
+    model: &mut DragModel<S>,
+) {
+    match event.action {
+        PointerAction::Move { .. } => {
+            if let Some(camera) = model.drag_camera()
+                && let Ok((_, cam, transform, _, _)) = cameras.get(camera)
+                && let Ok(ray) = cam.viewport_to_world(transform, event.location.position)
+            {
+                model.drive(ray);
+            }
+        }
+        PointerAction::Press(PointerButton::Primary) => {
+            // Clicking an external pickable target (neither a `DragNode<S>` nor the background
+            // `Window` hit emitted over empty space) must not drop through onto the scene behind
+            // it; clicking empty space or any `DragNode<S>` drops normally.
+            let hit_external = hover_map
+                .and_then(|map| map.get(&event.pointer_id))
+                .is_some_and(|hits| hits.keys().any(|entity| drop_targets.get(*entity).is_err()));
+            if hit_external {
+                return;
+            }
+            if let Some(camera) = model.drag_camera()
+                && let Ok((_, cam, transform, _, _)) = cameras.get(camera)
+                && let Ok(ray) = cam.viewport_to_world(transform, event.location.position)
+            {
+                model.drive(ray);
+            }
+            model.drop_drag();
+            input_state.active_pointer = None;
+            input_state.suppressed_pointer = Some(event.pointer_id);
+        }
+        PointerAction::Cancel => {
+            model.cancel_drag();
+            input_state.active_pointer = None;
+        }
+        _ => {}
+    }
+}
+
 /// Drives click-lock sessions, multi-touch camera handoff, and touch hit-slop presses from raw
 /// [`PointerInput`] messages after `generate_hovermap` and before `pointer_events`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy system parameters for click-lock, hover inspection, and touch hit-slop"
+)]
 pub(crate) fn drive_click_lock<S: Clone + Send + Sync + 'static>(
     mut events: MessageReader<PointerInput>,
     cameras: InputCameras,
@@ -325,90 +471,14 @@ pub(crate) fn drive_click_lock<S: Clone + Send + Sync + 'static>(
 ) {
     let touch_cfg = touch_config.map_or_else(TouchConfig::default, |cfg| *cfg);
     let primary_window = primary_windows.single().ok();
+    let hover = hover_map.as_deref();
     for event in events.read() {
-        // Track active touch fingers and perform multi-touch rollback before any observers run.
-        if let PointerId::Touch(finger_id) = event.pointer_id {
-            match event.action {
-                PointerAction::Press(_) => {
-                    if !input_state.active_touches.contains(&finger_id) {
-                        input_state.active_touches.push(finger_id);
-                    }
-                    if touch_cfg.cancel_on_multi_touch && input_state.active_touches.len() >= 2 {
-                        input_state.multi_touch_suppressed = true;
-                        if matches!(input_state.active_pointer, Some(PointerId::Touch(_)))
-                            || input_state.slop_touch_pointer.is_some()
-                        {
-                            model.cancel_drag();
-                            model.cancel_pending();
-                            input_state.active_pointer = None;
-                            input_state.slop_touch_pointer = None;
-                        }
-                        continue;
-                    }
-                }
-                PointerAction::Release(_) | PointerAction::Cancel => {
-                    input_state.active_touches.retain(|id| *id != finger_id);
-                    if input_state.multi_touch_suppressed {
-                        if input_state.active_touches.is_empty() {
-                            input_state.multi_touch_suppressed = false;
-                        }
-                        continue;
-                    }
-                }
-                PointerAction::Move { .. } | PointerAction::Scroll { .. } => {
-                    if input_state.multi_touch_suppressed {
-                        continue;
-                    }
-                }
-            }
-        }
-
-        if input_state.suppressed_pointer == Some(event.pointer_id) {
+        if handle_multi_touch(event, touch_cfg, &mut input_state, &mut model)
+            || input_state.suppressed_pointer == Some(event.pointer_id)
+            || drive_slop_touch_event(event, &cameras, &mut input_state, &mut model)
+        {
             continue;
         }
-
-        // Drive an active touch gesture acquired via hit-slop (mesh picking missed the node, so
-        // `PointerDrag*` / `PointerClick` observers will not fire on that `DragNode<S>`).
-        if input_state.slop_touch_pointer == Some(event.pointer_id) {
-            match event.action {
-                PointerAction::Move { .. } if !model.is_click_locked() => {
-                    if model.pending_node().is_some() {
-                        let _ = model.start_drag();
-                    }
-                    if let Some(camera) = model.drag_camera()
-                        && let Ok((_, cam, transform, _, _)) = cameras.get(camera)
-                        && let Ok(ray) = cam.viewport_to_world(transform, event.location.position)
-                    {
-                        model.drive(ray);
-                    }
-                    continue;
-                }
-                PointerAction::Release(PointerButton::Primary) => {
-                    input_state.slop_touch_pointer = None;
-                    if model.is_dragging() && !model.is_click_locked() {
-                        model.drop_drag();
-                        input_state.active_pointer = None;
-                    } else if let Some(camera) = model.pending_camera()
-                        && let Ok((_, cam, transform, _, _)) = cameras.get(camera)
-                        && let Ok(ray) = cam.viewport_to_world(transform, event.location.position)
-                        && model.tap(ray)
-                        && !model.is_click_locked()
-                    {
-                        input_state.active_pointer = None;
-                    }
-                    continue;
-                }
-                PointerAction::Cancel => {
-                    input_state.slop_touch_pointer = None;
-                    model.cancel_drag();
-                    model.cancel_pending();
-                    input_state.active_pointer = None;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-
         // Touch hit-slop fallback: when a single touch presses without hitting any `DragNode<S>`
         // or external pickable widget, test draggable nodes with inflated touch bounds.
         if matches!(event.pointer_id, PointerId::Touch(_))
@@ -417,7 +487,7 @@ pub(crate) fn drive_click_lock<S: Clone + Send + Sync + 'static>(
             && model.pending_node().is_none()
             && touch_cfg.has_slop()
         {
-            let pointer_hits = hover_map.as_ref().and_then(|map| map.get(&event.pointer_id));
+            let pointer_hits = hover.and_then(|map| map.get(&event.pointer_id));
             let hit_drag_node = pointer_hits
                 .is_some_and(|hits| hits.keys().any(|entity| drag_nodes.get(*entity).is_ok()));
             let hit_external = pointer_hits
@@ -438,52 +508,21 @@ pub(crate) fn drive_click_lock<S: Clone + Send + Sync + 'static>(
                 continue;
             }
         }
-
-        if !model.is_click_locked() {
-            continue;
-        }
-        if input_state
-            .active_pointer
-            .is_some_and(|active| active != event.pointer_id)
+        if !model.is_click_locked()
+            || input_state
+                .active_pointer
+                .is_some_and(|active| active != event.pointer_id)
         {
             continue;
         }
-        match event.action {
-            PointerAction::Move { .. } => {
-                if let Some(camera) = model.drag_camera()
-                    && let Ok((_, cam, transform, _, _)) = cameras.get(camera)
-                    && let Ok(ray) = cam.viewport_to_world(transform, event.location.position)
-                {
-                    model.drive(ray);
-                }
-            }
-            PointerAction::Press(PointerButton::Primary) => {
-                // Clicking an external pickable target (neither a `DragNode<S>` nor the background
-                // `Window` hit emitted over empty space) must not drop through onto the scene
-                // behind it; clicking empty space or any `DragNode<S>` drops normally.
-                let hit_external = hover_map
-                    .as_ref()
-                    .and_then(|map| map.get(&event.pointer_id))
-                    .is_some_and(|hits| hits.keys().any(|entity| drop_targets.get(*entity).is_err()));
-                if hit_external {
-                    continue;
-                }
-                if let Some(camera) = model.drag_camera()
-                    && let Ok((_, cam, transform, _, _)) = cameras.get(camera)
-                    && let Ok(ray) = cam.viewport_to_world(transform, event.location.position)
-                {
-                    model.drive(ray);
-                }
-                model.drop_drag();
-                input_state.active_pointer = None;
-                input_state.suppressed_pointer = Some(event.pointer_id);
-            }
-            PointerAction::Cancel => {
-                model.cancel_drag();
-                input_state.active_pointer = None;
-            }
-            _ => {}
-        }
+        drive_click_locked_event(
+            event,
+            &cameras,
+            &drop_targets,
+            hover,
+            &mut input_state,
+            &mut model,
+        );
     }
 }
 

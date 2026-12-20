@@ -150,6 +150,48 @@ fn snap_value(value: f32, step: Option<f32>, min: f32, max: f32) -> f32 {
     v.clamp(min, max)
 }
 
+fn normalized_fraction(value: f32, min: f32, span: f32, fallback: f32) -> f32 {
+    if span > f32::EPSILON {
+        (value - min) / span
+    } else {
+        fallback
+    }
+}
+
+fn oriented_size(orientation: Orientation, along: f32, across: f32) -> Vec2 {
+    match orientation {
+        Orientation::Horizontal => Vec2::new(along, across),
+        Orientation::Vertical => Vec2::new(across, along),
+    }
+}
+
+fn build_track_node<S>(
+    id: &str,
+    center: Vec2,
+    track_size: Vec2,
+    thickness: f32,
+    style: WidgetStyle,
+) -> ViewNode<S> {
+    let track_mat = SdfShape::rect(track_size)
+        .with_corner_radius(thickness * 0.5)
+        .with_color(style.track_color)
+        .with_border(style.border_width * 0.6, style.border_color);
+    style_node(
+        ViewNode::sdf(format!("{id}-track"), track_mat)
+            .at_xy(center)
+            .pickable(false),
+        style,
+        style.depth,
+    )
+}
+
+fn thumb_material(thumb_radius: f32, style: WidgetStyle) -> SdfMaterial2d {
+    SdfShape::ellipse(Vec2::splat(thumb_radius * 2.0))
+        .with_shade(0.16)
+        .with_color(style.thumb_color)
+        .with_border(style.border_width, style.accent_color)
+}
+
 fn style_node<S>(node: ViewNode<S>, style: WidgetStyle, z: f32) -> ViewNode<S> {
     node.with_z(z)
         .on_layer(style.layer)
@@ -250,39 +292,21 @@ impl<S: Clone + Send + Sync + 'static> Slider<S> {
         let (min, max) = self.range;
         let span = max - min;
         let current = self.lens.get(state).clamp(min, max);
-        let t = if span > f32::EPSILON {
-            (current - min) / span
-        } else {
-            0.0
-        };
-        let half = self.length * 0.5;
+        let t = normalized_fraction(current, min, span, 0.0);
         let axis_2d = self.orientation.unit_2d();
-        let start = self.center - axis_2d * half;
+        let start = self.center - axis_2d * (self.length * 0.5);
         let thumb_xy = start + axis_2d * (t * self.length);
-        let track_size = match self.orientation {
-            Orientation::Horizontal => Vec2::new(self.length, self.thickness),
-            Orientation::Vertical => Vec2::new(self.thickness, self.length),
-        };
         let fill_len = (t * self.length).max(self.thickness * 0.5);
         let fill_center = start + axis_2d * (fill_len * 0.5);
-        let fill_size = match self.orientation {
-            Orientation::Horizontal => Vec2::new(fill_len, self.thickness),
-            Orientation::Vertical => Vec2::new(self.thickness, fill_len),
-        };
 
-        let track_mat = SdfShape::rect(track_size)
-            .with_corner_radius(self.thickness * 0.5)
-            .with_color(self.style.track_color)
-            .with_border(self.style.border_width * 0.6, self.style.border_color);
-        let track = style_node(
-            ViewNode::sdf(format!("{}-track", self.id), track_mat)
-                .at_xy(self.center)
-                .pickable(false),
+        let track = build_track_node(
+            &self.id,
+            self.center,
+            oriented_size(self.orientation, self.length, self.thickness),
+            self.thickness,
             self.style,
-            self.style.depth,
         );
-
-        let fill_mat = SdfShape::rect(fill_size)
+        let fill_mat = SdfShape::rect(oriented_size(self.orientation, fill_len, self.thickness))
             .with_corner_radius(self.thickness * 0.5)
             .with_color(self.style.accent_color);
         let fill = style_node(
@@ -292,11 +316,13 @@ impl<S: Clone + Send + Sync + 'static> Slider<S> {
             self.style,
             self.style.depth + 0.04,
         );
+        let thumb = self.build_thumb(t, thumb_xy);
+        vec![track, fill, thumb]
+    }
 
-        let thumb_mat = SdfShape::ellipse(Vec2::splat(self.thumb_radius * 2.0))
-            .with_shade(0.16)
-            .with_color(self.style.thumb_color)
-            .with_border(self.style.border_width, self.style.accent_color);
+    fn build_thumb(&self, t: f32, thumb_xy: Vec2) -> ViewNode<S> {
+        let (min, max) = self.range;
+        let span = max - min;
         let lens = self.lens.clone();
         let length = self.length;
         let step = self.step;
@@ -304,36 +330,37 @@ impl<S: Clone + Send + Sync + 'static> Slider<S> {
         let max_delta = (1.0 - t) * length;
         let thumb_pos = thumb_xy.extend(self.style.depth + 0.12);
         let axis = self.orientation.dir();
-        let thumb = style_node(
-            ViewNode::sdf(format!("{}-thumb", self.id), thumb_mat)
-                .at_xy(thumb_xy)
-                .draggable_in(DragSpace::axis(thumb_pos, axis), move || {
-                    let lens = lens.clone();
-                    let mut tracked = along_axis(move |s: &S, delta: f32| {
-                        let base = lens.get(s).clamp(min, max);
-                        let raw = if span > f32::EPSILON {
-                            base + (delta / length) * span
-                        } else {
-                            min
-                        };
-                        lens.set(s, snap_value(raw, step, min, max))
-                    })
-                    .clamp(min_delta, max_delta);
-                    if let Some(domain_step) = step
-                        && span > f32::EPSILON
-                    {
-                        let world_step = (domain_step / span) * length;
-                        if world_step > f32::EPSILON {
-                            tracked = tracked.snap(Snap::step(world_step));
-                        }
+        style_node(
+            ViewNode::sdf(
+                format!("{}-thumb", self.id),
+                thumb_material(self.thumb_radius, self.style),
+            )
+            .at_xy(thumb_xy)
+            .draggable_in(DragSpace::axis(thumb_pos, axis), move || {
+                let lens = lens.clone();
+                let mut tracked = along_axis(move |s: &S, delta: f32| {
+                    let base = lens.get(s).clamp(min, max);
+                    let raw = if span > f32::EPSILON {
+                        base + (delta / length) * span
+                    } else {
+                        min
+                    };
+                    lens.set(s, snap_value(raw, step, min, max))
+                })
+                .clamp(min_delta, max_delta);
+                if let Some(domain_step) = step
+                    && span > f32::EPSILON
+                {
+                    let world_step = (domain_step / span) * length;
+                    if world_step > f32::EPSILON {
+                        tracked = tracked.snap(Snap::step(world_step));
                     }
-                    tracked.into()
-                }),
+                }
+                tracked.into()
+            }),
             self.style,
             self.style.depth + 0.12,
-        );
-
-        vec![track, fill, thumb]
+        )
     }
 
     /// Appends this slider's nodes directly into `view`.
@@ -460,101 +487,97 @@ impl<S: Clone + Send + Sync + 'static> RangeSlider<S> {
     pub fn build(&self, state: &S) -> Vec<ViewNode<S>> {
         let (min, max) = self.range;
         let span = max - min;
-        let gap = self.min_gap.min(span);
         let (lo, hi) = self.clamp_pair(self.lens.get(state));
-        let (t_lo, t_hi) = if span > f32::EPSILON {
-            ((lo - min) / span, (hi - min) / span)
-        } else {
-            (0.0, 0.0)
-        };
+        let t_lo = normalized_fraction(lo, min, span, 0.0);
+        let t_hi = normalized_fraction(hi, min, span, 0.0);
 
-        let half = self.length * 0.5;
         let axis_2d = self.orientation.unit_2d();
-        let axis = self.orientation.dir();
-        let start = self.center - axis_2d * half;
+        let start = self.center - axis_2d * (self.length * 0.5);
         let lo_xy = start + axis_2d * (t_lo * self.length);
         let hi_xy = start + axis_2d * (t_hi * self.length);
         let span_xy = lo_xy.midpoint(hi_xy);
         let span_len = ((t_hi - t_lo) * self.length).max(self.thickness * 0.5);
 
-        let track_size = match self.orientation {
-            Orientation::Horizontal => Vec2::new(self.length, self.thickness),
-            Orientation::Vertical => Vec2::new(self.thickness, self.length),
-        };
-        let span_size = match self.orientation {
-            Orientation::Horizontal => Vec2::new(span_len, self.thickness),
-            Orientation::Vertical => Vec2::new(self.thickness, span_len),
-        };
-
-        let track_mat = SdfShape::rect(track_size)
-            .with_corner_radius(self.thickness * 0.5)
-            .with_color(self.style.track_color)
-            .with_border(self.style.border_width * 0.6, self.style.border_color);
-        let track = style_node(
-            ViewNode::sdf(format!("{}-track", self.id), track_mat)
-                .at_xy(self.center)
-                .pickable(false),
+        let track = build_track_node(
+            &self.id,
+            self.center,
+            oriented_size(self.orientation, self.length, self.thickness),
+            self.thickness,
             self.style,
-            self.style.depth,
         );
+        let span_node = self.build_span_node(span_xy, span_len, t_lo, t_hi);
+        let thumb_mat = thumb_material(self.thumb_radius, self.style);
+        let lo_thumb = self.build_lo_thumb(lo_xy, lo, hi, t_lo, thumb_mat.clone());
+        let hi_thumb = self.build_hi_thumb(hi_xy, lo, hi, t_hi, thumb_mat);
+        vec![track, span_node, lo_thumb, hi_thumb]
+    }
 
-        let span_mat = SdfShape::rect(span_size)
+    fn build_span_node(&self, span_xy: Vec2, span_len: f32, t_lo: f32, t_hi: f32) -> ViewNode<S> {
+        let (min, max) = self.range;
+        let span = max - min;
+        let span_mat = SdfShape::rect(oriented_size(self.orientation, span_len, self.thickness))
             .with_corner_radius(self.thickness * 0.5)
             .with_color(self.style.accent_color);
-        let span_pos = span_xy.extend(self.style.depth + 0.05);
         let mut span_node = style_node(
             ViewNode::sdf(format!("{}-span", self.id), span_mat).at_xy(span_xy),
             self.style,
             self.style.depth + 0.05,
         );
-        if self.draggable_span {
-            let lens = self.lens.clone();
-            let length = self.length;
-            let min_shift_world = -t_lo * length;
-            let max_shift_world = (1.0 - t_hi) * length;
-            span_node = span_node.draggable_in(DragSpace::axis(span_pos, axis), move || {
-                let lens = lens.clone();
-                along_axis(move |s: &S, delta: f32| {
-                    let (cur_lo, cur_hi) = lens.get(s);
-                    let cur_lo = cur_lo.clamp(min, max);
-                    let cur_hi = cur_hi.clamp(cur_lo, max);
-                    let domain_delta = if span > f32::EPSILON {
-                        (delta / length) * span
-                    } else {
-                        0.0
-                    };
-                    // Clamp shift so the active span width `(cur_hi - cur_lo)` is conserved exactly.
-                    let clamped_shift = domain_delta.clamp(min - cur_lo, max - cur_hi);
-                    lens.set(
-                        s,
-                        (
-                            (cur_lo + clamped_shift).clamp(min, max),
-                            (cur_hi + clamped_shift).clamp(min, max),
-                        ),
-                    )
-                })
-                .clamp(min_shift_world, max_shift_world)
-                .into()
-            });
-        } else {
-            span_node = span_node.pickable(false);
+        if !self.draggable_span {
+            return span_node.pickable(false);
         }
+        let lens = self.lens.clone();
+        let length = self.length;
+        let span_pos = span_xy.extend(self.style.depth + 0.05);
+        let axis = self.orientation.dir();
+        span_node = span_node.draggable_in(DragSpace::axis(span_pos, axis), move || {
+            let lens = lens.clone();
+            along_axis(move |s: &S, delta: f32| {
+                let (cur_lo, cur_hi) = lens.get(s);
+                let cur_lo = cur_lo.clamp(min, max);
+                let cur_hi = cur_hi.clamp(cur_lo, max);
+                let domain_delta = if span > f32::EPSILON {
+                    (delta / length) * span
+                } else {
+                    0.0
+                };
+                // Clamp shift so the active span width `(cur_hi - cur_lo)` is conserved exactly.
+                let clamped_shift = domain_delta.clamp(min - cur_lo, max - cur_hi);
+                lens.set(
+                    s,
+                    (
+                        (cur_lo + clamped_shift).clamp(min, max),
+                        (cur_hi + clamped_shift).clamp(min, max),
+                    ),
+                )
+            })
+            .clamp(-t_lo * length, (1.0 - t_hi) * length)
+            .into()
+        });
+        span_node
+    }
 
-        let thumb_mat = SdfShape::ellipse(Vec2::splat(self.thumb_radius * 2.0))
-            .with_shade(0.16)
-            .with_color(self.style.thumb_color)
-            .with_border(self.style.border_width, self.style.accent_color);
-
-        let lo_pos = lo_xy.extend(self.style.depth + 0.14);
-        let lo_lens = self.lens.clone();
+    fn build_lo_thumb(
+        &self,
+        lo_xy: Vec2,
+        lo: f32,
+        hi: f32,
+        t_lo: f32,
+        thumb_mat: SdfMaterial2d,
+    ) -> ViewNode<S> {
+        let (min, max) = self.range;
+        let span = max - min;
+        let gap = self.min_gap.min(span);
+        let lens = self.lens.clone();
         let length = self.length;
         let lo_min_delta = -t_lo * length;
         let lo_max_delta = ((hi - gap - lo).max(0.0) / span.max(f32::EPSILON)) * length;
-        let lo_thumb = style_node(
-            ViewNode::sdf(format!("{}-lo", self.id), thumb_mat.clone())
+        let lo_pos = lo_xy.extend(self.style.depth + 0.14);
+        style_node(
+            ViewNode::sdf(format!("{}-lo", self.id), thumb_mat)
                 .at_xy(lo_xy)
-                .draggable_in(DragSpace::axis(lo_pos, axis), move || {
-                    let lens = lo_lens.clone();
+                .draggable_in(DragSpace::axis(lo_pos, self.orientation.dir()), move || {
+                    let lens = lens.clone();
                     along_axis(move |s: &S, delta: f32| {
                         let (cur_lo, cur_hi) = lens.get(s);
                         let cur_hi = cur_hi.clamp(min + gap, max);
@@ -571,17 +594,30 @@ impl<S: Clone + Send + Sync + 'static> RangeSlider<S> {
                 }),
             self.style,
             self.style.depth + 0.14,
-        );
+        )
+    }
 
-        let hi_pos = hi_xy.extend(self.style.depth + 0.16);
-        let hi_lens = self.lens.clone();
+    fn build_hi_thumb(
+        &self,
+        hi_xy: Vec2,
+        lo: f32,
+        hi: f32,
+        t_hi: f32,
+        thumb_mat: SdfMaterial2d,
+    ) -> ViewNode<S> {
+        let (min, max) = self.range;
+        let span = max - min;
+        let gap = self.min_gap.min(span);
+        let lens = self.lens.clone();
+        let length = self.length;
         let hi_min_delta = -((hi - (lo + gap)).max(0.0) / span.max(f32::EPSILON)) * length;
         let hi_max_delta = (1.0 - t_hi) * length;
-        let hi_thumb = style_node(
+        let hi_pos = hi_xy.extend(self.style.depth + 0.16);
+        style_node(
             ViewNode::sdf(format!("{}-hi", self.id), thumb_mat)
                 .at_xy(hi_xy)
-                .draggable_in(DragSpace::axis(hi_pos, axis), move || {
-                    let lens = hi_lens.clone();
+                .draggable_in(DragSpace::axis(hi_pos, self.orientation.dir()), move || {
+                    let lens = lens.clone();
                     along_axis(move |s: &S, delta: f32| {
                         let (cur_lo, cur_hi) = lens.get(s);
                         let cur_lo = cur_lo.clamp(min, max - gap);
@@ -598,9 +634,7 @@ impl<S: Clone + Send + Sync + 'static> RangeSlider<S> {
                 }),
             self.style,
             self.style.depth + 0.16,
-        );
-
-        vec![track, span_node, lo_thumb, hi_thumb]
+        )
     }
 
     /// Appends this range slider's nodes directly into `view`.
@@ -784,20 +818,10 @@ impl<S: Clone + Send + Sync + 'static> XyPad<S> {
     pub fn build(&self, state: &S) -> Vec<ViewNode<S>> {
         let (x_min, x_max) = self.x_range;
         let (y_min, y_max) = self.y_range;
-        let x_span = x_max - x_min;
-        let y_span = y_max - y_min;
         let raw = self.lens.get(state);
         let cur = Vec2::new(raw.x.clamp(x_min, x_max), raw.y.clamp(y_min, y_max));
-        let tx = if x_span > f32::EPSILON {
-            (cur.x - x_min) / x_span
-        } else {
-            0.5
-        };
-        let ty = if y_span > f32::EPSILON {
-            (cur.y - y_min) / y_span
-        } else {
-            0.5
-        };
+        let tx = normalized_fraction(cur.x, x_min, x_max - x_min, 0.5);
+        let ty = normalized_fraction(cur.y, y_min, y_max - y_min, 0.5);
 
         let inset = self.thumb_radius.min(self.size.min_element() * 0.4);
         let usable = (self.size - Vec2::splat(inset * 2.0)).max(Vec2::splat(1.0));
@@ -815,7 +839,12 @@ impl<S: Clone + Send + Sync + 'static> XyPad<S> {
             self.style,
             self.style.depth,
         );
+        let (guide_h, guide_v) = self.build_guides(usable, thumb_xy);
+        let thumb = self.build_thumb(usable, thumb_xy);
+        vec![bg, guide_h, guide_v, thumb]
+    }
 
+    fn build_guides(&self, usable: Vec2, thumb_xy: Vec2) -> (ViewNode<S>, ViewNode<S>) {
         let guide_color = self.style.accent_color.with_alpha(0.32);
         let guide_h = style_node(
             ViewNode::sdf(
@@ -837,46 +866,49 @@ impl<S: Clone + Send + Sync + 'static> XyPad<S> {
             self.style,
             self.style.depth + 0.04,
         );
+        (guide_h, guide_v)
+    }
 
-        let thumb_mat = SdfShape::ellipse(Vec2::splat(self.thumb_radius * 2.0))
-            .with_shade(0.16)
-            .with_color(self.style.thumb_color)
-            .with_border(self.style.border_width, self.style.accent_color);
+    fn build_thumb(&self, usable: Vec2, thumb_xy: Vec2) -> ViewNode<S> {
+        let (x_min, x_max) = self.x_range;
+        let (y_min, y_max) = self.y_range;
+        let (x_span, y_span) = (x_max - x_min, y_max - y_min);
         let lens = self.lens.clone();
         let step = self.step;
-        let thumb = style_node(
-            ViewNode::sdf(format!("{}-thumb", self.id), thumb_mat)
-                .at_xy(thumb_xy)
-                .draggable_in(DragSpace::world_plane(self.style.depth + 0.12), move || {
-                    let lens = lens.clone();
-                    across_plane(move |s: &S, delta: Vec3| {
-                        let base = lens.get(s);
-                        let bx = base.x.clamp(x_min, x_max);
-                        let by = base.y.clamp(y_min, y_max);
-                        let nx = if x_span > f32::EPSILON {
-                            bx + (delta.x / usable.x) * x_span
-                        } else {
-                            x_min
-                        };
-                        let ny = if y_span > f32::EPSILON {
-                            by + (delta.y / usable.y) * y_span
-                        } else {
-                            y_min
-                        };
-                        let next = Vec2::new(
-                            snap_value(nx, step.map(|st| st.x), x_min, x_max),
-                            snap_value(ny, step.map(|st| st.y), y_min, y_max),
-                        );
-                        lens.set(s, next)
-                    })
-                    .with_measured_gap()
-                    .into()
-                }),
+        style_node(
+            ViewNode::sdf(
+                format!("{}-thumb", self.id),
+                thumb_material(self.thumb_radius, self.style),
+            )
+            .at_xy(thumb_xy)
+            .draggable_in(DragSpace::world_plane(self.style.depth + 0.12), move || {
+                let lens = lens.clone();
+                across_plane(move |s: &S, delta: Vec3| {
+                    let base = lens.get(s);
+                    let bx = base.x.clamp(x_min, x_max);
+                    let by = base.y.clamp(y_min, y_max);
+                    let nx = if x_span > f32::EPSILON {
+                        bx + (delta.x / usable.x) * x_span
+                    } else {
+                        x_min
+                    };
+                    let ny = if y_span > f32::EPSILON {
+                        by + (delta.y / usable.y) * y_span
+                    } else {
+                        y_min
+                    };
+                    let next = Vec2::new(
+                        snap_value(nx, step.map(|st| st.x), x_min, x_max),
+                        snap_value(ny, step.map(|st| st.y), y_min, y_max),
+                    );
+                    lens.set(s, next)
+                })
+                .with_measured_gap()
+                .into()
+            }),
             self.style,
             self.style.depth + 0.12,
-        );
-
-        vec![bg, guide_h, guide_v, thumb]
+        )
     }
 
     /// Appends this XY pad's nodes directly into `view`.

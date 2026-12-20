@@ -515,48 +515,16 @@ fn assign<T: PartialEq>(mut slot: Mut<T>, value: T) {
     }
 }
 
-/// Keeps one `Text2d` entity for every label returned by the user's function, following the
-/// parent nodes as they move, and removes labels that are gone.
-fn sync_labels_system<S: Clone + Send + Sync + 'static>(
-    labels_res: Option<Res<LabelsResource<S>>>,
-    mut commands: Commands,
-    model: Option<Res<DragModel<S>>>,
-    mut existing: LabelQuery,
-    cameras: SceneCameras,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    mut cache: Local<LabelCache>,
+fn update_existing_labels<S>(
+    commands: &mut Commands,
+    labels_res: &LabelsResource<S>,
+    cache: &LabelCache,
+    existing: &mut LabelQuery,
+    seen: &mut [bool],
 ) {
-    let (Some(labels_res), Some(model)) = (labels_res, model) else {
-        return;
-    };
-    let rebuilt = model.is_changed() || labels_res.is_changed();
-    if rebuilt {
-        let state = model.preview_drop_state().unwrap_or_else(|| model.state());
-        cache.rebuild((labels_res.labels_fn)(state, model.view()), model.view());
-    }
-    let window_size = windows.single().ok().map(Window::size);
-    let views = collect_layer_views(
-        &cache.wanted,
-        labels_res.default_space,
-        labels_res.scene_layer,
-        &cameras,
-        &windows,
-    );
-    if !rebuilt
-        && views == cache.views
-        && window_size == cache.window_size
-        && existing.iter().len() == cache.index.len()
-    {
-        return;
-    }
-    cache.views = views;
-    cache.window_size = window_size;
-
     let (layer, depth) = (labels_res.layer, labels_res.depth);
-    let mut seen = vec![false; cache.wanted.len()];
-
     for (entity, marker, mut text, mut transform, mut visibility, color, font, render_layers) in
-        &mut existing
+        existing
     {
         let Some(&position) = cache.index.get(&marker.0) else {
             commands.entity(entity).despawn();
@@ -601,7 +569,15 @@ fn sync_labels_system<S: Clone + Send + Sync + 'static>(
         );
         assign(render_layers, RenderLayers::layer(label.layer.max(layer)));
     }
+}
 
+fn spawn_missing_labels<S>(
+    commands: &mut Commands,
+    labels_res: &LabelsResource<S>,
+    cache: &LabelCache,
+    seen: &[bool],
+) {
+    let (layer, depth) = (labels_res.layer, labels_res.depth);
     for (position, label) in cache.wanted.iter().enumerate() {
         if seen[position] || cache.index[&label.key] != position {
             continue;
@@ -633,6 +609,48 @@ fn sync_labels_system<S: Clone + Send + Sync + 'static>(
             Pickable::IGNORE,
         ));
     }
+}
+
+/// Keeps one `Text2d` entity for every label returned by the user's function, following the
+/// parent nodes as they move, and removes labels that are gone.
+fn sync_labels_system<S: Clone + Send + Sync + 'static>(
+    labels_res: Option<Res<LabelsResource<S>>>,
+    mut commands: Commands,
+    model: Option<Res<DragModel<S>>>,
+    mut existing: LabelQuery,
+    cameras: SceneCameras,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut cache: Local<LabelCache>,
+) {
+    let (Some(labels_res), Some(model)) = (labels_res, model) else {
+        return;
+    };
+    let rebuilt = model.is_changed() || labels_res.is_changed();
+    if rebuilt {
+        let state = model.preview_drop_state().unwrap_or_else(|| model.state());
+        cache.rebuild((labels_res.labels_fn)(state, model.view()), model.view());
+    }
+    let window_size = windows.single().ok().map(Window::size);
+    let views = collect_layer_views(
+        &cache.wanted,
+        labels_res.default_space,
+        labels_res.scene_layer,
+        &cameras,
+        &windows,
+    );
+    if !rebuilt
+        && views == cache.views
+        && window_size == cache.window_size
+        && existing.iter().len() == cache.index.len()
+    {
+        return;
+    }
+    cache.views = views;
+    cache.window_size = window_size;
+
+    let mut seen = vec![false; cache.wanted.len()];
+    update_existing_labels(&mut commands, &labels_res, &cache, &mut existing, &mut seen);
+    spawn_missing_labels(&mut commands, &labels_res, &cache, &seen);
 }
 
 /// Draws text labels for a view of state `S` as `Text2d` entities.
