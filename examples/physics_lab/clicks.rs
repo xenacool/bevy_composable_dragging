@@ -3,11 +3,12 @@
 //! engine and the view that follows.
 
 use bevy::prelude::*;
+use bevy_composable_dragging::radial::petal_id;
 
 use super::common::SceneCamera;
 use super::common::mouse::Mouse;
-use super::editor::{Cell, Lab};
-use super::lab;
+use super::editor::{Cell, Item, Lab, Page};
+use super::{LabBody, lab};
 use super::scenario::Primitive;
 
 type Harness = Mouse<Lab, SceneCamera>;
@@ -114,4 +115,24 @@ fn a_chip_dropped_between_cells_far_from_any_free_cell_still_lands_in_the_neares
     harness.drag(from, &[from.lerp(to, 0.5), to]);
     assert_eq!(harness.state().pieces.len(), before + 1);
     assert_eq!(harness.state().pieces.last().map(|p| p.cell), Some(cell));
+}
+
+#[test]
+fn radial_menu_play_starts_simulation_and_drops_bodies() {
+    let mut harness = harness();
+    assert!(!harness.state().running);
+    harness.click("menu/hub");
+    assert_eq!(harness.state().menu, Some(Page::Root));
+    harness.click(&petal_id::<Lab>(&Page::Root, &Item::Play));
+    assert!(harness.state().running, "Play petal should start simulation");
+    for _ in 0..20 {
+        harness.app.update();
+    }
+    let body_count = harness
+        .app
+        .world_mut()
+        .query_filtered::<Entity, With<LabBody>>()
+        .iter(harness.app.world())
+        .count();
+    assert_eq!(body_count, harness.state().pieces.len());
 }

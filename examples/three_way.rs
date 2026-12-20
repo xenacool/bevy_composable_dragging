@@ -7,10 +7,11 @@ use bevy_composable_dragging::ops::between;
 use bevy_composable_dragging::{DraggablePlugin, View, ViewNode};
 
 mod common;
+use common::SceneCamera;
 use common::screenshot::AutoScreenshotPlugin;
-use common::script::ScriptedDragPlugin;
+use common::tour::{Point, Tour, TourPlugin, node, through_camera};
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Choice {
     Red,
     Green,
@@ -66,27 +67,57 @@ fn view(state: &Choice) -> View<Choice> {
     )
 }
 
-/// Run this example. Called by the WASM runner.
-pub fn run(app: &mut App) {
-    app.add_plugins(common::default_plugins("three_way"))
-        .add_plugins(DraggablePlugin::new(Choice::Red, view))
-        .add_plugins(ScriptedDragPlugin::straight(
-            Vec2::new(-2.5, 0.0),
-            Vec2::new(-0.9, 0.0),
-        ))
-        .add_plugins(
-            AutoScreenshotPlugin::new("screenshot_three_way.gif")
-                .with_title("three_way")
-                .with_description("between: three targets")
-                .animation(600),
-        )
+fn choice_pt(choice: Choice) -> Point {
+    through_camera::<SceneCamera>(move |_| Some(Vec3::new(choice.x(), 0.0, 0.0)))
+}
+
+fn scripted_tour() -> Tour {
+    Tour::new()
+        .wait(0.2)
+        .drag(node::<Choice, SceneCamera>("knob"), [choice_pt(Choice::Green)])
+        .wait(0.3)
+        .drag(node::<Choice, SceneCamera>("knob"), [choice_pt(Choice::Blue)])
+        .wait(0.35)
+}
+
+fn setup_app(app: &mut App) {
+    app.add_plugins(DraggablePlugin::new(Choice::Red, view))
         .add_systems(Startup, |mut commands: Commands| {
             common::spawn_cameras(&mut commands, 5.0);
         });
+}
+
+/// Run this example. Called by the WASM runner.
+pub fn run(app: &mut App) {
+    app.add_plugins(common::default_plugins("three_way"));
+    setup_app(app);
+    app.add_plugins(TourPlugin::new(scripted_tour)).add_plugins(
+        AutoScreenshotPlugin::new("screenshot_three_way.gif")
+            .with_title("three_way")
+            .with_description("between: three targets")
+            .animation(600),
+    );
 }
 
 fn main() {
     let mut app = App::new();
     run(&mut app);
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::mouse::Mouse;
+
+    #[test]
+    fn tour_drags_knob_across_all_three_choices() {
+        let mut mouse = Mouse::<Choice, SceneCamera>::new(setup_app);
+        for target in [Choice::Green, Choice::Blue] {
+            let from = mouse.scene_position_of("knob");
+            let to = mouse.scene_point(Vec3::new(target.x(), 0.0, 0.0));
+            mouse.drag(from, &[from.lerp(to, 0.5), to]);
+            assert_eq!(*mouse.state(), target);
+        }
+    }
 }

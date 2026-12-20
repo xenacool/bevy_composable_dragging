@@ -32,7 +32,7 @@ use bevy_gradmesh::{Shape, ShapeDetail, Style};
 mod common;
 use common::SceneCamera;
 use common::screenshot::AutoScreenshotPlugin;
-use common::tour::{Tour, TourPlugin, through_camera};
+use common::tour::{Tour, TourPlugin, node, through_camera};
 
 /// The kind of low-poly 3D shape a tile draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -371,30 +371,49 @@ fn spawn_tile_colliders(mut commands: Commands, tiles: Query<(Entity, &Name), Wi
 }
 
 fn tour() -> Tour {
-    let from = palette_position(ShapeKind::Pyramid);
-    let to = Vec3::new(-2.6, 0.0, 0.2);
-    Tour::new().wait(0.3).drag(
-        through_camera::<SceneCamera>(move |_| Some(from)),
-        [through_camera::<SceneCamera>(move |_| Some(to))],
-    )
+    // 1. Drag a Cube from the palette next to the board's Cube at (1.2, 0.3, 0.0) so it snaps
+    //    face-to-face within SNAP_RANGE.
+    // 2. Drag a Tetrahedron next to the board's Pyramid at (0.0, 0.3, 0.0) to snap onto its
+    //    slanted triangular face.
+    // 3. Drag the newly placed Cube (shape-2) onto the trash bin to delete it.
+    Tour::new()
+        .wait(0.3)
+        .drag(
+            node::<Board, SceneCamera>("palette-Cube"),
+            [through_camera::<SceneCamera>(|_| Some(Vec3::new(1.9, TILE_Y, 0.0)))],
+        )
+        .wait(0.45)
+        .drag(
+            node::<Board, SceneCamera>("palette-Tetrahedron"),
+            [through_camera::<SceneCamera>(|_| Some(Vec3::new(-0.6, TILE_Y, 0.0)))],
+        )
+        .wait(0.45)
+        .drag(
+            node::<Board, SceneCamera>("shape-2"),
+            [node::<Board, SceneCamera>(TRASH)],
+        )
+        .wait(0.45)
+}
+
+fn setup_app(app: &mut App) {
+    app.add_plugins(PhysicsPlugins::default())
+        .add_plugins(DraggablePlugin::new(initial(), view))
+        .add_systems(Startup, spawn_tile_colliders)
+        .add_systems(Startup, |mut commands: Commands| {
+            spawn_scene(&mut commands);
+        });
 }
 
 /// Run this example. Called by the WASM runner.
 pub fn run(app: &mut App) {
-    app.add_plugins(common::default_plugins("tactile_tessellations_3d"))
-        .add_plugins(PhysicsPlugins::default())
-        .add_plugins(DraggablePlugin::new(initial(), view))
-        .add_systems(Startup, spawn_tile_colliders)
-        .add_plugins(TourPlugin::new(tour))
-        .add_plugins(
-            AutoScreenshotPlugin::new("screenshot_tactile_tessellations_3d.gif")
-                .with_title("tactile_tessellations_3d")
-                .with_description("substate: one tile's pose snaps face-to-face")
-                .animation(600),
-        )
-        .add_systems(Startup, |mut commands: Commands| {
-            spawn_scene(&mut commands);
-        });
+    app.add_plugins(common::default_plugins("tactile_tessellations_3d"));
+    setup_app(app);
+    app.add_plugins(TourPlugin::new(tour)).add_plugins(
+        AutoScreenshotPlugin::new("screenshot_tactile_tessellations_3d.gif")
+            .with_title("tactile_tessellations_3d")
+            .with_description("substate: one tile's pose snaps face-to-face")
+            .animation(600),
+    );
 }
 
 fn spawn_scene(commands: &mut Commands) {
@@ -531,5 +550,36 @@ mod tests {
         let node = view.get(&tile_id(0)).unwrap();
         assert!((node.transform.translation.y - TILE_Y).abs() < 1e-4);
         assert_eq!(node.drag_space, Some(DragSpace::Screen));
+    }
+
+    #[test]
+    fn tour_spawns_snaps_and_deletes_tiles_via_picking() {
+        use crate::common::mouse::Mouse;
+
+        let mut mouse = Mouse::<Board, SceneCamera>::new(setup_app);
+        assert_eq!(mouse.state().tiles.len(), 2);
+
+        let from = mouse.scene_position_of("palette-Cube");
+        let to = mouse.scene_point(Vec3::new(1.9, TILE_Y, 0.0));
+        mouse.drag(from, &[from.lerp(to, 0.5), to]);
+        assert_eq!(mouse.state().tiles.len(), 3, "Cube should spawn onto board");
+
+        let from = mouse.scene_position_of("palette-Tetrahedron");
+        let to = mouse.scene_point(Vec3::new(-0.6, TILE_Y, 0.0));
+        mouse.drag(from, &[from.lerp(to, 0.5), to]);
+        assert_eq!(
+            mouse.state().tiles.len(),
+            4,
+            "Tetrahedron should spawn onto board"
+        );
+
+        let from = mouse.scene_position_of("shape-2");
+        let to = mouse.scene_position_of(TRASH);
+        mouse.drag(from, &[from.lerp(to, 0.5), to]);
+        assert_eq!(
+            mouse.state().tiles.len(),
+            3,
+            "Dragging shape-2 onto trash bin should delete it"
+        );
     }
 }

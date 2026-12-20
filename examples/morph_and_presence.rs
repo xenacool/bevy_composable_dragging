@@ -19,8 +19,9 @@ use bevy_composable_dragging::{DraggablePlugin, Presence, View, ViewNode};
 use bevy_gradmesh::{Shape, ShapeDetail, Style};
 
 mod common;
+use common::SceneCamera;
 use common::screenshot::AutoScreenshotPlugin;
-use common::script::ScriptedDragPlugin;
+use common::tour::{Point, Tour, TourPlugin, node, through_camera};
 
 /// Half-extent of the square of corner pads.
 const HALF: f32 = 2.4;
@@ -218,16 +219,40 @@ fn labels(form: &Form, _view: &View<Form>) -> Vec<Label> {
     out
 }
 
+fn corner(form: Form) -> Point {
+    through_camera::<SceneCamera>(move |_| Some(form.position().extend(0.0)))
+}
+
+fn scripted_tour() -> Tour {
+    Tour::new()
+        .wait(0.25)
+        // Disc -> Star (pausing briefly at center to show multi-way morph), then release with overshoot.
+        .drag(
+            node::<Form, SceneCamera>("morph-shape"),
+            [
+                through_camera::<SceneCamera>(|_| Some(Vec3::new(0.0, HALF, 0.0))),
+                corner(Form::Star),
+            ],
+        )
+        .wait(0.55)
+        // Star -> Hex
+        .drag(node::<Form, SceneCamera>("morph-shape"), [corner(Form::Hex)])
+        .wait(0.55)
+        // Hex -> Square
+        .drag(
+            node::<Form, SceneCamera>("morph-shape"),
+            [corner(Form::Square)],
+        )
+        .wait(0.55)
+}
+
 /// Run this example. Called by the WASM runner.
 pub fn run(app: &mut App) {
     app.add_plugins(common::default_plugins("morph_and_presence"))
         .add_plugins(DraggablePlugin::new(Form::Disc, view))
         .insert_resource(LabelsResource::<Form>::new(labels, LABEL_LAYER))
         .add_plugins(LabelPlugin::<Form>::default())
-        .add_plugins(ScriptedDragPlugin::straight(
-            Form::Disc.position(),
-            Form::Star.position(),
-        ))
+        .add_plugins(TourPlugin::new(scripted_tour))
         .add_plugins(
             AutoScreenshotPlugin::new("screenshot_morph_and_presence.gif")
                 .with_title("morph_and_presence")
@@ -250,4 +275,36 @@ fn main() {
     let mut app = App::new();
     run(&mut app);
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::mouse::Mouse;
+
+    fn setup_app(app: &mut App) {
+        app.add_plugins(DraggablePlugin::new(Form::Disc, view))
+            .insert_resource(LabelsResource::<Form>::new(labels, LABEL_LAYER))
+            .add_plugins(LabelPlugin::<Form>::default())
+            .add_systems(Startup, |mut commands: Commands| {
+                common::spawn_cameras(&mut commands, 10.5);
+            });
+    }
+
+    #[test]
+    fn dragging_to_each_corner_commits_that_form() {
+        let mut mouse = Mouse::<Form, SceneCamera>::new(setup_app);
+        for target in [Form::Star, Form::Hex, Form::Square] {
+            let from = mouse.scene_position_of("morph-shape");
+            let to = mouse.scene_point(target.position().extend(0.0));
+            mouse.drag(from, &[from.lerp(to, 0.5), to]);
+            assert_eq!(
+                mouse.state().id(),
+                target.id(),
+                "expected {:?} after drag, got {:?}",
+                target.id(),
+                mouse.state().id()
+            );
+        }
+    }
 }

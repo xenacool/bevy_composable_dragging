@@ -10,8 +10,9 @@ use bevy_composable_dragging::ops::{BetweenOptions, Interpolation, between_with}
 use bevy_composable_dragging::{DraggablePlugin, View, ViewNode};
 
 mod common;
+use common::SceneCamera;
 use common::screenshot::AutoScreenshotPlugin;
-use common::script::ScriptedDragPlugin;
+use common::tour::{Point, Tour, TourPlugin, node, through_camera};
 
 /// Half the edge of the square, in world units.
 const HALF: f32 = 2.0;
@@ -87,14 +88,29 @@ fn view(corner: &Corner) -> View<Corner> {
     )
 }
 
+fn corner_pt(corner: Corner) -> Point {
+    through_camera::<SceneCamera>(move |_| Some(corner.position().extend(0.0)))
+}
+
+fn scripted_tour() -> Tour {
+    Tour::new()
+        .wait(0.2)
+        .glide(node::<Corner, SceneCamera>("knob"))
+        .press()
+        .glide(corner_pt(Corner::Gold))
+        .glide(corner_pt(Corner::Mint))
+        .glide(corner_pt(Corner::Sky))
+        .glide(through_camera::<SceneCamera>(|_| Some(Vec3::ZERO)))
+        .wait(0.25)
+        .release()
+        .wait(0.35)
+}
+
 /// Run this example. Called by the WASM runner.
 pub fn run(app: &mut App) {
     app.add_plugins(common::default_plugins("blend_square"))
         .add_plugins(DraggablePlugin::new(Corner::Coral, view))
-        .add_plugins(ScriptedDragPlugin::straight(
-            Corner::Coral.position(),
-            Vec2::new(0.6, 0.9),
-        ))
+        .add_plugins(TourPlugin::new(scripted_tour))
         .add_plugins(
             AutoScreenshotPlugin::new("screenshot_blend_square.gif")
                 .with_title("blend_square")

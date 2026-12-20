@@ -8,12 +8,15 @@
 use bevy::prelude::*;
 use bevy_composable_dragging::label::{Label, LabelPlugin, LabelsResource};
 use bevy_composable_dragging::ops::{Lens, closest_states, substate, vary};
-use bevy_composable_dragging::{DragSpec, DraggablePlugin, Frame, Param, View, ViewNode, param};
+use bevy_composable_dragging::{
+    DragModel, DragSpec, DraggablePlugin, Frame, Param, View, ViewNode, param,
+};
 use bevy_gradmesh::Style;
 
 mod common;
+use common::SceneCamera;
 use common::screenshot::AutoScreenshotPlugin;
-use common::script::ScriptedDragPlugin;
+use common::tour::{Point, Tour, TourPlugin, node, through_camera};
 
 const NODE_RADIUS: f32 = 0.5;
 const ARROW_LENGTH: f32 = 0.5;
@@ -253,24 +256,60 @@ fn dag_labels(dag: &Dag, _view: &View<Dag>) -> Vec<Label> {
         .collect()
 }
 
+fn dag_xy(pos: Vec2) -> Point {
+    through_camera::<SceneCamera>(move |_| Some(pos.extend(0.0)))
+}
+
+fn edge_grip(edge: usize) -> Point {
+    through_camera::<SceneCamera>(move |world| {
+        let dag = world.resource::<DragModel<Dag>>().state();
+        Some(dag.grip(edge).extend(0.05))
+    })
+}
+
+fn retarget_grip(edge: usize, target_node: usize) -> Point {
+    through_camera::<SceneCamera>(move |world| {
+        let mut dag = world.resource::<DragModel<Dag>>().state().clone();
+        dag.edges[edge].to = End::Node(target_node);
+        Some(dag.grip(edge).extend(0.05))
+    })
+}
+
+/// Tour showing node dragging (edges follow with focus ring), cycle-safe arrowhead retargeting,
+/// and dropping a loose arrowhead in empty space to delete its edge.
+fn scripted_tour() -> Tour {
+    Tour::new()
+        .wait(0.25)
+        // 1. Drag node D downward so all incident edges stretch live.
+        .drag(
+            node::<Dag, SceneCamera>("node-3"),
+            [dag_xy(Vec2::new(2.0, 0.2))],
+        )
+        .wait(0.35)
+        // 2. Retarget edge B -> D over to node E.
+        .drag(edge_grip(2), [retarget_grip(2, 4)])
+        .wait(0.35)
+        // 3. Pull edge C -> D loose into open space and release to delete it.
+        .glide(edge_grip(3))
+        .press()
+        .glide(dag_xy(Vec2::new(0.2, -2.2)))
+        .wait(0.35)
+        .release()
+        .wait(0.45)
+}
+
 /// Run this example. Called by the WASM runner.
 pub fn run(app: &mut App) {
     let dag = initial();
-    // Carry the head of the edge from node 1 over to node 4.
-    let mut retargeted = dag.clone();
-    retargeted.edges[2].to = End::Node(4);
     app.add_plugins(common::default_plugins("dag"))
-        .add_plugins(DraggablePlugin::new(dag.clone(), view))
+        .add_plugins(DraggablePlugin::new(dag, view))
         .insert_resource(LabelsResource::<Dag>::new(dag_labels, LABEL_LAYER))
         .add_plugins(LabelPlugin::<Dag>::default())
-        .add_plugins(ScriptedDragPlugin::straight(
-            dag.grip(2),
-            retargeted.grip(2),
-        ))
+        .add_plugins(TourPlugin::new(scripted_tour))
         .add_plugins(
             AutoScreenshotPlugin::new("screenshot_dag.gif")
                 .with_title("dag")
-                .with_description("substate: an arrowhead focuses on one end of one edge")
+                .with_description("substate: drag nodes, retarget edges, drop loose to delete")
                 .animation(600),
         )
         .add_systems(Startup, |mut commands: Commands| {

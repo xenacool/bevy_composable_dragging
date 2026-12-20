@@ -11,12 +11,13 @@
 
 use bevy::prelude::*;
 use bevy_composable_dragging::ops::closest_states;
-use bevy_composable_dragging::{DraggablePlugin, View, ViewNode};
+use bevy_composable_dragging::{DragModel, DraggablePlugin, View, ViewNode};
 use bevy_gradmesh::Style;
 
 mod common;
+use common::SceneCamera;
 use common::screenshot::AutoScreenshotPlugin;
-use common::script::ScriptedDragPlugin;
+use common::tour::{Point, Tour, TourPlugin, through_camera};
 
 const DISKS: usize = 4;
 const PEG_SPACING: f32 = 3.0;
@@ -118,23 +119,42 @@ fn view(hanoi: &Hanoi) -> View<Hanoi> {
     view
 }
 
-/// Run this example. Called by the WASM runner.
-pub fn run(app: &mut App) {
+fn disk_pt(peg: usize, level: usize) -> Point {
+    through_camera::<SceneCamera>(move |_| Some(disk_position(peg, level).extend(0.0)))
+}
+
+/// Grabs a disk on its rim (+X offset) so the tilted perspective ray avoids hitting the vertical
+/// peg post rising through the disk's center.
+fn disk_rim(id: &'static str) -> Point {
+    through_camera::<SceneCamera>(move |world| {
+        let pos = world
+            .resource::<DragModel<Hanoi>>()
+            .view()
+            .world_position(id)?;
+        Some(pos + Vec3::new(0.35, 0.0, 0.0))
+    })
+}
+
+/// Three legal Tower of Hanoi moves showing floating preview, snap settling, and per-peg gradients.
+fn scripted_tour() -> Tour {
+    Tour::new()
+        .wait(0.25)
+        // Move smallest disk (0) from peg 0 -> peg 1.
+        .drag(disk_rim("disk-0"), [disk_pt(1, 0)])
+        .wait(0.35)
+        // Move disk 1 from peg 0 -> peg 2.
+        .drag(disk_rim("disk-1"), [disk_pt(2, 0)])
+        .wait(0.35)
+        // Stack disk 0 from peg 1 onto disk 1 on peg 2.
+        .drag(disk_rim("disk-0"), [disk_pt(2, 1)])
+        .wait(0.45)
+}
+
+fn setup_app(app: &mut App) {
     let hanoi = Hanoi {
         pegs: [(0..DISKS).rev().collect(), Vec::new(), Vec::new()],
     };
-    app.add_plugins(common::default_plugins("gradient_hanoi_3d"))
-        .add_plugins(DraggablePlugin::new(hanoi, view))
-        .add_plugins(ScriptedDragPlugin::straight(
-            disk_position(0, DISKS - 1),
-            disk_position(1, 0) + Vec2::new(0.7, 0.8),
-        ))
-        .add_plugins(
-            AutoScreenshotPlugin::new("screenshot_gradient_hanoi_3d.gif")
-                .with_title("gradient_hanoi_3d")
-                .with_description("shapes-3d")
-                .animation(600),
-        )
+    app.add_plugins(DraggablePlugin::new(hanoi, view))
         .add_systems(Startup, |mut commands: Commands| {
             common::spawn_perspective_scene(
                 &mut commands,
@@ -144,8 +164,53 @@ pub fn run(app: &mut App) {
         });
 }
 
+/// Run this example. Called by the WASM runner.
+pub fn run(app: &mut App) {
+    app.add_plugins(common::default_plugins("gradient_hanoi_3d"));
+    setup_app(app);
+    app.add_plugins(TourPlugin::new(scripted_tour)).add_plugins(
+        AutoScreenshotPlugin::new("screenshot_gradient_hanoi_3d.gif")
+            .with_title("gradient_hanoi_3d")
+            .with_description("shapes-3d: legal peg moves with Style::lerp gradients")
+            .animation(600),
+    );
+}
+
 fn main() {
     let mut app = App::new();
     run(&mut app);
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::mouse::Mouse;
+
+    #[test]
+    fn tour_moves_three_disks_legally_across_pegs() {
+        let mut mouse = Mouse::<Hanoi, SceneCamera>::new(setup_app);
+        let drag_disk = |mouse: &mut Mouse<Hanoi, SceneCamera>, id: &str, peg: usize, level: usize| {
+            let pos = mouse
+                .app
+                .world()
+                .resource::<DragModel<Hanoi>>()
+                .view()
+                .world_position(id)
+                .unwrap();
+            let from = mouse.scene_point(pos + Vec3::new(0.35, 0.0, 0.0));
+            let to = mouse.scene_point(disk_position(peg, level).extend(0.0));
+            mouse.drag(from, &[from.lerp(to, 0.5), to]);
+        };
+
+        drag_disk(&mut mouse, "disk-0", 1, 0);
+        assert_eq!(mouse.state().pegs[1], vec![0]);
+
+        drag_disk(&mut mouse, "disk-1", 2, 0);
+        assert_eq!(mouse.state().pegs[2], vec![1]);
+
+        drag_disk(&mut mouse, "disk-0", 2, 1);
+        assert_eq!(mouse.state().pegs[2], vec![1, 0]);
+        assert!(mouse.state().pegs[1].is_empty());
+    }
 }

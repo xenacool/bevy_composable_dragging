@@ -1,10 +1,10 @@
 EXAMPLES = toggle three_way reorder_list ring_of_beads slider stickiness equal_constraint clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations tactile_tessellations_3d gizmo_3d curve_handles_demo gradient_hanoi_3d gradient_kanban_2d constellation dag graspable_math morph_and_presence operators_advanced hud_and_radial gears heightmap_brush widgets_and_selection surface_globe cozy_castle kart_racer_editor physics_lab gradmesh_studio
 
 # Examples that produce still PNG screenshots
-STILLS = gradmesh_studio
+STILLS =
 
 # Examples that produce animated GIFs
-ANIMATIONS = toggle three_way reorder_list ring_of_beads slider stickiness equal_constraint clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations tactile_tessellations_3d gizmo_3d curve_handles_demo gradient_hanoi_3d gradient_kanban_2d constellation dag graspable_math morph_and_presence operators_advanced hud_and_radial gears heightmap_brush widgets_and_selection surface_globe cozy_castle kart_racer_editor physics_lab
+ANIMATIONS = toggle three_way reorder_list ring_of_beads slider stickiness equal_constraint clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations tactile_tessellations_3d gizmo_3d curve_handles_demo gradient_hanoi_3d gradient_kanban_2d constellation dag graspable_math morph_and_presence operators_advanced hud_and_radial gears heightmap_brush widgets_and_selection surface_globe cozy_castle kart_racer_editor physics_lab gradmesh_studio
 
 .PHONY: $(EXAMPLES) all-examples book screenshots release-zip release clean cozy_castle_tour kart_racer_editor_tour
 
@@ -218,9 +218,11 @@ define capture_tour
 endef
 
 # Single-example screenshot targets: `make screenshot-<name>` refreshes just that file.
+ifneq ($(strip $(STILLS)),)
 $(addprefix screenshot-,$(STILLS)): screenshot-%:
 	@mkdir -p $(OUT_DIR)
 	$(call capture_screenshot,$*,$(feat_$*))
+endif
 
 $(addprefix screenshot-,$(filter-out cozy_castle kart_racer_editor,$(ANIMATIONS))): screenshot-%:
 	@mkdir -p $(OUT_DIR)
@@ -298,7 +300,7 @@ screenshots:
 	@echo ""
 	$(call capture_animation,surface_globe,$(feat_surface_globe))
 	@echo ""
-	$(call capture_screenshot,gradmesh_studio,$(feat_gradmesh_studio))
+	$(call capture_animation,gradmesh_studio,$(feat_gradmesh_studio))
 	@echo ""
 	@echo "!!! WARNING: cozy_castle and kart_racer_editor tours are NOT regenerated here."
 	@echo "!!! Run 'make cozy_castle_tour' or 'make kart_racer_editor_tour' individually when needed."

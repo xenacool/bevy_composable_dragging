@@ -19,7 +19,7 @@ use bevy::picking::pointer::PointerButton;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_composable_dragging::hud::{HudPlugin, Screen, Theme};
-use bevy_composable_dragging::radial::RadialMenuPlugin;
+use bevy_composable_dragging::radial::{RadialMenuPlugin, petal_id};
 use bevy_composable_dragging::{DragModel, DraggablePlugin, GIZMO_LAYER};
 
 #[cfg(test)]
@@ -40,9 +40,10 @@ mod sweeps;
 mod common;
 
 use common::screenshot::AutoScreenshotPlugin;
-use common::script::ScriptedDragPlugin;
-use common::{HUD_LAYER, SceneCamera, spawn_hud_camera};
-use editor::{Lab, parts, tint, view};
+use common::tour::{Point, Tour, TourPlugin, through_camera};
+use common::{HUD_LAYER, HudCamera, SceneCamera, spawn_hud_camera};
+use editor::{Cell, Item, Lab, Page, parts, tint, view};
+use scenario::Primitive;
 
 /// The height of the HUD camera in HUD units.
 const HUD_HEIGHT: f32 = 720.0;
@@ -337,14 +338,51 @@ fn lab(app: &mut App) -> &mut App {
         .add_systems(FixedUpdate, drive_held)
 }
 
+fn chip_point(primitive: Primitive) -> Point {
+    through_camera::<SceneCamera>(move |world| {
+        let model = world.resource::<DragModel<Lab>>();
+        let id = model.state().chip_id(primitive);
+        model.view().world_position(&id)
+    })
+}
+
+fn cell_point(column: i32, row: i32) -> Point {
+    through_camera::<SceneCamera>(move |_| {
+        let center = Cell { column, row }.center();
+        Some(Vec3::new(center.x, center.y, 0.0))
+    })
+}
+
+fn hud_point(id: String) -> Point {
+    through_camera::<HudCamera>(move |world| {
+        let pos = world.resource::<DragModel<Lab>>().view().world_position(&id)?;
+        Some(pos.truncate().extend(0.0))
+    })
+}
+
+/// Interactive tour: drag palette shapes onto grid cells, open the radial menu, and press Play
+/// to drop and simulate the rigid bodies under `Avian3D`.
+fn scripted_tour() -> Tour {
+    Tour::new()
+        .wait(0.35)
+        // 1. Drag a Sphere chip onto the grid above the cylinder.
+        .drag(chip_point(Primitive::Sphere), [cell_point(5, 2)])
+        .wait(0.35)
+        // 2. Drag a Cuboid chip onto a high cell beside the tower.
+        .drag(chip_point(Primitive::Cuboid), [cell_point(4, 3)])
+        .wait(0.35)
+        // 3. Open the radial menu and press Play to simulate physics.
+        .click(hud_point("menu/hub".into()))
+        .wait(0.55)
+        .click(hud_point(petal_id::<Lab>(&Page::Root, &Item::Play)))
+        .wait(2.2)
+}
+
 /// Run this example. Called by the WASM runner.
 pub fn run(app: &mut App) {
     app.add_plugins(common::default_plugins("physics_lab"));
     lab(app)
-        .add_plugins(ScriptedDragPlugin::straight(
-            Vec2::new(-7.7, 0.5),
-            Vec2::new(0.0, 2.6),
-        ))
+        .add_plugins(TourPlugin::new(scripted_tour))
         .add_plugins(AutoScreenshotPlugin::new("screenshot_physics_lab.gif").animation(600));
 }
 
