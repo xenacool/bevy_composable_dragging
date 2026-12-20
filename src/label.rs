@@ -518,14 +518,17 @@ fn assign<T: PartialEq>(mut slot: Mut<T>, value: T) {
 /// Keeps one `Text2d` entity for every label returned by the user's function, following the
 /// parent nodes as they move, and removes labels that are gone.
 fn sync_labels_system<S: Clone + Send + Sync + 'static>(
-    labels_res: Res<LabelsResource<S>>,
+    labels_res: Option<Res<LabelsResource<S>>>,
     mut commands: Commands,
-    model: Res<DragModel<S>>,
+    model: Option<Res<DragModel<S>>>,
     mut existing: LabelQuery,
     cameras: SceneCameras,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut cache: Local<LabelCache>,
 ) {
+    let (Some(labels_res), Some(model)) = (labels_res, model) else {
+        return;
+    };
     let rebuilt = model.is_changed() || labels_res.is_changed();
     if rebuilt {
         let state = model.preview_drop_state().unwrap_or_else(|| model.state());
@@ -655,18 +658,32 @@ impl<S: Clone + Send + Sync + 'static> Default for LabelPlugin<S> {
     }
 }
 
+#[derive(Resource)]
+struct LabelPluginRegistered<S: 'static>(PhantomData<fn() -> S>);
+
 impl<S: Clone + Send + Sync + 'static> Plugin for LabelPlugin<S> {
+    fn is_unique(&self) -> bool {
+        false
+    }
+
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, spawn_label_camera::<S>)
+        if app.world().contains_resource::<LabelPluginRegistered<S>>() {
+            return;
+        }
+        app.insert_resource(LabelPluginRegistered::<S>(PhantomData))
+            .add_systems(Startup, spawn_label_camera::<S>)
             .add_systems(Update, sync_labels_system::<S>);
     }
 }
 
 /// Spawns the `Camera2d` that draws the labels in pixels over the scene.
 fn spawn_label_camera<S: Send + Sync + 'static>(
-    labels_res: Res<LabelsResource<S>>,
+    labels_res: Option<Res<LabelsResource<S>>>,
     mut commands: Commands,
 ) {
+    let Some(labels_res) = labels_res else {
+        return;
+    };
     commands.spawn((
         LabelCamera,
         Camera2d,

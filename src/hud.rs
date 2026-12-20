@@ -379,8 +379,23 @@ fn sync_overlay_camera_msaa<M: Component>(
     }
 }
 
+#[derive(Resource)]
+struct HudPluginRegistered<S: 'static, M: 'static>(PhantomData<fn() -> (S, M)>);
+
 impl<S: HudHost, M: Component> Plugin for HudPlugin<S, M> {
+    fn is_unique(&self) -> bool {
+        false
+    }
+
     fn build(&self, app: &mut App) {
+        if app
+            .world()
+            .contains_resource::<HudPluginRegistered<S, M>>()
+        {
+            return;
+        }
+        app.insert_resource(HudPluginRegistered::<S, M>(PhantomData));
+
         let hud_height = self.hud_height;
         if let Some(overlay) = self.overlay_camera {
             app.add_systems(Startup, move |mut commands: Commands| {
@@ -406,7 +421,10 @@ impl<S: HudHost, M: Component> Plugin for HudPlugin<S, M> {
             Update,
             move |window: Single<&Window, With<PrimaryWindow>>,
                   camera: Single<(&Camera, &GlobalTransform), With<M>>,
-                  mut model: ResMut<DragModel<S>>| {
+                  model: Option<ResMut<DragModel<S>>>| {
+                let Some(mut model) = model else {
+                    return;
+                };
                 let size = window.size();
                 if size.min_element() <= 0.0 {
                     return;

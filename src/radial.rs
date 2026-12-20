@@ -747,12 +747,29 @@ impl<S: RadialHost> RadialMenuPlugin<S> {
     }
 }
 
+#[derive(Resource)]
+struct RadialMenuPluginRegistered<S: 'static>(PhantomData<fn() -> S>);
+
 impl<S: RadialHost> Plugin for RadialMenuPlugin<S> {
+    fn is_unique(&self) -> bool {
+        false
+    }
+
     fn build(&self, app: &mut App) {
+        if app
+            .world()
+            .contains_resource::<RadialMenuPluginRegistered<S>>()
+        {
+            return;
+        }
+        app.insert_resource(RadialMenuPluginRegistered::<S>(PhantomData));
         let layer = self.layer;
         app.add_systems(
             Update,
-            move |commands: Commands, model: Res<DragModel<S>>, existing: LabelQuery| {
+            move |commands: Commands, model: Option<Res<DragModel<S>>>, existing: LabelQuery| {
+                let Some(model) = model else {
+                    return;
+                };
                 sync_menu_labels(layer, commands, &model, existing);
             },
         );

@@ -177,50 +177,46 @@ impl<S> DraggablePlugin<S> {
     }
 }
 
-/// Registers what the nodes need from `bevy_gradmesh` in an app without a renderer, such as a
-/// test app without a GPU: the material assets and their pool, but none of the GPU pipelines.
-#[cfg(feature = "gradmesh")]
-fn add_headless_assets(app: &mut App) {
-    use bevy::sprite_render::ColorMaterial;
-    use bevy_gradmesh::{
-        GradMeshMaterial, GradMeshMaterial2d, GradMeshMaterialPool, SdfMaterial2d,
-    };
-
-    app.init_asset::<Mesh>()
-        .init_asset::<StandardMaterial>()
-        .init_asset::<ColorMaterial>()
-        .init_asset::<GradMeshMaterial>()
-        .init_asset::<GradMeshMaterial2d>()
-        .init_asset::<SdfMaterial2d>()
-        .init_resource::<GradMeshMaterialPool>();
-}
+#[derive(Resource)]
+struct DraggablePluginRegistered<S: 'static>(PhantomData<fn() -> S>);
 
 impl<S: Clone + Send + Sync + 'static> Plugin for DraggablePlugin<S> {
+    fn is_unique(&self) -> bool {
+        false
+    }
+
     fn build(&self, app: &mut App) {
+        if app
+            .world()
+            .contains_resource::<DraggablePluginRegistered<S>>()
+        {
+            return;
+        }
+        app.insert_resource(DraggablePluginRegistered::<S>(PhantomData));
+
         // `DefaultPlugins` already contains the pointer input and picking plugins, but not the
         // mesh backend this crate relies on, so each plugin is checked on its own.
-        if !app.is_plugin_added::<PointerInputPlugin>() {
+        // In bare headless apps without `WindowPlugin` or `AssetPlugin`, skip plugins that
+        // require `WindowEvent` or `AssetServer` so `app.update()` never panics.
+        if !app.is_plugin_added::<PointerInputPlugin>() && crate::app_support::has_window_events(app)
+        {
             app.add_plugins(PointerInputPlugin);
         }
         if !app.is_plugin_added::<PickingPlugin>() {
             app.add_plugins(PickingPlugin);
         }
+        crate::app_support::ensure_asset::<Mesh>(app);
+        crate::app_support::ensure_asset::<StandardMaterial>(app);
         if !app.is_plugin_added::<MeshPickingPlugin>() {
             app.add_plugins(MeshPickingPlugin);
         }
-        if !app.is_plugin_added::<ScenePlugin>() {
+        if !app.is_plugin_added::<ScenePlugin>() && crate::app_support::has_asset_server(app) {
             app.add_plugins(ScenePlugin);
         }
-        if app.get_sub_app(bevy::render::RenderApp).is_none() {
-            app.init_asset::<Mesh>().init_asset::<StandardMaterial>();
-        }
         #[cfg(feature = "gradmesh")]
-        if !app.is_plugin_added::<bevy_gradmesh::GradMeshPlugin>() {
-            if app.get_sub_app(bevy::render::RenderApp).is_some() {
-                app.add_plugins(bevy_gradmesh::GradMeshPlugin);
-            } else {
-                add_headless_assets(app);
-            }
+        {
+            app.add_plugins(bevy_gradmesh::GradMeshPlugin);
+            crate::app_support::ensure_asset::<bevy::sprite_render::ColorMaterial>(app);
         }
         let mut model = DragModel::from_view_fn(self.initial.clone(), self.view_fn.clone());
         model.set_click_lock(self.click_lock);

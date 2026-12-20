@@ -60,10 +60,12 @@ impl<S: Clone> Transition<S> {
 /// Advances the running transition of the model, if any.
 #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
 pub(crate) fn advance_transitions<S: Clone + Send + Sync + 'static>(
-    time: Res<Time>,
+    time: Option<Res<Time>>,
     mut model: ResMut<DragModel<S>>,
 ) {
-    if model.is_transitioning() {
+    if let Some(time) = time
+        && model.is_transitioning()
+    {
         model.advance_transition(time.delta_secs());
     }
 }

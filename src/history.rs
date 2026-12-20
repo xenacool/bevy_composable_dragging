@@ -341,20 +341,39 @@ impl<S> DragHistoryPlugin<S> {
     }
 }
 
+#[derive(Resource)]
+struct DragHistoryPluginRegistered<S: 'static>(PhantomData<fn() -> S>);
+
 impl<S: Clone + PartialEq + Send + Sync + 'static> Plugin for DragHistoryPlugin<S> {
+    fn is_unique(&self) -> bool {
+        false
+    }
+
     fn build(&self, app: &mut App) {
-        let mut history = DragHistory::<S>::new(self.max_depth);
-        history.set_coalesce_window(self.coalesce_window);
-        app.insert_resource(history)
-            .add_systems(PostUpdate, record_drag_history::<S>);
+        if app
+            .world()
+            .contains_resource::<DragHistoryPluginRegistered<S>>()
+        {
+            return;
+        }
+        app.insert_resource(DragHistoryPluginRegistered::<S>(PhantomData));
+        if !app.world().contains_resource::<DragHistory<S>>() {
+            let mut history = DragHistory::<S>::new(self.max_depth);
+            history.set_coalesce_window(self.coalesce_window);
+            app.insert_resource(history);
+        }
+        app.add_systems(PostUpdate, record_drag_history::<S>);
     }
 }
 
 fn record_drag_history<S: Clone + PartialEq + Send + Sync + 'static>(
-    mut model: ResMut<DragModel<S>>,
+    model: Option<ResMut<DragModel<S>>>,
     mut history: ResMut<DragHistory<S>>,
     time: Option<Res<Time>>,
 ) {
+    let Some(mut model) = model else {
+        return;
+    };
     if model.events().is_empty() {
         return;
     }
