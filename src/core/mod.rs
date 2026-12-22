@@ -1064,6 +1064,9 @@ pub struct Frame<S> {
     /// Asks the engine to continue the drag from `drop_state` right now (see
     /// [`with_chaining`](crate::DragSpec::with_chaining)).
     pub chain: Option<Chaining<S>>,
+    /// State rendered for `view` when `view` was cloned from a cached preview and `on_drop_with`
+    /// may later transform `drop_state` independently.
+    preview_state: Option<S>,
 }
 
 /// How a drag continues from the state it has just switched to.
@@ -1141,7 +1144,20 @@ impl<S> Frame<S> {
             branch_transition: None,
             drop_transition: None,
             chain: None,
+            preview_state: None,
         }
+    }
+
+    /// Records the state that `view` was rendered from so `DragModel` can recover `with_scene`
+    /// factories even when `view` was cloned or `on_drop_with` transforms `drop_state`.
+    pub(crate) fn with_preview_state(mut self, state: S) -> Self {
+        self.preview_state = Some(state);
+        self
+    }
+
+    /// Takes the recorded preview state, if any.
+    pub(crate) fn take_preview_state(&mut self) -> Option<S> {
+        self.preview_state.take()
     }
 
     /// Records that this frame came from branch `index` of an operator, nested inside whatever
@@ -1481,6 +1497,7 @@ impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
                 frame.view = context.render(&transformed);
                 frame.gap = context.gap_in(&frame.view, &pointer);
                 frame.drop_state = transformed;
+                frame.preview_state = None;
                 frame
             })
         })

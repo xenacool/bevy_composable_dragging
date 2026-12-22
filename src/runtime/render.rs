@@ -689,6 +689,60 @@ mod tests {
         assert_eq!(from.rebind::<u8>().len(), 1);
     }
 
+    #[test]
+    fn a_node_in_a_cloned_state_preview_applies_its_scene_and_ghosts_do_not() {
+        use crate::core::FloatingOptions;
+        use crate::ops::{closest, state};
+
+        let preview_view = |step: &u32| -> View<u32> {
+            let mut view = View::new().with(
+                ViewNode::sphere("handle", 0.5)
+                    .at(Vec3::X * *step as f32)
+                    .with_scene(|| bsn! { Mark(1) })
+                    .draggable(|| {
+                        closest([state(0_u32), state(1_u32)])
+                            .with_floating_options(FloatingOptions::new().with_ghost(0.5))
+                    }),
+            );
+            if *step == 1 {
+                view.push(
+                    ViewNode::group("preview-glyph")
+                        .at(Vec3::X)
+                        .with_scene(|| bsn! { Mark(42) }),
+                );
+            }
+            view
+        };
+
+        let mut app = scene_app();
+        app.insert_resource(DragModel::new(0_u32, preview_view));
+        app.update();
+
+        // Start a drag and move into the state(1) branch without dropping.
+        {
+            let mut model = app.world_mut().resource_mut::<DragModel<u32>>();
+            model.set_transition_duration(0.0);
+            assert!(model.begin_drag("handle", Vec3::ZERO));
+            assert!(model.update_drag(Vec3::X));
+        }
+        app.update();
+
+        let glyph = entity_of(&mut app, "preview-glyph");
+        assert_eq!(
+            app.world()
+                .entity(glyph)
+                .get::<Mark>()
+                .map(|mark| mark.0),
+            Some(42),
+            "scene on a node introduced by a cloned state() preview must be applied during drag"
+        );
+        let ghost = entity_of(&mut app, "ghost-handle");
+        assert!(
+            !app.world().entity(ghost).contains::<Mark>(),
+            "floating ghost copy must not duplicate app scene components"
+        );
+    }
+
     fn panel_view() -> View<()> {
         View::new().with(ViewNode::sdf(
             "panel",

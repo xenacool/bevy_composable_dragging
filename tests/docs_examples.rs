@@ -154,3 +154,70 @@ fn makefile_screenshot_targets_match_real_examples_and_screenshot_plugins() {
         }
     }
 }
+
+fn example_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read examples directory") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            example_rs_files(&path, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn examples_only_use_post_update_for_ordered_label_projection() {
+    // Regression guard matching bevy_gradmesh 0.3.22: on single-threaded WASM, unordered
+    // PostUpdate systems registered after DefaultPlugins run after TransformSystems::Propagate
+    // and VisibilitySystems::CheckVisibility, leaving spawned or mutated entities invisible.
+    let mut files = Vec::new();
+    example_rs_files(Path::new("examples"), &mut files);
+    files.sort();
+    assert!(!files.is_empty(), "expected example .rs files");
+
+    for path in files {
+        let src = fs::read_to_string(&path).expect("read example source");
+        let mut search = src.as_str();
+        while let Some(pos) = search.find("PostUpdate") {
+            let snippet = &search[pos..search.len().min(pos + 160)];
+            assert!(
+                snippet.contains("position_labels")
+                    && snippet.contains("TransformSystems::Propagate"),
+                "{} registers a PostUpdate system that is not position_labels ordered after TransformSystems::Propagate:\n{}",
+                path.display(),
+                snippet.lines().take(4).collect::<Vec<_>>().join("\n")
+            );
+            search = &search[pos + "PostUpdate".len()..];
+        }
+    }
+}
+
+#[test]
+fn example_code_contains_no_unsupported_non_ascii_glyphs() {
+    // Bevy's bundled default font lacks symbols such as degree signs and Unicode arrows,
+    // rendering them as missing-glyph boxes in HUD banners and labels.
+    let mut files = Vec::new();
+    example_rs_files(Path::new("examples"), &mut files);
+    files.sort();
+
+    let mut offenders = Vec::new();
+    for path in files {
+        let src = fs::read_to_string(&path).expect("read example source");
+        for (idx, line) in src.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            let code = line.split("//").next().unwrap_or(line);
+            let bad: Vec<char> = code.chars().filter(|ch| !ch.is_ascii()).collect();
+            if !bad.is_empty() {
+                offenders.push(format!("{}:{}: {:?}", path.display(), idx + 1, bad));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "non-ASCII characters found in example code (risk missing-glyph boxes in default font):\n{}",
+        offenders.join("\n")
+    );
+}

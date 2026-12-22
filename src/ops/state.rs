@@ -16,6 +16,7 @@ pub fn state<S: Clone + Send + Sync + 'static>(target: S) -> DragSpec<S> {
                 target.clone(),
                 anchor.map_or(f32::INFINITY, |anchor| anchor.distance(pointer.point)),
             )
+            .with_preview_state(target.clone())
         })
     })
 }

@@ -115,12 +115,13 @@ fn lift<S, T>(
     whole: &S,
     view_fn: &ViewFn<S>,
     dragged: &NodeId,
-    frame: Frame<T>,
+    mut frame: Frame<T>,
 ) -> Frame<S>
 where
     S: Clone + Send + Sync + 'static,
     T: Clone + Send + Sync + 'static,
 {
+    let preview_state = frame.take_preview_state();
     let drop_state = lens.set(whole, frame.drop_state);
     // Render the full view with all drag factories intact.
     let mut full_view = view_fn.call(&drop_state);
@@ -129,6 +130,9 @@ where
         full_view.set_world_transform(dragged, inner_transform);
     }
     let mut lifted = Frame::new(full_view, drop_state, frame.gap);
+    if let Some(part) = preview_state {
+        lifted = lifted.with_preview_state(lens.set(whole, part));
+    }
     lifted.branch = frame.branch;
     lifted.branch_transition = frame.branch_transition;
     lifted.drop_transition = frame.drop_transition;

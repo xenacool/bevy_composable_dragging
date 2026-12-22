@@ -14,7 +14,9 @@ use bevy::prelude::*;
 use bevy::text::FontSize;
 use bevy_composable_dragging::graph::{Graph, Id, Node};
 use bevy_composable_dragging::ops::{closest, drop_target, state};
-use bevy_composable_dragging::{DragSpec, DraggablePlugin, NodeId, Rendering, View, ViewNode};
+use bevy_composable_dragging::{
+    DragModel, DragSpec, DraggablePlugin, NodeId, Rendering, View, ViewNode,
+};
 use bevy_gradmesh::{Shape, ShapeDetail};
 use std::collections::HashMap;
 
@@ -534,15 +536,18 @@ struct Pen<'a> {
     eq: &'a Equation,
     out: Vec<ViewNode<Equation>>,
     tile: Shape,
-    /// How many glyphs and bars each part has so far.
-    drawn: HashMap<Option<NodeId>, usize>,
+    /// How many glyphs and bars of each text each part has so far.
+    drawn: HashMap<(Option<NodeId>, String), usize>,
 }
 
 impl Pen<'_> {
     /// A name for the next glyph or bar in a part, which stays the same while the layout around
     /// the part changes, so that a glyph is not made again for every state of a drag.
     fn drawn(&mut self, spot: &Spot, what: &str) -> String {
-        let count = self.drawn.entry(spot.parent.clone()).or_default();
+        let count = self
+            .drawn
+            .entry((spot.parent.clone(), what.to_owned()))
+            .or_default();
         *count += 1;
         let part = spot.parent.as_deref().unwrap_or("equation");
         format!("{part}/{}-{what}", *count - 1)
@@ -770,6 +775,30 @@ fn initial() -> Equation {
     }
 }
 
+/// Keeps `Text2d` glyph alpha in sync with `ViewNode` opacity during branch crossfades.
+fn sync_glyph_opacity(
+    model: Res<DragModel<Equation>>,
+    mut glyphs: Query<(&Name, &mut TextColor)>,
+) {
+    let nodes = model.view().nodes();
+    let by_id: HashMap<&str, &ViewNode<Equation>> =
+        nodes.iter().map(|node| (node.id.as_ref(), node)).collect();
+    for (name, mut color) in &mut glyphs {
+        let Some(mut cur) = by_id.get(name.as_str()).copied() else {
+            continue;
+        };
+        let mut opacity = cur.opacity;
+        while let Some(parent) = cur.parent.as_deref().and_then(|id| by_id.get(id)).copied() {
+            opacity *= parent.opacity;
+            cur = parent;
+        }
+        let target = Color::srgba(0.1, 0.12, 0.2, opacity);
+        if color.0 != target {
+            color.0 = target;
+        }
+    }
+}
+
 /// Run this example. Called by the WASM runner.
 pub fn run(app: &mut App) {
     let eq = initial();
@@ -783,7 +812,7 @@ pub fn run(app: &mut App) {
     };
     let (from, to) = (
         at(&names[0][0][1]),
-        at(&names[0][1][1]) + Vec2::X * 2.0 * EM,
+        at(&names[0][1][1]) + Vec2::X * 0.45 * EM,
     );
     app.add_plugins(common::default_plugins("graspable_math"))
         .add_plugins(DraggablePlugin::new(eq, view).with_rendering(Rendering::Flat))
@@ -797,27 +826,7 @@ pub fn run(app: &mut App) {
         .add_systems(Startup, |mut commands: Commands| {
             common::spawn_cameras_2d(&mut commands, 5.0);
         })
-        .add_systems(
-            Update,
-            |glyphs: Query<(&Name, Option<&Text2d>, &Transform)>, mut n: Local<u32>| {
-                *n += 1;
-                if n.is_multiple_of(20) {
-                    let mut lines: Vec<String> = glyphs
-                        .iter()
-                        .filter(|(name, _, _)| name.contains('/'))
-                        .map(|(name, text, t)| {
-                            format!(
-                                "{name} text={:?} scale={}",
-                                text.map(|t| t.0.clone()),
-                                t.scale.x
-                            )
-                        })
-                        .collect();
-                    lines.sort();
-                    info!("DEBUG tick {}:\n{}", *n, lines.join("\n"));
-                }
-            },
-        );
+        .add_systems(Update, sync_glyph_opacity);
 }
 
 fn main() {
@@ -1196,5 +1205,65 @@ mod tests {
         let three_term = eq.edited(|g, s| s[0] = g.intern(Expr::Sum(vec![pos_2x, neg_2x, four])));
         let kept_four = pick(merged(term_merges(&three_term, 0, 1)), "4=12-2x");
         assert_eq!(show(&kept_four), "4=12-2x");
+    }
+
+    #[test]
+    fn dragging_term_across_keeps_text2d_scene_on_every_glyph_entity() {
+        use bevy::asset::AssetPlugin;
+        use bevy::scene::ScenePlugin;
+
+        let eq = initial();
+        let laid_out = view(&eq);
+        let names = eq.names();
+        let term = names[0][0][1].clone();
+        let from = laid_out.world_position(&term).unwrap();
+        let to = laid_out.world_position(&names[0][1][1]).unwrap() + Vec3::X * 2.0 * EM;
+
+        let mut app = App::new();
+        app.add_plugins((TaskPoolPlugin::default(), AssetPlugin::default(), ScenePlugin))
+            .add_plugins(DraggablePlugin::new(eq, view).with_rendering(Rendering::Flat));
+        app.update();
+
+        {
+            let mut model = app.world_mut().resource_mut::<DragModel<Equation>>();
+            assert!(model.begin_drag(&term, from));
+        }
+
+        // Check every step of the active drag preview (including branch transitions) and post-drop.
+        for step in [0.25_f32, 0.5, 0.75, 1.0] {
+            let pos = from.lerp(to, step);
+            app.world_mut()
+                .resource_mut::<DragModel<Equation>>()
+                .update_drag(pos);
+            app.update();
+
+            let missing: Vec<String> = app
+                .world_mut()
+                .query::<(&Name, Option<&Text2d>)>()
+                .iter(app.world())
+                .filter(|(name, text)| name.as_str().contains('/') && text.is_none())
+                .map(|(name, _)| name.as_str().to_owned())
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "step {step}: glyph entities missing Text2d during drag preview: {missing:?}"
+            );
+        }
+
+        app.world_mut()
+            .resource_mut::<DragModel<Equation>>()
+            .commit_drag();
+        app.update();
+        let missing_after: Vec<String> = app
+            .world_mut()
+            .query::<(&Name, Option<&Text2d>)>()
+            .iter(app.world())
+            .filter(|(name, text)| name.as_str().contains('/') && text.is_none())
+            .map(|(name, _)| name.as_str().to_owned())
+            .collect();
+        assert!(
+            missing_after.is_empty(),
+            "glyph entities missing Text2d after commit: {missing_after:?}"
+        );
     }
 }

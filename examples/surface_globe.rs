@@ -335,8 +335,9 @@ fn labels(globe: &GlobeState, _view: &View<GlobeState>) -> Vec<Label> {
             } else {
                 pin.name.to_owned()
             };
+            let y_offset = if pin.dir.y < -0.45 { -50.0 } else { 50.0 };
             Label::new(format!("lbl-pin-{idx}"), text, format!("pin-{idx}-head"))
-                .with_offset(Vec2::new(0.0, 18.0))
+                .with_offset(Vec2::new(0.0, y_offset))
                 .with_font_size(12.5)
         })
         .collect();

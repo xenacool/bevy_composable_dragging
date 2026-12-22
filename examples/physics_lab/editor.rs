@@ -207,7 +207,7 @@ impl Setup {
     /// A one-line summary for the status panel.
     pub fn summary(&self) -> String {
         format!(
-            "{} {} | {} Hz x{} | scale {} | bounce {} grip {} | gravity {} | board {}° x{} | floor {} | density {} | layers {} | cam {}x{}",
+            "{} {} | {} Hz x{} | scale {} | bounce {} grip {} | gravity {} | board {} deg x{} | floor {} | density {} | layers {} | cam {}x{}",
             self.collider.label(),
             detail_label(self.detail()),
             RATES[self.rate],
@@ -487,7 +487,7 @@ impl Petal<Lab> for Item {
             Self::Scale(index) => format!("x{}", SCALES[*index]),
             Self::Bounce(index) | Self::Grip(index) => format!("{}", COEFFICIENTS[*index]),
             Self::Gravity(index) => format!("{:.1}", GRAVITIES[*index]),
-            Self::BoardRotation(index) => format!("{}°", BOARD_ROTATIONS[*index]),
+            Self::BoardRotation(index) => format!("{} deg", BOARD_ROTATIONS[*index]),
             Self::BoardSize(index) => format!("x{}", BOARD_SIZES[*index]),
             Self::FloorBounce(index) => format!("{}", FLOOR_RESTITUTIONS[*index]),
             Self::Layers(index) => format!("{}", LAYER_COUNTS[*index]),
