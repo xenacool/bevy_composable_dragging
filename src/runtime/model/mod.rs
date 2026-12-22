@@ -82,6 +82,10 @@ struct Session<S> {
     drop_transition: Option<f32>,
     /// The branch of the last frame.
     branch: Option<u64>,
+    /// Full view rendered for the active branch's `drop_state` (preserving `with_scene`
+    /// factories that cloned preview frames from `ops::state` omit).
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    settled: View<S>,
     /// A running blend after the branch changed; its target is the latest frame's view.
     blend: Option<Transition<S>>,
 }
@@ -255,21 +259,30 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             if let Some(pointer) = session.last_pointer {
                 let mut frame =
                     (session.behavior)(pointer.moved_to(pointer.point - session.grab_offset));
+                let mut preview_state = frame.take_preview_state();
                 if !recompiled {
                     patch(&mut frame.drop_state);
+                    if let Some(preview_state) = preview_state.as_mut() {
+                        patch(preview_state);
+                    }
                 }
                 session.drop_state = frame.drop_state;
                 session.drop_transition = frame.drop_transition;
                 session.branch = Some(frame.branch);
+                let scene_state = preview_state.as_ref().unwrap_or(&session.drop_state);
+                session.settled = self.view_fn.call(scene_state);
                 if let Some(blend) = session.blend.as_mut() {
                     self.shown = blend.retarget_pinned(frame.view, &session.node);
                 } else {
                     self.shown = frame.view;
                 }
-            } else if let Some(blend) = session.blend.as_mut() {
-                self.shown = blend.retarget_pinned(base, &session.node);
             } else {
-                self.shown = base;
+                session.settled = self.view_fn.call(&session.drop_state);
+                if let Some(blend) = session.blend.as_mut() {
+                    self.shown = blend.retarget_pinned(base, &session.node);
+                } else {
+                    self.shown = base;
+                }
             }
             return;
         }
@@ -324,17 +337,19 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         Transition::resolve_target(self.transition.as_ref(), &self.shown)
     }
 
-    /// The view that the one on screen settles on: the target of the animation that is running,
-    /// or the view on screen when none is. The scenes of the nodes are read from it, since a
-    /// blend of two views carries none.
+    /// The view that the one on screen settles on: the target of the drop animation that is
+    /// running, the full view of the active drag branch's drop state, or the view on screen when
+    /// idle. The scenes of the nodes are read from it, since blended or cloned preview views carry
+    /// none.
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn settled_view(&self) -> &View<S> {
-        let active = self
-            .session
-            .as_ref()
-            .and_then(|session| session.blend.as_ref())
-            .or(self.transition.as_ref());
-        Transition::resolve_target(active, &self.shown)
+        if let Some(transition) = self.transition.as_ref() {
+            Transition::resolve_target(Some(transition), &self.shown)
+        } else if let Some(session) = self.session.as_ref() {
+            &session.settled
+        } else {
+            &self.shown
+        }
     }
 
     /// Sets how long the animation after a drop takes. Zero snaps instantly.
@@ -609,9 +624,12 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
                 .with_space(space.clone());
         let behavior = spec.compile(&context);
         let before = self.state.clone();
-        if self.transition.take().is_some() {
+        let settled = if self.transition.take().is_some() {
             self.shown = pinned(base, &self.shown, &node);
-        }
+            self.view_fn.call(&self.state)
+        } else {
+            base
+        };
         self.events.push(DragLifecycleEvent::Started {
             node: node.clone(),
             before: before.clone(),
@@ -630,6 +648,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             drop_state: before,
             drop_transition: None,
             branch: None,
+            settled,
             blend: None,
         });
         true
@@ -752,7 +771,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         session.last_pointer = Some(pointer);
         let first = (session.behavior)(pointer.moved_to(pointer.point - session.grab_offset));
         let Chained {
-            frame,
+            mut frame,
             followed,
             transition: chain_transition,
         } = follow_chains(
@@ -763,11 +782,17 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             first,
             self.max_chains,
         );
+        let preview_state = frame.take_preview_state();
         session.chained |= followed;
         session.drop_state = frame.drop_state;
         session.drop_transition = frame.drop_transition;
+        let first_frame = session.branch.is_none();
         let switched = followed || session.branch.is_some_and(|branch| branch != frame.branch);
         session.branch = Some(frame.branch);
+        if first_frame || switched {
+            let scene_state = preview_state.as_ref().unwrap_or(&session.drop_state);
+            session.settled = self.view_fn.call(scene_state);
+        }
         if switched {
             let duration = chain_transition
                 .or(frame.branch_transition)

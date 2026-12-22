@@ -191,7 +191,7 @@ fn labels(form: &Form, _view: &View<Form>) -> Vec<Label> {
         .iter()
         .map(|f| {
             Label::new(format!("lbl-{}", f.id()), f.name(), format!("pad-{}", f.id()))
-                .with_offset(Vec2::new(0.0, -1.7))
+                .with_offset(Vec2::new(0.0, -114.0))
                 .with_font_size(14.0)
         })
         .collect();
@@ -203,17 +203,17 @@ fn labels(form: &Form, _view: &View<Form>) -> Vec<Label> {
             "Emerge",
             format!("emerge-{tag}-0"),
         )
-        .with_offset(Vec2::new(0.0, 0.45))
+        .with_offset(Vec2::new(-32.0, 26.0))
         .with_font_size(12.0),
     );
     out.push(
         Label::new(format!("lbl-pop-{tag}"), "Pop", format!("pop-{tag}"))
-            .with_offset(Vec2::new(0.0, 0.55))
+            .with_offset(Vec2::new(0.0, 34.0))
             .with_font_size(12.0),
     );
     out.push(
         Label::new(format!("lbl-fade-{tag}"), "Fade", format!("fade-{tag}"))
-            .with_offset(Vec2::new(0.0, 1.65))
+            .with_offset(Vec2::new(0.0, 114.0))
             .with_font_size(12.0),
     );
     out

@@ -521,3 +521,95 @@ mod gradmesh_headless {
         }
     }
 }
+
+#[cfg(feature = "pbr")]
+mod single_threaded_visibility {
+    use super::*;
+    use bevy::app::AppExit;
+    use bevy::ecs::schedule::SingleThreadedExecutor;
+    use bevy::render::RenderPlugin;
+    use bevy::render::settings::WgpuSettings;
+    use bevy::window::{ExitCondition, WindowPlugin};
+    use bevy::winit::WinitPlugin;
+    use bevy_composable_dragging::{DragNode, DraggablePlugin, NodeEntities, ops};
+
+    fn dynamic_view(step: i32) -> View<i32> {
+        let mut view = View::new().with(
+            ViewNode::circle("knob", 0.5)
+                .at_xy(Vec2::new(step as f32, 0.0))
+                .draggable(move || ops::closest_states([0_i32, 1_i32, 2_i32])),
+        );
+        view.push(
+            ViewNode::circle(format!("badge-{step}"), 0.25)
+                .at_xy(Vec2::new(step as f32, 1.5)),
+        );
+        view
+    }
+
+    #[test]
+    fn update_synced_nodes_are_visible_and_propagated_on_single_threaded_executor() {
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins
+                .set(RenderPlugin {
+                    render_creation: WgpuSettings {
+                        backends: None,
+                        ..default()
+                    }
+                    .into(),
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: ExitCondition::DontExit,
+                    ..default()
+                })
+                .disable::<WinitPlugin>(),
+        );
+        app.add_plugins(DraggablePlugin::new(0_i32, |step: &i32| dynamic_view(*step)));
+        app.edit_schedule(Update, |schedule| {
+            schedule.set_executor(SingleThreadedExecutor::new());
+        });
+        app.edit_schedule(PostUpdate, |schedule| {
+            schedule.set_executor(SingleThreadedExecutor::new());
+        });
+        app.world_mut().spawn((
+            Camera3d::default(),
+            Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+        app.finish();
+        app.cleanup();
+
+        for step in 0..3_i32 {
+            app.world_mut()
+                .resource_mut::<DragModel<i32>>()
+                .set_state(step);
+            app.update();
+            assert!(app.world().resource::<Messages<AppExit>>().is_empty());
+
+            let entities = app.world().resource::<NodeEntities<i32>>();
+            let knob = entities.get("knob").expect("knob entity exists");
+            let badge = entities
+                .get(&format!("badge-{step}"))
+                .expect("step badge entity exists");
+
+            for entity in [knob, badge] {
+                let eref = app.world().entity(entity);
+                assert!(eref.contains::<DragNode<i32>>());
+                let tf = eref.get::<Transform>().expect("Transform");
+                let gtf = eref.get::<GlobalTransform>().expect("GlobalTransform");
+                let vis = eref.get::<ViewVisibility>().expect("ViewVisibility");
+                assert!(
+                    vis.get(),
+                    "step {step}: DragNode spawned/updated in Update must have ViewVisibility == true on SingleThreadedExecutor"
+                );
+                assert!(
+                    (tf.translation - gtf.translation()).length() < 1e-4,
+                    "step {step}: GlobalTransform ({}) must match Transform ({})",
+                    gtf.translation(),
+                    tf.translation
+                );
+            }
+        }
+    }
+}

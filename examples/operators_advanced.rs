@@ -259,10 +259,10 @@ fn labels(lab: &Lab, _view: &View<Lab>) -> Vec<Label> {
             format!("along_axis ({:.2})", lab.slide),
             "rail",
         )
-        .with_offset(Vec2::new(0.0, 0.85))
+        .with_offset(Vec2::new(0.0, 56.0))
         .with_font_size(14.0),
         Label::new("lbl-dial", format!("around_axis ({deg:.0} deg)"), "dial-ring")
-            .with_offset(Vec2::new(0.0, 1.75))
+            .with_offset(Vec2::new(0.0, 128.0))
             .with_font_size(14.0),
         Label::new(
             "lbl-puck",
@@ -273,7 +273,7 @@ fn labels(lab: &Lab, _view: &View<Lab>) -> Vec<Label> {
             },
             "slot-1",
         )
-        .with_offset(Vec2::new(0.0, 1.05))
+        .with_offset(Vec2::new(0.0, 72.0))
         .with_font_size(14.0),
         Label::new(
             "lbl-snap",

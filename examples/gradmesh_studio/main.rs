@@ -724,7 +724,7 @@ impl Studio {
 fn studio_labels(state: &Studio, _view: &View<Studio>) -> Vec<Label> {
     vec![
         Label::new("lbl-light", "Gradient Dir", "light-handle")
-            .with_offset(Vec2::new(0.0, 26.0)),
+            .with_offset(Vec2::new(0.0, 36.0)),
         Label::new("lbl-turn", "Drag ring to spin", "turntable-ring")
             .with_offset(Vec2::new(0.0, -18.0)),
         Label::new(

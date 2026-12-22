@@ -47,7 +47,7 @@ fn drop_target_measured<S: Clone + Send + Sync + 'static>(
         Box::new(move |pointer| {
             let inside = bounds.is_hit(&target, pointer.ray);
             let gap = if inside { 0.0 } else { f32::INFINITY };
-            Frame::new(view.clone(), state.clone(), gap)
+            Frame::new(view.clone(), state.clone(), gap).with_preview_state(state.clone())
         })
     })
 }
