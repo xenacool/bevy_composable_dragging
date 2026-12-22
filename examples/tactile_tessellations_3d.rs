@@ -509,8 +509,8 @@ mod tests {
     fn the_other_tiles_stay_draggable_while_one_is_dragged() {
         let board = initial();
         let frame = drag(&board, 1, Vec3::new(-4.0, TILE_Y, -4.0));
-        assert!(frame.view.get(&tile_id(0)).unwrap().drag.is_some());
-        assert!(frame.view.get(&tile_id(1)).unwrap().drag.is_some());
+        assert!(frame.view.get(&tile_id(0)).unwrap().is_draggable());
+        assert!(frame.view.get(&tile_id(1)).unwrap().is_draggable());
     }
 
     #[test]

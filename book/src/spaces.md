@@ -21,7 +21,7 @@ DragSpace::plane(Vec3::ZERO, Dir3::Y)
 
 ### Axis
 
-Drag along a line. The pointer position is the nearest point on the line to the pointer ray. Rays whose closest point lies behind the ray origin (`t_ray < 0`, such as diverging past the horizon) resolve to `None` so the drag holds its previous valid frame cleanly instead of jumping. Used for gizmo translate and scale handles, and for any control that should move in one dimension.
+Drag along a line. The pointer position is the nearest point on the line to the pointer ray. Rays whose closest point lies behind the ray origin (`t_ray < 0`, like diverging past the horizon) resolve to `None` so the drag holds its previous valid frame cleanly instead of jumping. Used for gizmo translate and scale handles, and for any control that should move in one dimension.
 
 ```rust
 // Drag along the Y axis
@@ -107,7 +107,7 @@ Operators like `closest`, `between`, and `with_floating` work unchanged in any s
 
 ## Picking
 
-A press picks the node whose oriented bounds the pointer ray hits first (`View::hit_test`), then grabs its nearest draggable ancestor. Nodes on higher render layers are picked first -- gizmo handles use layer 31 so they are always picked above scene geometry.
+A press picks the node whose oriented bounds the pointer ray hits first (`View::hit_test`), then grabs its nearest draggable ancestor. Nodes on higher render layers are picked first; gizmo handles use layer 31 so they always win above scene geometry.
 
 *Translate, rotate, and scale handles operating across `DragSpace::axis`, `DragSpace::plane`, and `DragSpace::screen()`. Run `cargo run --example gizmo_3d --features shapes-3d`.*
 

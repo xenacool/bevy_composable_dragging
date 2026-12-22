@@ -84,27 +84,29 @@ fn disk_style(disk: usize, peg: usize) -> Style {
 
 fn view(hanoi: &Hanoi) -> View<Hanoi> {
     let mut view = View::new();
-    let mut base = cuboid("base".into())
-        .at_xy(Vec2::new(0.0, 0.05))
-        .with_color(Color::srgb(0.45, 0.4, 0.38));
-    base.transform.scale = Vec3::new(10.0, 0.3, 2.2);
-    view.push(base);
+    view.push(
+        cuboid("base".into())
+            .at_xy(Vec2::new(0.0, 0.05))
+            .scaled(Vec3::new(10.0, 0.3, 2.2))
+            .with_color(Color::srgb(0.45, 0.4, 0.38)),
+    );
     for peg in 0..3 {
-        let mut post = cylinder(format!("peg-{peg}"))
-            .at_xy(Vec2::new(peg_x(peg), 1.35))
-            .with_color(Color::srgb(0.7, 0.68, 0.65));
-        post.transform.scale = Vec3::new(0.18, 2.6, 0.18);
-        view.push(post);
+        view.push(
+            cylinder(format!("peg-{peg}"))
+                .at_xy(Vec2::new(peg_x(peg), 1.35))
+                .scaled(Vec3::new(0.18, 2.6, 0.18))
+                .with_color(Color::srgb(0.7, 0.68, 0.65)),
+        );
     }
     for (peg, disks) in hanoi.pegs.iter().enumerate() {
         for (level, &disk) in disks.iter().enumerate() {
             let hue = disk as f32 * 360.0 / DISKS as f32;
+            let diameter = disk_diameter(disk);
             let mut shape = cylinder(format!("disk-{disk}"))
                 .at_xy(disk_position(peg, level))
+                .scaled(Vec3::new(diameter, DISK_HEIGHT, diameter))
                 .with_color(Color::hsl(hue, 0.7, 0.55))
                 .with_style(disk_style(disk, peg));
-            let diameter = disk_diameter(disk);
-            shape.transform.scale = Vec3::new(diameter, DISK_HEIGHT, diameter);
             if level + 1 == disks.len() {
                 let snapshot = hanoi.clone();
                 shape = shape.draggable(move || {

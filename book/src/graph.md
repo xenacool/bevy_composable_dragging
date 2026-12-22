@@ -1,9 +1,9 @@
 # Shared Graphs (`shared-graph`)
 
-Enable the `shared-graph` feature when your editable document contains values that are reused in multiple places—such as a shared material referenced by both terrain and particle emitters, or repeated sub-expressions in a syntax tree—and you want equal nodes to be stored and instantiated once.
+Enable the `shared-graph` feature when your editable document reuses data in multiple places (for example, a shared material referenced by terrain and particle emitters, or repeated sub-expressions in a syntax tree). Equal nodes are stored and instantiated once.
 
 ```toml
-bevy_composable_dragging = { version = "0.3", features = ["gradmesh", "shared-graph"] }
+bevy_composable_dragging = { version = "0.4", features = ["gradmesh", "shared-graph"] }
 ```
 
 ## Hash-Consed `Graph<N>`

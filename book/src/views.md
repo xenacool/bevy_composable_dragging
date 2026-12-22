@@ -1,6 +1,6 @@
 # Views and Nodes
 
-A `View<S>` is a flat list of `ViewNode`s, each identified by a `NodeId` (a string). Nothing in a view touches the ECS -- it is plain data that the engine evaluates cheaply for many speculative states.
+A `View<S>` is a flat list of `ViewNode`s, each identified by a `NodeId` (a string). Nothing in a view touches the ECS; it is plain data that the engine evaluates cheaply for many speculative states.
 
 ## Building a View
 
@@ -16,7 +16,7 @@ fn view(state: &MyState) -> View<MyState> {
 
 ## Node Geometry
 
-Nodes support several geometry types:
+Nodes handle several geometry types:
 
 | Geometry | Method | Feature |
 |----------|--------|---------|
@@ -36,7 +36,7 @@ Nodes support several geometry types:
 
 ## Transforms and Hierarchy
 
-Nodes support full 3D transforms and parent-child hierarchy. A child node is positioned relative to its parent using `.with_parent()`:
+Nodes accept full 3D transforms and parent-child hierarchy. A child node is positioned relative to its parent using `.with_parent()`:
 
 ```rust
 View::new()
@@ -47,12 +47,12 @@ View::new()
 ```
 
 Transform methods:
-- `at(Vec3)` -- full 3D position
-- `at_xy(Vec2)` -- 2D shorthand
-- `with_rotation(Quat)` -- full rotation
-- `with_rotation_xy(f32)` -- Z-axis rotation in radians
-- `scaled(Vec3)` -- full scale
-- `scaled_xy(Vec2)` -- uniform 2D scale
+- `at(Vec3)`: full 3D position
+- `at_xy(Vec2)`: 2D shorthand
+- `with_rotation(Quat)`: full rotation
+- `with_rotation_xy(f32)`: Z-axis rotation in radians
+- `scaled(Vec3)`: full scale
+- `scaled_xy(Vec2)`: uniform 2D scale
 
 ## Colors and Styles
 
@@ -64,10 +64,15 @@ ViewNode::sphere("colored", 1.0)
 With the `gradmesh` feature, nodes can carry a `Style` for gradient shading:
 
 ```rust
+use bevy::prelude::{Color, Vec3};
 use bevy_gradmesh::Style;
 
 ViewNode::sphere("gradient", 1.0)
-    .with_style(Style::dual_directional([0.3, 0.2, 0.1], [0.9, 0.7, 0.5], [0.0, 1.0, 0.0]))
+    .with_style(Style::dual_directional(
+        Color::srgb(0.3, 0.2, 0.1),
+        Color::srgb(0.9, 0.7, 0.5),
+        Vec3::Y,
+    ))
 ```
 
 ## Presence and Opacity
@@ -83,9 +88,9 @@ ViewNode::sphere("fade", 1.0)
 ```
 
 Presence options:
-- `Presence::Fade` -- node fades in and out
-- `Presence::Emerge { from }` (shorthand `.emerge_from(id)`) -- node emerges from another node's position
-- `Presence::Pop` -- node appears instantly
+- `Presence::Fade`: node fades in and out
+- `Presence::Emerge { from }` (shorthand `.emerge_from(id)`): node emerges from another node's position
+- `Presence::Pop`: node appears instantly
 
 *Geometry morphing and all three `Presence` modes (`Fade`, `Emerge`, and `Pop`) with overshoot. Run `cargo run --example morph_and_presence --features shapes-3d`.*
 
@@ -115,7 +120,7 @@ ViewNode::sphere("interactive", 1.0)
     ))
 ```
 
-The scene is applied only for nodes that are actually shown, never during speculative preview evaluation. The engine owns the transform, mesh, material, render layers, picking, and visibility -- the scene cannot override those. The scene must not describe children, because the engine owns the node hierarchy.
+The scene runs only for nodes that are actually shown, never during speculative preview evaluation. The engine owns the transform, mesh, material, render layers, picking, and visibility, so the scene cannot override them. The scene must not describe children, because the engine owns the node hierarchy.
 
 ## Layers
 
@@ -137,7 +142,7 @@ ViewNode::sphere("gizmo-tip", 0.3).visible(show_tip)
 
 Setting `.visible(false)` sets `Visibility::Hidden` and `Pickable::IGNORE` while keeping the node's entity, mesh, material, and `with_scene` state intact; hidden nodes and their descendants are excluded from `View::hit_test` and `View::world_bounds()`.
 
-When dynamic views add and remove many scene-free nodes across frames (timeline ticks, search lists, grid cells), `sync_nodes` automatically recycles departing scene-free entities from a bounded internal pool (stripping `DragNode<S>`, `Name`, `ChildOf`, meshes, and materials while parked so active ECS queries never see parked entities and weak-`AssetId` materials still free cleanly). Nodes with `with_scene` components are always despawned normally so custom components never leak.
+When views add and remove many scene-free nodes across frames (timeline ticks, search lists, grid cells), `sync_nodes` recycles departing scene-free entities from a bounded internal pool. Parked entities have `DragNode<S>`, `Name`, `ChildOf`, meshes, and materials stripped so active ECS queries ignore them and weak-`AssetId` materials still free cleanly. Nodes with `with_scene` components are always despawned normally so custom components never leak.
 
 Downstream ECS systems can inspect managed entities directly without scanning `Name` components:
 
@@ -157,9 +162,11 @@ fn highlight_nodes(
 }
 ```
 
-For camera framing and touch ergonomics, `View` also provides:
-- `View::world_bounds(&self) -> Option<(Vec3, Vec3)>` -- axis-aligned bounding box over all visible finite nodes (accounting for parent hierarchies, rotations, scales, and `Geometry::bounds()`).
-- `View::hit_test_in_slop(&self, ray, visible, slop)` -- inflates pickable bounds by `slop` world units (exact hits always beat slop hits; slop ties break by smallest ray-to-center perpendicular distance).
+For inspection, camera framing, and touch ergonomics, `View` and `ViewNode` also provide:
+- `ViewNode::is_draggable(&self)` and `ViewNode::without_drag(self)`: inspect or strip a node's attached drag spec.
+- `View::effective_opacities(&self)`: ancestor-multiplied opacity per node id, useful for keeping custom `with_scene` content (like `Text2d`) in sync during crossfades.
+- `View::world_bounds(&self) -> Option<(Vec3, Vec3)>`: axis-aligned bounding box over all visible finite nodes (accounting for parent hierarchies, rotations, scales, and `Geometry::bounds()`).
+- `View::hit_test_in_slop(&self, ray, visible, slop)`: inflates pickable bounds by `slop` world units (exact hits beat slop hits; slop ties break by smallest ray-to-center perpendicular distance).
 
 ## Next Steps
 

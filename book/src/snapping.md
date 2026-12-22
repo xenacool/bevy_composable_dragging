@@ -1,6 +1,6 @@
 # 3D Face Snapping (`snapping`)
 
-The `snapping` module (available with the `gradmesh` / `shapes-3d` feature) computes flush face-to-face snap placements between convex 3D polyhedra in pure geometry—no physics solver required.
+The `snapping` module (available with the `gradmesh` / `shapes-3d` feature) computes flush face-to-face snap placements between convex 3D polyhedra in pure geometry, without a physics solver.
 
 ## Building a `Polyhedron`
 

@@ -243,11 +243,11 @@ mod tests {
         let twin = frame.view.get("twin").expect("twin node exists");
         // Both nodes retain their drag factories from the full view.
         assert!(
-            item.drag.is_some(),
+            item.is_draggable(),
             "dragged node should keep its drag factory"
         );
         assert!(
-            twin.drag.is_some(),
+            twin.is_draggable(),
             "sibling node should keep its drag factory"
         );
     }

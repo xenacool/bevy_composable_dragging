@@ -537,16 +537,8 @@ fn headless_drag_previews_commits_and_emits_lifecycle_events() {
     assert_eq!(
         model.drain_events(),
         vec![
-            DragLifecycleEvent::Started {
-                node: NodeId::from("knob"),
-                before: Switch::Off,
-            },
-            DragLifecycleEvent::Committed {
-                node: NodeId::from("knob"),
-                before: Switch::Off,
-                after: Switch::On,
-                chained: false,
-            },
+            DragLifecycleEvent::started(NodeId::from("knob"), Switch::Off),
+            DragLifecycleEvent::committed(NodeId::from("knob"), Switch::Off, Switch::On, false),
         ]
     );
     assert_eq!(model.drain_events(), Vec::new());
@@ -579,14 +571,8 @@ fn cancel_drag_rolls_back_across_chains_and_emits_cancelled() {
     assert_eq!(
         model.drain_events(),
         vec![
-            DragLifecycleEvent::Started {
-                node: NodeId::from("walker"),
-                before: Walker(0),
-            },
-            DragLifecycleEvent::Cancelled {
-                node: NodeId::from("walker"),
-                before: Walker(0),
-            },
+            DragLifecycleEvent::started(NodeId::from("walker"), Walker(0)),
+            DragLifecycleEvent::cancelled(NodeId::from("walker"), Walker(0)),
         ]
     );
 }
@@ -603,16 +589,8 @@ fn committed_chained_drag_reports_gesture_start_state_and_chained_flag() {
     assert_eq!(
         model.drain_events(),
         vec![
-            DragLifecycleEvent::Started {
-                node: NodeId::from("walker"),
-                before: Walker(0),
-            },
-            DragLifecycleEvent::Committed {
-                node: NodeId::from("walker"),
-                before: Walker(0),
-                after: Walker(2),
-                chained: true,
-            },
+            DragLifecycleEvent::started(NodeId::from("walker"), Walker(0)),
+            DragLifecycleEvent::committed(NodeId::from("walker"), Walker(0), Walker(2), true),
         ]
     );
 }
@@ -635,14 +613,8 @@ fn set_state_cancels_active_drag_with_gesture_start_state() {
     assert_eq!(
         model.drain_events(),
         vec![
-            DragLifecycleEvent::Started {
-                node: NodeId::from("walker"),
-                before: Walker(1),
-            },
-            DragLifecycleEvent::Cancelled {
-                node: NodeId::from("walker"),
-                before: Walker(1),
-            },
+            DragLifecycleEvent::started(NodeId::from("walker"), Walker(1)),
+            DragLifecycleEvent::cancelled(NodeId::from("walker"), Walker(1)),
         ]
     );
 }
@@ -656,16 +628,8 @@ fn tap_emits_started_and_committed_events() {
     assert_eq!(
         model.drain_events(),
         vec![
-            DragLifecycleEvent::Started {
-                node: NodeId::from("knob"),
-                before: Switch::Off,
-            },
-            DragLifecycleEvent::Committed {
-                node: NodeId::from("knob"),
-                before: Switch::Off,
-                after: Switch::Off,
-                chained: false,
-            },
+            DragLifecycleEvent::started(NodeId::from("knob"), Switch::Off),
+            DragLifecycleEvent::committed(NodeId::from("knob"), Switch::Off, Switch::Off, false),
         ]
     );
 }
@@ -716,10 +680,7 @@ fn begin_drag_walks_draggable_ancestor() {
     assert_eq!(model.dragged_node(), Some("parent"));
     assert_eq!(
         model.drain_events(),
-        vec![DragLifecycleEvent::Started {
-            node: NodeId::from("parent"),
-            before: Probe,
-        }]
+        vec![DragLifecycleEvent::started(NodeId::from("parent"), Probe)]
     );
 }
 
@@ -891,32 +852,27 @@ mod proptest_oracle {
         events: &[DragLifecycleEvent<Walker>],
     ) -> Result<(), TestCaseError> {
         for event in events {
-            match event {
-                DragLifecycleEvent::Started { node, before } => {
+            match &event.kind {
+                DragLifecycleKind::Started => {
                     prop_assert!(
                         bracket.is_none(),
                         "I1 violated: duplicate Started while bracket open: {bracket:?}"
                     );
-                    *bracket = Some((node.clone(), *before));
+                    *bracket = Some((event.node.clone(), event.before));
                 }
-                DragLifecycleEvent::Committed {
-                    node,
-                    before,
-                    after: _,
-                    chained: _,
-                } => {
+                DragLifecycleKind::Committed { .. } => {
                     let open = bracket.take();
                     prop_assert_eq!(
                         open,
-                        Some((node.clone(), *before)),
+                        Some((event.node.clone(), event.before)),
                         "I1/I2 violated: Committed did not match Started"
                     );
                 }
-                DragLifecycleEvent::Cancelled { node, before } => {
+                DragLifecycleKind::Cancelled => {
                     let open = bracket.take();
                     prop_assert_eq!(
                         open,
-                        Some((node.clone(), *before)),
+                        Some((event.node.clone(), event.before)),
                         "I1/I2 violated: Cancelled did not match Started"
                     );
                 }
@@ -1206,29 +1162,87 @@ mod proptest_oracle {
                 }
 
                 for ev in model.drain_events() {
-                    match ev {
-                        DragLifecycleEvent::Started { node, before } => {
+                    match ev.kind {
+                        DragLifecycleKind::Started => {
                             prop_assert!(bracket.is_none());
-                            bracket = Some((node, before));
+                            bracket = Some((ev.node, ev.before));
                         }
-                        DragLifecycleEvent::Committed { node, before, after, .. } => {
+                        DragLifecycleKind::Committed { after, .. } => {
                             let (open_node, open_before) = bracket.take().expect("open bracket");
-                            prop_assert_eq!(node, open_node);
-                            prop_assert_eq!(before, open_before);
+                            prop_assert_eq!(ev.node, open_node);
+                            prop_assert_eq!(ev.before, open_before);
                             prop_assert_eq!(after.bg, expected_bg);
                         }
-                        DragLifecycleEvent::Cancelled { node, before } => {
+                        DragLifecycleKind::Cancelled => {
                             let (open_node, open_before) = bracket.take().expect("open bracket");
-                            prop_assert_eq!(node, open_node);
-                            prop_assert_eq!(before, open_before);
+                            prop_assert_eq!(ev.node, open_node);
+                            prop_assert_eq!(ev.before, open_before);
                         }
                     }
+                }
+                // I2: FrameCapture lattice implication holds at every step.
+                if model.consumed_escape() {
+                    prop_assert!(model.cancelled_this_frame());
+                }
+                if model.cancelled_this_frame() {
+                    prop_assert!(model.captures_pointer());
                 }
                 // Keep bracket's expected `before.bg` synced when `PatchBg` ran mid-drag.
                 if let Some((_, ref mut b)) = bracket {
                     b.bg = expected_bg;
                 }
                 prop_assert_eq!(bracket.is_some(), model.is_dragging());
+            }
+        }
+
+        #[test]
+        fn frame_capture_lattice_is_monotonic_until_clear(
+            ops in prop::collection::vec(0u8..4, 1..64)
+        ) {
+            let mut capture = FrameCapture::default();
+            for op in ops {
+                let prev_ptr = capture.pointer();
+                let prev_cancel = capture.cancelled();
+                let prev_esc = capture.escape();
+                match op {
+                    0 => {
+                        capture.mark_pointer();
+                        prop_assert!(capture.pointer());
+                        prop_assert_eq!(capture.cancelled(), prev_cancel);
+                        prop_assert_eq!(capture.escape(), prev_esc);
+                    }
+                    1 => {
+                        capture.mark_cancelled();
+                        prop_assert!(capture.pointer());
+                        prop_assert!(capture.cancelled());
+                        prop_assert_eq!(capture.escape(), prev_esc);
+                    }
+                    2 => {
+                        capture.mark_escape_cancelled();
+                        prop_assert!(capture.pointer());
+                        prop_assert!(capture.cancelled());
+                        prop_assert!(capture.escape());
+                    }
+                    _ => {
+                        capture.clear();
+                        prop_assert!(!capture.any());
+                        prop_assert!(!capture.pointer());
+                        prop_assert!(!capture.cancelled());
+                        prop_assert!(!capture.escape());
+                        continue;
+                    }
+                }
+                // Monotonicity and lattice implication: escape => cancelled => pointer == any.
+                prop_assert!(capture.pointer() >= prev_ptr);
+                prop_assert!(capture.cancelled() >= prev_cancel);
+                prop_assert!(capture.escape() >= prev_esc);
+                prop_assert_eq!(capture.any(), capture.pointer());
+                if capture.escape() {
+                    prop_assert!(capture.cancelled());
+                }
+                if capture.cancelled() {
+                    prop_assert!(capture.pointer());
+                }
             }
         }
     }
@@ -1321,25 +1335,25 @@ fn patch_state_preserves_active_drag_across_subsequent_moves_and_commit() {
     assert_eq!(
         model.drain_events(),
         vec![
-            DragLifecycleEvent::Started {
-                node: NodeId::from("knob"),
-                before: Scene {
+            DragLifecycleEvent::started(
+                NodeId::from("knob"),
+                Scene {
                     knob_x: -50,
                     hud_width: 1024,
                 },
-            },
-            DragLifecycleEvent::Committed {
-                node: NodeId::from("knob"),
-                before: Scene {
+            ),
+            DragLifecycleEvent::committed(
+                NodeId::from("knob"),
+                Scene {
                     knob_x: -50,
                     hud_width: 1440,
                 },
-                after: Scene {
+                Scene {
                     knob_x: 50,
                     hud_width: 1440,
                 },
-                chained: false,
-            },
+                false,
+            ),
         ]
     );
 }
@@ -1408,10 +1422,10 @@ fn click_lock_and_captures_pointer_follow_gesture_lifecycle() {
     assert!(model.captures_pointer());
     assert_eq!(
         model.drain_events(),
-        vec![DragLifecycleEvent::Started {
-            node: NodeId::from("knob"),
-            before: Switch::Off,
-        }]
+        vec![DragLifecycleEvent::started(
+            NodeId::from("knob"),
+            Switch::Off,
+        )]
     );
 
     // Unheld pointer movement updates preview; drop_drag commits and holds capture for release frame.
@@ -1424,12 +1438,12 @@ fn click_lock_and_captures_pointer_follow_gesture_lifecycle() {
     assert_eq!(*model.state(), Switch::On);
     assert_eq!(
         model.drain_events(),
-        vec![DragLifecycleEvent::Committed {
-            node: NodeId::from("knob"),
-            before: Switch::Off,
-            after: Switch::On,
-            chained: false,
-        }]
+        vec![DragLifecycleEvent::committed(
+            NodeId::from("knob"),
+            Switch::Off,
+            Switch::On,
+            false,
+        )]
     );
 
     model.clear_pointer_capture();

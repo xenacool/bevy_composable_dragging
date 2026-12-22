@@ -211,7 +211,7 @@ mod tests {
         assert!(ring.truncate().distance(frame.drop_state.stars[3].position) < 0.05);
         for index in 0..initial().stars.len() {
             let star = frame.view.get(&format!("star-{index}")).unwrap();
-            assert!(star.drag.is_some(), "star-{index}");
+            assert!(star.is_draggable(), "star-{index}");
         }
     }
 

@@ -12,7 +12,7 @@ Defines what a menu item looks like and does:
 
 ```rust
 use bevy_composable_dragging::radial::Petal;
-use bevy_gradmesh::Shape;
+use bevy_gradmesh::{Shape, ShapeDetail};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Tool { Pen, Eraser }
@@ -32,7 +32,7 @@ impl Petal<MyState> for Tool {
 
     fn glyph(&self) -> Shape {
         // Return a small shape for the petal icon
-        Shape::circle(0.5)
+        Shape::disc(0.5, ShapeDetail::Low)
     }
 
     fn is_active(&self, state: &MyState) -> bool {
@@ -121,7 +121,7 @@ fn view(state: &MyState) -> View<MyState> {
     // ... scene nodes ...
     let layout = Layout::new(state.screen());
     let theme = /* your theme */;
-    push_menu(&mut view, &state_arc, &layout, &theme);
+    push_menu(&mut view, state, &layout, &theme);
     view
 }
 
@@ -152,7 +152,7 @@ The hub rests as a small button in a corner, or pops up over the element the men
 
 *Minimal standalone `HudPlugin` + `RadialMenuPlugin` menu with shape and palette rings driving a 3D gradmesh sculpture. Run `cargo run --example hud_and_radial --features shapes-3d`.*
 
-For a larger scene using radial menus to place rooms and carve arches, see `cozy_castle` (`cargo run --example cozy_castle --features shapes-3d`).
+For a larger scene using radial menus to place rooms and carve arches, see `cozy_castle_3d` (`cargo run --example cozy_castle_3d --features shapes-3d`).
 
 ## Next Steps
 

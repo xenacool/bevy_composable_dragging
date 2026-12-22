@@ -3,7 +3,7 @@
 With the `gradmesh` feature (or `shapes-2d` and `shapes-3d`, which enable it) a node can be drawn with any shape of [`bevy_gradmesh`](https://github.com/xenacool/bevy_gradmesh), and a gradient style of its own.
 
 ```toml
-bevy_composable_dragging = { version = "0.3", features = ["shapes-3d"] }
+bevy_composable_dragging = { version = "0.4", features = ["shapes-3d"] }
 ```
 
 ## Shapes as Geometry

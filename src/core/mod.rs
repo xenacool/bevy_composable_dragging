@@ -60,11 +60,6 @@ const GROUP_RADIUS: f32 = 1e-3;
 /// The stable, globally unique identifier that matches a node across different views.
 pub type NodeId = Cow<'static, str>;
 
-/// Lazily builds the [`DragSpec`] of a node from the state its view was rendered from, so specs
-/// are only constructed for the node being dragged and not for every node of every speculative
-/// view.
-pub type DragFactory<S> = Box<dyn Fn(&S) -> DragSpec<S> + Send + Sync>;
-
 /// What puts the scene of a node on its entity, built from the scene function of
 /// [`ViewNode::with_scene`].
 pub(crate) type SceneApplier = Box<dyn FnOnce(&mut EntityWorldMut) -> Result<(), BevyError> + Send>;
@@ -120,7 +115,8 @@ pub struct ViewNode<S> {
     /// nodes on its own layers. Layer `0` is the default layer of Bevy cameras.
     pub layer: usize,
     /// The drag behavior attached to this node, if it can be dragged.
-    pub drag: Option<DragFactory<S>>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) drag: Option<Box<dyn Fn(&S) -> DragSpec<S> + Send + Sync>>,
     /// The space a drag of this node happens in. `None` uses the default space of the scene
     /// (see `DragPlane`).
     pub drag_space: Option<DragSpace>,
@@ -561,6 +557,19 @@ impl<S> ViewNode<S> {
         self.draggable_by(spec).in_space(space)
     }
 
+    /// Whether a drag behavior is attached to this node.
+    #[must_use]
+    pub fn is_draggable(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Removes any attached drag behavior from this node.
+    #[must_use]
+    pub fn without_drag(mut self) -> Self {
+        self.drag = None;
+        self
+    }
+
     /// The drag spec of the node, built from `state`, which is the state this node's view was
     /// rendered from. `None` for a node that cannot be dragged.
     #[must_use]
@@ -868,7 +877,7 @@ impl<S> View<S> {
     pub fn draggable_ancestor(&self, id: &str) -> Option<&ViewNode<S>> {
         let mut current = self.get(id)?;
         for _ in 0..=self.nodes.len() {
-            if current.drag.is_some() {
+            if current.is_draggable() {
                 return Some(current);
             }
             current = self.get(current.parent.as_deref()?)?;
@@ -955,8 +964,8 @@ impl<S> View<S> {
     }
 
     /// The opacity of every node multiplied by the opacities of its ancestors, as in SVG.
-    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
-    pub(crate) fn effective_opacities(&self) -> HashMap<&str, f32> {
+    #[must_use]
+    pub fn effective_opacities(&self) -> HashMap<&str, f32> {
         let index: HashMap<&str, &ViewNode<S>> = self
             .nodes
             .iter()
@@ -1599,9 +1608,8 @@ impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
                 if let Some(opacity) = options.ghost
                     && let Some(node) = frame.view.get(&dragged)
                 {
-                    let mut ghost = node.clone();
+                    let mut ghost = node.clone().without_drag();
                     ghost.id = format!("ghost-{}", node.id).into();
-                    ghost.drag = None;
                     ghost.color.alpha *= opacity;
                     frame.view.push(ghost);
                 }
@@ -1791,8 +1799,8 @@ impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
                 let mut frame = inner(pointer);
                 let nodes = overlay(&frame);
                 let ids: Vec<NodeId> = nodes.iter().map(|node| node.id.clone()).collect();
-                for mut node in nodes {
-                    node.drag = None;
+                for node in nodes {
+                    let mut node = node.without_drag();
                     node.transform.translation.z += options.lift;
                     node.id = prefixed(&node.id);
                     node.parent = node.parent.map(|parent| {

@@ -248,7 +248,7 @@ mod tests {
             let editor = with_tool(tool, None);
             let view = view(&editor);
             let terrain = view.get(TERRAIN).unwrap();
-            assert!(terrain.drag.is_some(), "{tool:?}");
+            assert!(terrain.is_draggable(), "{tool:?}");
             let (middle, half) = editor.terrain_square();
             let at = view.world_position(TERRAIN).unwrap();
             assert!((at.x - middle.x).abs() < 1e-3 && (at.z - middle.y).abs() < 1e-3);

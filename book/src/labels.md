@@ -30,7 +30,7 @@ If your scene camera renders a non-zero layer, tell `LabelsResource` with `.with
 
 ## 2D HUD-Layer Labels and Viewport Clamping
 
-Labels can follow 2D HUD nodes (such as `HudPlugin` panels or `widgets` controls) without needing a 3D layer-0 scene camera by selecting `LabelSpace::HudLayer(hud_layer)` per label or as the resource default:
+Labels can follow 2D HUD nodes (like `HudPlugin` panels or `widgets` controls) without needing a 3D layer-0 scene camera by selecting `LabelSpace::HudLayer(hud_layer)` per label or as the resource default:
 
 ```rust
 use bevy_composable_dragging::hud::DEFAULT_LAYER as HUD_LAYER;
@@ -46,7 +46,7 @@ let res = LabelsResource::<Editor>::new(labels, 3).with_hud_layer(HUD_LAYER);
 let clamped = Label::new("callout", "Target", "node-0").clamped(Vec2::splat(24.0));
 ```
 
-When an active camera renders `hud_layer` (such as `HudOverlayCamera`), HUD labels project through that camera so they stay aligned across every window resize and aspect ratio while still rendering at crisp 1:1 logical pixel font sizes. When no camera renders `hud_layer`, HUD labels position directly from the node's 2D `(x, y)` coordinates.
+When an active camera renders `hud_layer` (like `HudOverlayCamera`), HUD labels project through that camera so they stay aligned across every window resize while still rendering at crisp 1:1 logical pixel font sizes. When no camera renders `hud_layer`, HUD labels position directly from the node's 2D `(x, y)` coordinates.
 
 ## How it works
 

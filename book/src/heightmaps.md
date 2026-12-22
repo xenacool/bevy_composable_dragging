@@ -1,6 +1,6 @@
 # Heightmaps
 
-The `heightmap` module (behind the `basic-terrain` feature) provides an editable terrain grid that a brush raises, lowers, and cuts holes in. It needs no rendering feature -- the heightmap is plain data, and a renderer builds meshes from the chunks it marks as dirty.
+The `heightmap` module (behind the `basic-terrain` feature) provides an editable terrain grid that a brush raises, lowers, and cuts holes in. It needs no rendering feature: the heightmap is plain data, and a renderer builds meshes from the chunks it marks as dirty.
 
 ## Creating a Heightmap
 
@@ -46,7 +46,7 @@ if let Some(hit) = terrain.hit(ray) {
 
 ## Chunks and Dirty Tracking
 
-The grid is divided into chunks. Copying a heightmap is cheap -- only the edited chunks are copied. Each chunk has a key that changes when its heights or holes change:
+The grid is divided into chunks backed by two flat buffers (heights and holes), so cloning is two fast memory copies. Each chunk carries a dirty tag (`chunk_key`) that updates whenever its heights or holes are edited, letting your renderer rebuild only touched chunk meshes:
 
 ```rust
 // Check every chunk for changes

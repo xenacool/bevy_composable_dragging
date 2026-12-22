@@ -701,10 +701,10 @@ mod tests {
             let parent = node.parent.as_deref().unwrap();
             if is_tip {
                 assert!(parent.starts_with("cube/gizmo/translate-"), "{parent}");
-                assert!(node.drag.is_none());
+                assert!(!node.is_draggable());
             } else {
                 assert_eq!(parent, "cube");
-                assert!(node.drag.is_some(), "{} is draggable", node.id);
+                assert!(node.is_draggable(), "{} is draggable", node.id);
                 assert!(!node.casts_shadow);
             }
         }
@@ -727,7 +727,7 @@ mod tests {
             space("cube/gizmo/translate-xy"),
             DragSpace::plane(origin, Dir3::Z)
         );
-        assert!(view.get("cube").unwrap().drag.is_none());
+        assert!(!view.get("cube").unwrap().is_draggable());
     }
 
     #[test]

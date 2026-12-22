@@ -982,16 +982,13 @@ mod tests {
                 .resource_mut::<DragModel<Switch>>()
                 .drain_events(),
             vec![
-                DragLifecycleEvent::Started {
-                    node: NodeId::from("knob"),
-                    before: Switch::Off,
-                },
-                DragLifecycleEvent::Committed {
-                    node: NodeId::from("knob"),
-                    before: Switch::Off,
-                    after: Switch::On,
-                    chained: false,
-                },
+                DragLifecycleEvent::started(NodeId::from("knob"), Switch::Off),
+                DragLifecycleEvent::committed(
+                    NodeId::from("knob"),
+                    Switch::Off,
+                    Switch::On,
+                    false,
+                ),
             ]
         );
     }
@@ -1071,14 +1068,8 @@ mod tests {
                 .resource_mut::<DragModel<Switch>>()
                 .drain_events(),
             vec![
-                DragLifecycleEvent::Started {
-                    node: NodeId::from("knob"),
-                    before: Switch::Off,
-                },
-                DragLifecycleEvent::Cancelled {
-                    node: NodeId::from("knob"),
-                    before: Switch::Off,
-                },
+                DragLifecycleEvent::started(NodeId::from("knob"), Switch::Off),
+                DragLifecycleEvent::cancelled(NodeId::from("knob"), Switch::Off),
             ]
         );
     }
@@ -1413,10 +1404,10 @@ mod tests {
             app.world_mut()
                 .resource_mut::<DragModel<Switch>>()
                 .drain_events(),
-            vec![DragLifecycleEvent::Cancelled {
-                node: NodeId::from("knob"),
-                before: Switch::Off,
-            }]
+            vec![DragLifecycleEvent::cancelled(
+                NodeId::from("knob"),
+                Switch::Off,
+            )]
         );
 
         // Moving or releasing either finger while multi-touch is active never mutates state.

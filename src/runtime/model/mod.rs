@@ -14,49 +14,90 @@ const DEFAULT_MAX_CHAINS: usize = 16;
 
 /// A lifecycle event emitted by [`DragModel`] when a drag starts, commits, or is cancelled.
 ///
-/// Events strictly alternate `Started` → (`Committed` | `Cancelled`). For chained drags,
+/// Event kinds strictly alternate `Started` -> (`Committed` | `Cancelled`). For chained drags,
 /// `before` and `node` always reflect the state and node at the start of the gesture so
 /// single-step undo/redo stays atomic.
 #[derive(Clone, Debug, PartialEq)]
-pub enum DragLifecycleEvent<S> {
+pub struct DragLifecycleEvent<S> {
+    /// The draggable node that initiated the gesture.
+    pub node: NodeId,
+    /// The model state when the gesture began.
+    pub before: S,
+    /// What happened to the gesture.
+    pub kind: DragLifecycleKind<S>,
+}
+
+/// The transition carried by a [`DragLifecycleEvent`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum DragLifecycleKind<S> {
     /// A drag gesture began on `node` from state `before`.
-    Started {
-        /// The draggable node that initiated the gesture.
-        node: NodeId,
-        /// The model state when the gesture began.
-        before: S,
-    },
+    Started,
     /// A drag gesture finished and committed `after`.
     Committed {
-        /// The draggable node that initiated the gesture.
-        node: NodeId,
-        /// The model state when the gesture began.
-        before: S,
         /// The final state committed by the gesture.
         after: S,
         /// Whether the drag chained into another drag at least once before committing.
         chained: bool,
     },
     /// A drag gesture was aborted via [`DragModel::cancel_drag`] or [`DragModel::set_state`].
-    Cancelled {
-        /// The draggable node that initiated the gesture.
-        node: NodeId,
-        /// The model state when the gesture began.
-        before: S,
-    },
+    Cancelled,
 }
 
-/// A pointer press that may turn into a drag.
-#[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+impl<S> DragLifecycleEvent<S> {
+    /// Creates a [`DragLifecycleKind::Started`] event.
+    #[must_use]
+    pub fn started(node: NodeId, before: S) -> Self {
+        Self {
+            node,
+            before,
+            kind: DragLifecycleKind::Started,
+        }
+    }
+
+    /// Creates a [`DragLifecycleKind::Committed`] event.
+    #[must_use]
+    pub fn committed(node: NodeId, before: S, after: S, chained: bool) -> Self {
+        Self {
+            node,
+            before,
+            kind: DragLifecycleKind::Committed { after, chained },
+        }
+    }
+
+    /// Creates a [`DragLifecycleKind::Cancelled`] event.
+    #[must_use]
+    pub fn cancelled(node: NodeId, before: S) -> Self {
+        Self {
+            node,
+            before,
+            kind: DragLifecycleKind::Cancelled,
+        }
+    }
+}
+
+/// Parameters for starting a drag session, captured either from a pointer press or headless API.
 struct PendingDrag {
     node: NodeId,
-    camera: Entity,
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    camera: Option<Entity>,
     /// The space of the drag, with a camera-facing space already fixed to a plane.
     space: DragSpace,
     /// Where the press landed in the space.
     point: Vec3,
     /// Whether releasing without moving promotes this press into a click-locked drag.
     click_lock: bool,
+}
+
+impl PendingDrag {
+    fn headless(node: NodeId, space: DragSpace, point: Vec3) -> Self {
+        Self {
+            node,
+            camera: None,
+            space,
+            point,
+            click_lock: false,
+        }
+    }
 }
 
 /// A drag in progress.
@@ -90,23 +131,57 @@ struct Session<S> {
     blend: Option<Transition<S>>,
 }
 
-/// Per-frame capture and cancellation flags cleared at the end of the frame in `Last`.
-#[derive(Default)]
-struct FrameCapture {
-    pointer: bool,
-    cancelled: bool,
-    escape: bool,
+/// Monotonic per-frame pointer and cancellation state cleared at the end of the frame in `Last`.
+///
+/// States advance only upward (`Idle < Pointer < Cancelled < EscapeCancelled`), so invalid
+/// combinations (such as `cancelled` without `pointer`, or `escape` without `cancelled`) cannot
+/// be represented.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FrameCapture {
+    #[default]
+    Idle,
+    Pointer,
+    Cancelled,
+    EscapeCancelled,
 }
 
 impl FrameCapture {
-    fn any(&self) -> bool {
-        self.pointer || self.cancelled || self.escape
+    fn mark_pointer(&mut self) {
+        if matches!(self, Self::Idle) {
+            *self = Self::Pointer;
+        }
+    }
+
+    fn mark_cancelled(&mut self) {
+        if matches!(self, Self::Idle | Self::Pointer) {
+            *self = Self::Cancelled;
+        }
+    }
+
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    fn mark_escape_cancelled(&mut self) {
+        *self = Self::EscapeCancelled;
+    }
+
+    fn pointer(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    fn cancelled(self) -> bool {
+        matches!(self, Self::Cancelled | Self::EscapeCancelled)
+    }
+
+    fn escape(self) -> bool {
+        matches!(self, Self::EscapeCancelled)
+    }
+
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    fn any(self) -> bool {
+        !matches!(self, Self::Idle)
     }
 
     fn clear(&mut self) {
-        self.pointer = false;
-        self.cancelled = false;
-        self.escape = false;
+        *self = Self::Idle;
     }
 }
 
@@ -212,16 +287,16 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     pub fn set_state(&mut self, state: S) {
         let had_pending = self.pending.take().is_some();
         let had_session = if let Some(session) = self.session.take() {
-            self.events.push(DragLifecycleEvent::Cancelled {
-                node: session.start_node,
-                before: session.gesture_start_state,
-            });
+            self.events.push(DragLifecycleEvent::cancelled(
+                session.start_node,
+                session.gesture_start_state,
+            ));
             true
         } else {
             false
         };
         if had_pending || had_session {
-            self.frame_capture.pointer = true;
+            self.frame_capture.mark_pointer();
         }
         self.transition = None;
         self.shown = self.view_fn.call(&state);
@@ -229,7 +304,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     }
 
     /// Applies an orthogonal background state update without cancelling an active press, drag, or
-    /// drop transition, and without emitting [`DragLifecycleEvent::Cancelled`].
+    /// drop transition, and without emitting [`DragLifecycleKind::Cancelled`].
     ///
     /// When a drag is in progress, `patch` is applied to [`state`](Self::state), the gesture's
     /// recorded `before` state, and `drop_state`, and the active drag spec is recompiled and
@@ -411,7 +486,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     /// never drifts during a drag or on its release frame.
     #[must_use]
     pub fn captures_pointer(&self) -> bool {
-        self.pending.is_some() || self.session.is_some() || self.frame_capture.pointer
+        self.pending.is_some() || self.session.is_some() || self.frame_capture.pointer()
     }
 
     /// Whether an active drag was cancelled on the current frame (either programmatically via
@@ -419,7 +494,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     /// change detection.
     #[must_use]
     pub fn cancelled_this_frame(&self) -> bool {
-        self.frame_capture.cancelled
+        self.frame_capture.cancelled()
     }
 
     /// Whether `KeyCode::Escape` was consumed to cancel an active drag on the current frame.
@@ -429,7 +504,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     /// without waking `DragModel` change detection.
     #[must_use]
     pub fn consumed_escape(&self) -> bool {
-        self.frame_capture.escape
+        self.frame_capture.escape()
     }
 
     /// Clears the per-frame release/cancel flags backing [`captures_pointer`](Self::captures_pointer),
@@ -563,7 +638,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
                 .unwrap_or_else(|| space.project_point(home));
             PendingDrag {
                 node: node.id.clone(),
-                camera,
+                camera: Some(camera),
                 space,
                 point,
                 click_lock: node.click_lock.unwrap_or(self.click_lock),
@@ -577,7 +652,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn cancel_pending(&mut self) -> bool {
         if self.pending.take().is_some() {
-            self.frame_capture.pointer = true;
+            self.frame_capture.mark_pointer();
             true
         } else {
             false
@@ -593,56 +668,52 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     /// The camera of the pending press.
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn pending_camera(&self) -> Option<Entity> {
-        self.pending.as_ref().map(|pending| pending.camera)
+        self.pending.as_ref().and_then(|pending| pending.camera)
     }
 
-    /// Compiles the drag spec for `node` at `point` in `space` and starts a session.
-    /// Emits [`DragLifecycleEvent::Started`] on success.
-    fn begin_session(
-        &mut self,
-        node: NodeId,
-        camera: Option<Entity>,
-        space: DragSpace,
-        point: Vec3,
-        click_locked: bool,
-    ) -> bool {
+    /// Compiles the drag spec for `start` and begins a session.
+    /// Emits [`DragLifecycleKind::Started`] on success.
+    fn begin_session(&mut self, start: PendingDrag) -> bool {
         if self.session.is_some() {
             return false;
         }
         let base = self.view_fn.call(&self.state);
-        let Some(spec) = base.get(&node).and_then(|n| n.drag_spec(&self.state)) else {
+        let Some(spec) = base.get(&start.node).and_then(|n| n.drag_spec(&self.state)) else {
             return false;
         };
         let grab_offset = self
             .shown
-            .world_position(&node)
-            .or_else(|| base.world_position(&node))
-            .map_or(Vec3::ZERO, |anchor| point - space.project_point(anchor));
-        let context =
-            DragContext::with_view_fn(self.view_fn.clone(), node.clone(), self.state.clone())
-                .with_grab_offset(grab_offset)
-                .with_space(space.clone());
+            .world_position(&start.node)
+            .or_else(|| base.world_position(&start.node))
+            .map_or(Vec3::ZERO, |anchor| {
+                start.point - start.space.project_point(anchor)
+            });
+        let context = DragContext::with_view_fn(
+            self.view_fn.clone(),
+            start.node.clone(),
+            self.state.clone(),
+        )
+        .with_grab_offset(grab_offset)
+        .with_space(start.space.clone());
         let behavior = spec.compile(&context);
         let before = self.state.clone();
         let settled = if self.transition.take().is_some() {
-            self.shown = pinned(base, &self.shown, &node);
+            self.shown = pinned(base, &self.shown, &start.node);
             self.view_fn.call(&self.state)
         } else {
             base
         };
-        self.events.push(DragLifecycleEvent::Started {
-            node: node.clone(),
-            before: before.clone(),
-        });
+        self.events
+            .push(DragLifecycleEvent::started(start.node.clone(), before.clone()));
         self.session = Some(Session {
-            node: node.clone(),
-            start_node: node,
+            node: start.node.clone(),
+            start_node: start.node,
             gesture_start_state: before.clone(),
             chained: false,
-            click_locked,
-            camera,
+            click_locked: start.click_lock,
+            camera: start.camera,
             behavior,
-            space,
+            space: start.space,
             grab_offset,
             last_pointer: None,
             drop_state: before,
@@ -657,17 +728,13 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     /// Turns the pending press into a drag. Returns the camera the pointer is projected through.
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn start_drag(&mut self) -> Option<Entity> {
-        let pending = self.pending.take()?;
-        if self.begin_session(
-            pending.node,
-            Some(pending.camera),
-            pending.space,
-            pending.point,
-            false,
-        ) {
-            Some(pending.camera)
+        let mut pending = self.pending.take()?;
+        let camera = pending.camera;
+        pending.click_lock = false;
+        if self.begin_session(pending) {
+            camera
         } else {
-            self.frame_capture.pointer = true;
+            self.frame_capture.mark_pointer();
             None
         }
     }
@@ -712,7 +779,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         if !point.is_finite() {
             return false;
         }
-        if self.begin_session(picked_id, None, space, point, false) {
+        if self.begin_session(PendingDrag::headless(picked_id, space, point)) {
             self.pending = None;
             true
         } else {
@@ -818,18 +885,13 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         let Some(pending) = self.pending.take() else {
             return false;
         };
-        if !self.begin_session(
-            pending.node,
-            Some(pending.camera),
-            pending.space,
-            pending.point,
-            pending.click_lock,
-        ) {
-            self.frame_capture.pointer = true;
+        let click_lock = pending.click_lock;
+        if !self.begin_session(pending) {
+            self.frame_capture.mark_pointer();
             return false;
         }
         self.drive(ray);
-        if !pending.click_lock {
+        if !click_lock {
             self.drop_drag();
         }
         true
@@ -839,11 +901,11 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     ///
     /// Returns `Some((before, after))` where `before` is the state when the gesture started
     /// (before any chained steps) and `after` is the newly committed state, or `None` if no
-    /// drag is in progress. Emits [`DragLifecycleEvent::Committed`] on commit.
+    /// drag is in progress. Emits [`DragLifecycleKind::Committed`] on commit.
     pub fn commit_drag(&mut self) -> Option<(S, S)> {
         let session = self.session.take()?;
         self.pending = None;
-        self.frame_capture.pointer = true;
+        self.frame_capture.mark_pointer();
         let before = session.gesture_start_state;
         let after = session.drop_state;
         self.state = after.clone();
@@ -857,18 +919,18 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         } else {
             self.shown = target;
         }
-        self.events.push(DragLifecycleEvent::Committed {
-            node: session.start_node,
-            before: before.clone(),
-            after: after.clone(),
-            chained: session.chained,
-        });
+        self.events.push(DragLifecycleEvent::committed(
+            session.start_node,
+            before.clone(),
+            after.clone(),
+            session.chained,
+        ));
         Some((before, after))
     }
 
     /// Cancels the active drag, rolling [`state`](Self::state) back to the pre-gesture state
     /// (including across any chained steps), rebuilding the view, clearing transitions, and
-    /// emitting [`DragLifecycleEvent::Cancelled`].
+    /// emitting [`DragLifecycleKind::Cancelled`].
     ///
     /// Returns `false` without mutating state if no drag is in progress.
     pub fn cancel_drag(&mut self) -> bool {
@@ -877,15 +939,12 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         };
         self.pending = None;
         self.transition = None;
-        self.frame_capture.pointer = true;
-        self.frame_capture.cancelled = true;
+        self.frame_capture.mark_cancelled();
         let before = session.gesture_start_state;
         self.state = before.clone();
         self.shown = self.view_fn.call(&self.state);
-        self.events.push(DragLifecycleEvent::Cancelled {
-            node: session.start_node,
-            before,
-        });
+        self.events
+            .push(DragLifecycleEvent::cancelled(session.start_node, before));
         true
     }
 
@@ -893,7 +952,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
     pub(crate) fn cancel_drag_from_escape(&mut self) -> bool {
         if self.cancel_drag() {
-            self.frame_capture.escape = true;
+            self.frame_capture.mark_escape_cancelled();
             true
         } else {
             false

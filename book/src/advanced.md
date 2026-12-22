@@ -120,7 +120,7 @@ ViewNode::circle("item", 0.3).draggable(|| {
 The `Chaining` struct controls which node and spec continue the drag:
 
 ```rust
-use bevy_composable_dragging::behavior::Chaining;
+use bevy_composable_dragging::Chaining;
 
 Chaining::<MyState>::new()
     .dragging("new_node")
@@ -209,7 +209,7 @@ Use `history.checkpoint(&mut model, next_state)` (or `history.record_transition(
 
 ## Touch Ergonomics & Multi-Touch Handoff (`TouchConfig`)
 
-Configure touch hit-slop inflation (world units and/or logical pixels — leaving mouse precision untouched) and automatic cancellation when a second finger lands for camera pinch/pan gestures:
+Configure touch hit-slop inflation in world units or logical pixels (leaving mouse precision untouched), plus automatic cancellation when a second finger lands for camera pinch/pan gestures:
 
 ```rust
 use bevy_composable_dragging::{DraggablePlugin, TouchConfig};
@@ -231,7 +231,7 @@ DraggablePlugin::new(initial, view).with_touch_config(
 
 Drive or inspect `DragModel<S>` directly from Bevy systems or headless tests without a window or GPU:
 
-- **Lifecycle events (`DragLifecycleEvent<S>`):** peek pending `Started`, `Committed`, and `Cancelled` events with `model.events()` (used by `DragHistoryPlugin`) or drain them with `model.take_events()`.
+- **Lifecycle events (`DragLifecycleEvent<S>`):** peek pending events with `model.events()` (used by `DragHistoryPlugin`) or drain them with `model.drain_events()`. Each event carries `{ node, before, kind }` where `kind` is `DragLifecycleKind::{Started, Committed { after, chained }, Cancelled}`.
 - **Non-drag mutations (`patch_state`):** mutate external fields in-place via `model.patch_state(|s| ...)` without cancelling an active drag or triggering a full transition tween.
 - **Headless gestures:** `model.begin_drag(id, point)`, `model.update_drag(point)`, `model.commit_drag()`, and `model.cancel_drag()` exercise the exact same drag state machine used by pointer input.
 
@@ -239,22 +239,22 @@ Drive or inspect `DragModel<S>` directly from Bevy systems or headless tests wit
 
 When using `gradmesh`, insert or configure the `RenderConfig` resource to tune mesh/material quantization:
 
-- `morph_steps` (default `32.0`): quantization buckets for `Shape::lerp` morphing — higher values give smoother morphs at the cost of more distinct cached meshes.
+- `morph_steps` (default `32.0`): quantization buckets for `Shape::lerp` morphing; higher counts give smoother morphs at the cost of more distinct cached meshes.
 - `alpha_steps` (default `16.0`): quantization buckets for opacity fades on gradient materials.
 - `gradient_shade` (default `0.35`): bottom shade factor for nodes that specify a flat color without an explicit `Style`.
 
 ## Performance
 
-- Views are plain data -- no ECS overhead for speculative evaluation
-- Geometry morphing is quantized to 32 steps
-- `Looks` pools `StandardMaterial`, `ColorMaterial`, `GradMeshMaterial2d`, and `SdfMaterial2d` with weak `AssetId` caches alongside `GradMeshMaterialPool`, deduplicating identical materials while still letting Bevy free unused assets cleanly on despawn
-- `sync_nodes` pools scene-free entities internally to avoid spawn/despawn churn in dynamic views
-- A heightmap is two flat buffers, so a copy is two memory copies and an edit names only the chunks it reaches
-- Gizmo handles use a dedicated render layer for fast picking
+- Views are plain data, incurring zero ECS overhead for speculative evaluation.
+- Geometry morphing is quantized to 32 steps.
+- `Looks` pools `StandardMaterial`, `ColorMaterial`, `GradMeshMaterial2d`, and `SdfMaterial2d` with weak `AssetId` caches alongside `GradMeshMaterialPool`, deduplicating identical materials while still letting Bevy free unused assets cleanly on despawn.
+- `sync_nodes` pools scene-free entities internally to avoid spawn/despawn churn in changing views.
+- A heightmap is two flat buffers, so a copy is two memory copies and an edit names only the chunks it reaches.
+- Gizmo handles use a dedicated render layer for fast picking.
 
 ## Differences from Dragology
 
-The port aims to be faithful to the operators and behavior of Dragology. These differences are deliberate:
+This port stays faithful to the operators and behavior of Dragology. These differences are deliberate:
 
 - **Solver.** Dragology minimizes with COBYLA. The only COBYLA crate for Rust declares no license, so `vary` uses a Nelder-Mead search with a penalty stage instead (`src/solver.rs`). It reproduces the cases of Dragology's `optimization.test.ts` that are ported into the unit tests, including equality lines and a pin on a fixed distance from a point. It is meant for the one to three parameters that drags vary; with many parameters or hard curved constraints COBYLA may do better.
 - **`between` drop rule.** Dragology drops onto the target nearest the pointer. The default here drops onto the target with the largest blend weight; `DropRule::NearestTarget` selects Dragology's rule.
@@ -262,9 +262,9 @@ The port aims to be faithful to the operators and behavior of Dragology. These d
 - **`with_overlay`.** The overlay is a list of ordinary non-draggable nodes, in the `overlay-` namespace, instead of SVG. There is no tree view or overlay visualization of operators.
 - **`with_chaining`** and the chaining of `with_snap_radius_options` need a state that can be compared with `PartialEq`, because Dragology compares drop and start state with deep equality.
 - **`substate`** previews keep all nodes draggable. The inner spec focuses on one node (a zipper over the view), merging its transform into the full view while preserving every sibling's drag factory.
-- **`tactile_tessellations`.** A new tile starts at its palette item instead of the canvas origin, the dragged tile is raised by the spec instead of through a z-index from the dragged id, the center of the tile follows the pointer by resetting the grab offset (Dragology's `withInitContext({ anchorPos })`), and the outline of a polygon is a larger polygon behind it. Snap candidates, the overlap test, rotation along the shortest arc, `when_far` and the trash bin behave as in the original.
-- **3D drag spaces and gizmos are additions.** Dragology drags in the plane of the page. Here a drag resolves the pointer in a `DragSpace` (plane, axis or camera-facing plane), operators work on world positions and `Transform`s, nodes are picked by oriented bounds, and the value operators and `Gizmo` build on that. `Geometry::Grad` takes any `bevy_gradmesh` shape where Dragology draws SVG elements; text, filters and drop shadows have no counterpart.
-- **Blending of different point counts.** Dragology morphs paths with different segment counts; `bevy_gradmesh` 0.3 resamples polygons of different lengths in `Shape::lerp`, so tiles that change their number of sides morph here too. Shapes of different kinds still come from the nearer state.
+- **`tactile_tessellations`.** A new tile starts at its palette item instead of the canvas origin, and the spec lifts the dragged tile instead of using a z-index from the dragged id. Resetting the grab offset (Dragology's `withInitContext({ anchorPos })`) keeps the tile center under the pointer, while polygon outlines draw as a larger polygon behind it. Snap candidates, the overlap test, rotation along the shortest arc, `when_far` and the trash bin behave as in the original.
+- **3D drag spaces and gizmos are additions.** Dragology drags in the plane of the page. Here a drag resolves the pointer in a `DragSpace` (plane, axis or camera-facing plane), operators work on world positions and `Transform`s, nodes are picked by oriented bounds, and the value operators and `Gizmo` build on that. `Geometry::Grad` takes any `bevy_gradmesh` shape where Dragology renders SVG elements; text, filters and drop shadows have no counterpart.
+- **Blending of different point counts.** Dragology morphs paths with different segment counts; `bevy_gradmesh` 0.4 resamples polygons of different lengths in `Shape::lerp`, so tiles that change their number of sides morph here too. Shapes of different kinds still come from the nearer state.
 - **Not ported:** the SVG and React layer, the tree and path utilities, the studio and benchmark pages, `amb` (a helper of the demos), and the studio demos nodes and noodles, sticky notes, twisted trees, animate algebra and the spec designer.
 
 The test cases of Dragology's `closest.test.tsx`, `userOps.test.tsx`, `math/delaunay.test.ts`, `math/natural-neighbor.test.ts` and `math/optimization.test.ts` are ported into the unit tests of `closest`, `custom`, `weights` and the solver.

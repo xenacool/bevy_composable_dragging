@@ -1,6 +1,6 @@
 # HUDs
 
-The `hud` module (behind the `gradmesh` feature) provides a heads-up display built from ordinary nodes. Elements are rounded signed distance fields -- fills and borders drawn per pixel so edges stay crisp at any size.
+The `hud` module (behind the `gradmesh` feature) provides a heads-up display built from ordinary nodes. Elements are rounded signed distance fields whose fills and borders are shaded per pixel, keeping edges crisp at any size.
 
 ## Screen and Layout
 
@@ -25,7 +25,7 @@ impl HudHost for Editor {
 }
 ```
 
-Register `HudPlugin` to keep the screen in sync with the window. Chain `.with_overlay_camera(layer, order)` to spawn the orthographic HUD `Camera2d` (`ClearColorConfig::None`, `ScalingMode::FixedVertical` matching `hud_height`) automatically — `HudPlugin` also keeps any `HudOverlayCamera`'s `Msaa` synchronized with the active scene camera sharing the same `RenderTarget`:
+Register `HudPlugin` to keep the screen in sync with the window. Chain `.with_overlay_camera(layer, order)` to spawn the orthographic HUD `Camera2d` (`ClearColorConfig::None`, `ScalingMode::FixedVertical` matching `hud_height`) automatically. `HudPlugin` also keeps any `HudOverlayCamera`'s `Msaa` synchronized with the active scene camera sharing the same `RenderTarget`:
 
 ```rust
 use bevy_composable_dragging::hud::{DEFAULT_LAYER, HudPlugin, HudProjectionCamera};
@@ -94,8 +94,8 @@ ViewNode::sdf("panel", SdfShape::rect(Vec2::new(200.0, 100.0)).with_corner_radiu
 ```
 
 Available SDF shapes:
-- `rect(size).with_corner_radius(r)` -- rounded rectangle
-- `ellipse(size)` -- ellipse
+- `rect(size).with_corner_radius(r)`: rounded rectangle
+- `ellipse(size)`: ellipse
 
 ## Overshoot
 
