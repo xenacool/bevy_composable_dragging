@@ -66,7 +66,7 @@ Snap::step(0.1)
 Snap::step_with_offset(0.1, 0.05)
 ```
 
-## Revealing Gizmos
+## Conditional Gizmos
 
 An editor typically shows the gizmo only for the selected object and only when the active tool transforms it. Implement `GizmoReveal` on your state:
 
@@ -102,15 +102,21 @@ Gizmo::new("object", transform)
 
 Gizmo handles live on render layer 31 (`GIZMO_LAYER`) so they are always picked first, even when scene geometry covers them.
 
-## Camera Helpers
+## Camera Layers
 
-The example helpers in `examples/common` include the gizmo layer automatically:
+Include `GIZMO_LAYER` in your scene camera's `RenderLayers` so it draws and picks gizmo handles alongside scene geometry:
 
 ```rust
-use bevy_composable_dragging::examples::common::spawn_perspective_scene;
+use bevy::camera::visibility::RenderLayers;
+use bevy::prelude::*;
+use bevy_composable_dragging::GIZMO_LAYER;
 
 fn setup(mut commands: Commands) {
-    spawn_perspective_scene(&mut commands, Vec3::new(5.0, 5.0, 5.0), Vec3::ZERO);
+    commands.spawn((
+        Camera3d::default(),
+        RenderLayers::from_layers(&[0, GIZMO_LAYER]),
+        Transform::from_xyz(5.0, 5.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
 }
 ```
 

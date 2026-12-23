@@ -8,27 +8,28 @@ Instead of writing hand-crafted drop zones, hit tests, and drag state machines, 
 
 *A single draggable circle toggling between two states. Run `cargo run --example toggle --features pbr` to reproduce it.*
 
-## Key Concepts
+## Core Concepts
 
-- **Views**: Plain-data descriptions of scenes -- flat lists of nodes with geometry, transforms, colors, and optional drag specs
-- **Operators**: Declarative drag behaviors (`between`, `closest`, `vary`, etc.) that compile into per-frame behavior
-- **Drag Spaces**: Planes, axes, and screen-facing planes that resolve pointer rays to world points
-- **Blending**: Smooth interpolation between views, with presence animations for emerging and disappearing nodes
-- **Gizmos**: Transform handles (translate, rotate, scale) built from ordinary draggable nodes
-- **Editor Tools**: Heightmaps, curve handles, HUDs, and radial menus for building complete editors
+- **Views**: Plain-data descriptions of scenes: flat lists of nodes with geometry, transforms, colors, and optional drag specs.
+- **Operators**: Declarative drag behaviors (`between`, `closest`, `vary`, and friends) that compile into per-frame behavior.
+- **Drag Spaces**: Planes, axes, surfaces, and screen-facing planes that resolve pointer rays to world points.
+- **Blending**: Smooth interpolation between views, with presence animations for emerging and disappearing nodes.
+- **Gizmos**: Transform handles (translate, rotate, scale) built from ordinary draggable nodes.
+- **Editor Tools**: Heightmaps, curve handles, HUDs, 2D widgets, and radial menus for building full editors.
 
 ## Design Philosophy
 
-Bevy Composable Dragging follows these principles:
+Bevy Composable Dragging follows five principles:
 
-1. **Declarative**: Describe what a drag does, not how it works frame by frame
-2. **Composable**: Specs are plain data that combine freely -- no state machines or enums
-3. **Pure views**: The view function is pure; state holds everything, including HUD screen size
-4. **Bevy-native**: Outputs standard `Mesh`, `Transform`, and `StandardMaterial` types
-5. **Feature-gated**: The core library needs only `bevy_color`; PBR and gradient features are optional
+1. **Declarative**: Describe the states a drag can reach, and let the engine synthesize frame-by-frame motion.
+2. **Composable**: Specs are plain data that combine freely through operators and modifiers.
+3. **Pure views**: The view function is pure; state holds everything, including HUD screen size.
+4. **Bevy-native**: Outputs standard `Mesh`, `Transform`, and `StandardMaterial` types.
+5. **Feature-gated**: The core library needs only `bevy_color` and `bevy_scene`; PBR and gradient features are optional.
 
 ## Compatibility
 
 | bevy_composable_dragging | Bevy | Rust |
 |--------------------------|------|------|
+| 0.4.x                    | 0.20 | 1.87+|
 | 0.3.x                    | 0.20 | 1.87+|

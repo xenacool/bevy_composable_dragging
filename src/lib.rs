@@ -27,8 +27,8 @@ pub use anim::lerp::{blend_views, lerp_transform, lerp_views};
 pub use bevy_gradmesh::SdfMaterial2d;
 pub use constraint::Constraint;
 pub use core::{
-    Chaining, DragBehavior, DragContext, DragFactory, DragSpec, Frame, GIZMO_LAYER, Hit, NodeId,
-    Presence, View, ViewFn, ViewNode,
+    Chaining, DragBehavior, DragContext, DragSpec, Frame, GIZMO_LAYER, Hit, NodeId, Presence,
+    View, ViewFn, ViewNode,
 };
 #[cfg(feature = "pbr")]
 pub use geometry::MeshGeometry;
@@ -41,7 +41,7 @@ pub use runtime::history;
 pub use runtime::history::{DragHistory, DragHistoryPlugin};
 #[cfg(feature = "pbr")]
 pub use runtime::input::{DragPlane, DraggableActive, TouchConfig};
-pub use runtime::model::{DragLifecycleEvent, DragModel};
+pub use runtime::model::{DragLifecycleEvent, DragLifecycleKind, DragModel};
 #[cfg(feature = "pbr")]
 pub use runtime::plugin::DraggablePlugin;
 #[cfg(feature = "pbr")]

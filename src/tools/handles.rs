@@ -789,10 +789,10 @@ mod tests {
         );
         for node in view.nodes().iter().skip(1) {
             if node.id.ends_with("/mark") {
-                assert!(node.drag.is_none());
+                assert!(!node.is_draggable());
             } else {
                 assert_eq!(node.parent.as_deref(), Some("road"), "{}", node.id);
-                assert!(node.drag.is_some(), "{} is draggable", node.id);
+                assert!(node.is_draggable(), "{} is draggable", node.id);
                 assert!(!node.casts_shadow);
             }
         }

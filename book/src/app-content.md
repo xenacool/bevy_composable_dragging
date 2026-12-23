@@ -1,9 +1,6 @@
 # App Content
 
-A view is plain data, but the entity of a node that is on screen is an ordinary Bevy entity, and
-an app often wants more on it than the engine knows about: a marker component, an observer for
-`Pointer<Click>`, a sound that plays when it is added. `ViewNode::with_scene` attaches a Bevy
-scene to a node for exactly that.
+A view is plain data, while the entity of a shown node is an ordinary Bevy entity. Apps often want extra state on that entity: a marker component, an observer for `Pointer<Click>`, or a sound that plays when it spawns. `ViewNode::with_scene` attaches a Bevy scene to a node for that purpose.
 
 ```rust,ignore
 ViewNode::sphere("door", 0.5).with_scene(|| {
@@ -46,5 +43,5 @@ blend settles on.
 
 The engine keeps one copy of the view function for the model and one for each drag, and never
 shares them. A closure that captures only `Copy` or `Clone` data, as most do, is `Clone` already.
-A view function that captures something that is not, such as a `Box<dyn Fn>`, needs that
+A view function that captures something that is not, like a `Box<dyn Fn>`, needs that
 captured value to be wrapped in something that is.

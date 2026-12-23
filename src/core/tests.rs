@@ -239,7 +239,16 @@ mod view_tests {
         let space = DragSpace::axis(Vec3::ZERO, Dir3::X);
         let node: ViewNode<()> =
             ViewNode::circle("n", 1.0).draggable_in(space.clone(), || state(()));
-        assert!(node.drag.is_some());
+        assert!(node.is_draggable());
+        assert_eq!(node.drag_spec(&()).is_some(), node.is_draggable());
+        let stripped = node.without_drag();
+        assert!(!stripped.is_draggable());
+        assert!(stripped.drag_spec(&()).is_none());
+        assert_eq!(stripped.id, "n");
+        assert_eq!(stripped.drag_space, Some(space.clone()));
+        let node: ViewNode<()> =
+            ViewNode::circle("n", 1.0).draggable_in(space.clone(), || state(()));
+        assert!(node.is_draggable());
         assert_eq!(node.drag_space, Some(space.clone()));
         assert_eq!(
             ViewNode::<()>::circle("n", 1.0)
@@ -680,7 +689,7 @@ mod floating_tests {
         let spec = nearest_slots().with_floating_options(FloatingOptions::new().with_ghost(0.5));
         let frame = spec.compile(&context())(Pointer::from(Vec2::new(7.0, 3.0)));
         let ghost = frame.view.get("ghost-item").unwrap();
-        assert!(ghost.drag.is_none());
+        assert!(!ghost.is_draggable());
         assert!((ghost.color.alpha - 0.5).abs() < 1e-6);
         assert!((frame.view.world_position("ghost-item").unwrap().x - 10.0).abs() < 1e-4);
         assert!((frame.view.world_position("item").unwrap().x - 7.0).abs() < 1e-4);
@@ -941,7 +950,7 @@ mod overlay_tests {
         });
         let frame = spec.compile(&context())(Pointer::from(Vec2::new(10.0, 0.0)));
         let mark = frame.view.get("overlay-mark").unwrap();
-        assert!(mark.drag.is_none());
+        assert!(!mark.is_draggable());
         assert!(mark.transform.translation.z > 0.5);
         assert_eq!(frame.view.len(), 4);
     }

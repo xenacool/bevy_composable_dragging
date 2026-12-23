@@ -7,14 +7,14 @@
 [![License](https://img.shields.io/crates/l/bevy_composable_dragging.svg)](LICENSE-MIT)
 [![Last commit](https://img.shields.io/github/last-commit/xenacool/bevy_composable_dragging)](https://github.com/xenacool/bevy_composable_dragging/commits)
 
-A generic drag-and-drop editor toolkit for 2D and 3D shapes in [Bevy](https://bevyengine.org) 0.20,
-ported from [Dragology](https://declarative-dragging.github.io). Gradient meshes are provided by
+A generic drag-and-drop library for 2D and 3D shapes in [Bevy](https://bevyengine.org) 0.20,
+ported from [Dragology](https://declarative-dragging.github.io). Gradient meshes come from
 [bevy_gradmesh](https://github.com/xenacool/bevy_gradmesh).
 
 You describe your interface as a pure function from state to a `View`, and attach a *drag spec* to
 every node that can be dragged. The engine renders the target states speculatively, finds the
 dragged node by id in each of them, and synthesizes the preview while dragging and the new state on
-release. There are no hand-written drop zones and no manual hit testing.
+release. Drop zones and hit testing derive straight from the view.
 
 ```rust
 use bevy::prelude::*;

@@ -763,8 +763,8 @@ mod tests {
             next_id: 2,
         };
         let frame = drag(&board, 0, Vec2::new(-4.0, -4.0));
-        assert!(frame.view.get(&tile_id(0)).unwrap().drag.is_some());
-        assert!(frame.view.get(&tile_id(1)).unwrap().drag.is_some());
+        assert!(frame.view.get(&tile_id(0)).unwrap().is_draggable());
+        assert!(frame.view.get(&tile_id(1)).unwrap().is_draggable());
     }
 
     #[test]

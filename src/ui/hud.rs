@@ -1438,7 +1438,7 @@ mod tests {
         );
         let disc = theme.disc::<Demo>("d", 10.0, Color::WHITE, Vec3::ZERO);
         let ring = theme.disc_border::<Demo>("r", 10.0, 2.0, Color::WHITE, Vec3::ZERO);
-        assert!(disc.drag.is_none() && ring.drag.is_none());
+        assert!(!disc.is_draggable() && !ring.is_draggable());
         assert_eq!(disc.layer, theme.layer);
     }
 

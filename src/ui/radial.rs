@@ -1137,7 +1137,7 @@ mod tests {
                     .iter()
                     .any(|suffix| node.id.ends_with(suffix));
                 let hidden = !part && node.transform.scale.x < 0.01;
-                assert_eq!(node.drag.is_none(), part || hidden, "{}", node.id);
+                assert_eq!(!node.is_draggable(), part || hidden, "{}", node.id);
                 assert_eq!(node.pickable, !(part || hidden), "{}", node.id);
                 assert_eq!(node.parent.is_some(), part, "{}", node.id);
             }

@@ -1,6 +1,6 @@
 //! Opt-in undo/redo transaction history for [`DragModel`].
 //!
-//! Because every drag gesture produces an atomic [`DragLifecycleEvent::Committed`] with its
+//! Because every drag gesture produces an atomic [`DragLifecycleKind::Committed`] with its
 //! starting and ending states (`before` and `after`), [`DragHistory<S>`] records one undoable
 //! entry per non-noop committed drag while automatically excluding live preview frames,
 //! cancelled drags, and no-op drops.
@@ -15,7 +15,7 @@ use std::time::Duration;
 use bevy::prelude::{App, Plugin, PostUpdate, Res, ResMut, Resource, Time};
 
 use crate::core::NodeId;
-use crate::runtime::model::{DragLifecycleEvent, DragModel};
+use crate::runtime::model::{DragLifecycleEvent, DragLifecycleKind, DragModel};
 
 /// The default maximum number of undo steps retained by [`DragHistory`].
 pub const DEFAULT_MAX_HISTORY_DEPTH: usize = 128;
@@ -247,15 +247,11 @@ impl<S: Clone + PartialEq + Send + Sync + 'static> DragHistory<S> {
     }
 
     fn record_event_internal(&mut self, event: &DragLifecycleEvent<S>, now_secs: Option<f64>) {
-        let DragLifecycleEvent::Committed {
-            node,
-            before,
-            after,
-            ..
-        } = event
-        else {
+        let DragLifecycleKind::Committed { after, .. } = &event.kind else {
             return;
         };
+        let node = &event.node;
+        let before = &event.before;
         if before == after {
             return;
         }

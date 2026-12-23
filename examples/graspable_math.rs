@@ -775,26 +775,18 @@ fn initial() -> Equation {
     }
 }
 
-/// Keeps `Text2d` glyph alpha in sync with `ViewNode` opacity during branch crossfades.
+/// Keeps `Text2d` glyph alpha in sync with `View::effective_opacities` during branch crossfades.
 fn sync_glyph_opacity(
     model: Res<DragModel<Equation>>,
     mut glyphs: Query<(&Name, &mut TextColor)>,
 ) {
-    let nodes = model.view().nodes();
-    let by_id: HashMap<&str, &ViewNode<Equation>> =
-        nodes.iter().map(|node| (node.id.as_ref(), node)).collect();
+    let opacities = model.view().effective_opacities();
     for (name, mut color) in &mut glyphs {
-        let Some(mut cur) = by_id.get(name.as_str()).copied() else {
-            continue;
-        };
-        let mut opacity = cur.opacity;
-        while let Some(parent) = cur.parent.as_deref().and_then(|id| by_id.get(id)).copied() {
-            opacity *= parent.opacity;
-            cur = parent;
-        }
-        let target = Color::srgba(0.1, 0.12, 0.2, opacity);
-        if color.0 != target {
-            color.0 = target;
+        if let Some(&opacity) = opacities.get(name.as_str()) {
+            let target = Color::srgba(0.1, 0.12, 0.2, opacity);
+            if color.0 != target {
+                color.0 = target;
+            }
         }
     }
 }

@@ -19,4 +19,5 @@
 - [App Content](./app-content.md)
 - [Examples Index](./examples.md)
 - [Advanced Topics](./advanced.md)
+- [Migrating from 0.3 to 0.4](./migrating-0.4.md)
 - [Migrating from 0.2 to 0.3](./migrating.md)

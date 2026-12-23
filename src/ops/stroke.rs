@@ -267,7 +267,7 @@ mod tests {
     use bevy::math::{Vec2, Vec3};
 
     use super::*;
-    use crate::runtime::model::{DragLifecycleEvent, DragModel};
+    use crate::runtime::model::{DragLifecycleKind, DragModel};
     use crate::space::DragSpace;
     use crate::core::{View, ViewNode};
 
@@ -325,9 +325,9 @@ mod tests {
         let events = model.drain_events();
         assert_eq!(events.len(), 2);
         assert!(matches!(
-            &events[1],
-            DragLifecycleEvent::Committed { before, after, .. }
-                if before.segments.is_empty() && after.segments.len() == 2
+            &events[1].kind,
+            DragLifecycleKind::Committed { after, .. }
+                if events[1].before.segments.is_empty() && after.segments.len() == 2
         ));
     }
 

@@ -1,6 +1,6 @@
 # Examples Index
 
-Every runnable example registered in `Cargo.toml` is listed below with its required Cargo features. Animated GIFs and still PNGs for the showcase set are packaged in `screenshots-v*.zip` on each [GitHub Release](https://github.com/xenacool/bevy_composable_dragging/releases), and interactive builds live in the [WASM demo gallery](https://xenacool.github.io/demos/gallery.html).
+Every runnable example registered in `Cargo.toml` is listed below with its required Cargo features. Animated GIFs and still PNGs for the demo set are packaged in `screenshots-v*.zip` on each [GitHub Release](https://github.com/xenacool/bevy_composable_dragging/releases), and interactive builds live in the [WASM demo gallery](https://xenacool.github.io/demos/gallery.html).
 
 ## Core Operators (`--features pbr`)
 

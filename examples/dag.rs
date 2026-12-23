@@ -377,7 +377,7 @@ mod tests {
         for id in view(&dag).nodes().iter().map(|node| node.id.clone()) {
             let draggable = id.starts_with("node-") || id.starts_with("arrow-");
             assert_eq!(
-                frame.view.get(&id).unwrap().drag.is_some(),
+                frame.view.get(&id).unwrap().is_draggable(),
                 draggable,
                 "{id}"
             );
@@ -396,7 +396,7 @@ mod tests {
             assert_eq!(frame.drop_state.edges[other], dag.edges[other]);
         }
         assert!(frame.view.get("overlay-focus").is_some());
-        assert!(frame.view.get("node-0").unwrap().drag.is_some());
+        assert!(frame.view.get("node-0").unwrap().is_draggable());
     }
 
     #[test]

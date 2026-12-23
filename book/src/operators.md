@@ -1,8 +1,8 @@
 # Operators
 
-Operators build `DragSpec`s declaratively. They follow Figure 4 of the Dragology paper and compose freely -- specs are plain data that compile into per-frame behavior.
+Operators build `DragSpec`s declaratively. They follow Figure 4 of the Dragology paper and compose freely, since specs are plain data that compile into per-frame behavior.
 
-## `state` -- Switch to a Fixed State
+## `state`: Switch to a Fixed State
 
 The simplest operator: dragging switches to the given state.
 
@@ -13,7 +13,7 @@ ViewNode::circle("button", 0.3)
     .draggable(|| state(true))
 ```
 
-## `between` -- Toggle Between States
+## `between`: Toggle Between States
 
 Drag between a list of discrete states. The preview interpolates between them, and the nearest state wins on release.
 
@@ -67,7 +67,7 @@ between_with([a, b, c, d], BetweenOptions::new()
 BetweenOptions::new().with_sharpness(4.0)  // strong pull to nearest
 ```
 
-## `closest` -- Pick the Nearest State
+## `closest`: Pick the Nearest State
 
 Evaluate many drag specs and pick the one whose dragged node is closest to the pointer.
 
@@ -100,7 +100,7 @@ stickiness value. A value of zero behaves like plain `closest_states`.
 
 *Three slots with a sticky dot. Run `cargo run --example stickiness --features pbr`.*
 
-## `vary` -- Continuously Change a Value
+## `vary`: Continuously Change a Value
 
 Continuously change a numeric parameter of your state as you drag.
 
@@ -175,7 +175,7 @@ vary_constrained(
 
 *Two knobs locked together. Run `cargo run --example equal_constraint --features pbr`.*
 
-## `substate` -- Isolate One Item with a Lens (the Zipper Pattern)
+## `substate`: Isolate One Item with a Lens (the Zipper Pattern)
 
 `substate` is the most important operator for collections. When you drag one item in a list, grid, or graph, `substate` isolates that item's state so the inner drag spec operates on a small value instead of the entire collection. This is called the **zipper pattern**: you zoom into one element, manipulate it, and zip back out.
 
@@ -210,7 +210,7 @@ substate(tile, closest(branches))
 
 The `substate` operator's `lift` function (the zipper) works like this:
 
-1. Render the full view via the view function -- this includes all drag factories from all nodes.
+1. Render the full view via the view function, preserving drag factories on every node.
 2. Run the inner spec to get the dragged node's new transform.
 3. Merge only that transform into the full view, leaving every other node untouched.
 
@@ -244,11 +244,11 @@ The outer `substate` isolates the tile from the board. The inner `substate` unwr
 
 ### Real Examples
 
-- **`constellation`** -- each star's position is isolated via `substate`. While dragging one star, the others stay draggable and their connecting lines stretch naturally.
-- **`tactile_tessellations`** -- one tile's pose (position + rotation) is isolated. Snap branches are `Some(TilePose)` instead of full board clones. The `no_overlap` constraint scores only the dragged tile's pose.
-- **`tactile_tessellations_3d`** -- same pattern in 3D: one tile's `Pose` isolates position and rotation on a face grid.
-- **`dag`** -- an arrowhead's target is isolated via `substate`, snapping to nodes that keep the graph acyclic.
-- **`scheduler`** -- one meeting's `(lane, start, end)` is isolated from the full schedule. While dragging one meeting, others remain interactive.
+- **`constellation`**: each star's position is isolated via `substate`. While dragging one star, the others stay draggable and their connecting lines stretch naturally.
+- **`tactile_tessellations`**: one tile's pose (position + rotation) is isolated. Snap branches are `Some(TilePose)` instead of full board clones. The `no_overlap` constraint scores only the dragged tile's pose.
+- **`tactile_tessellations_3d`**: same pattern in 3D, where one tile's `Pose` isolates position and rotation on a face grid.
+- **`dag`**: an arrowhead's target is isolated via `substate`, snapping to nodes that keep the graph acyclic.
+- **`scheduler`**: one meeting's `(lane, start, end)` is isolated from the full schedule. While dragging one meeting, others remain interactive.
 
 *A starfield using `substate`: each star isolates its own position while connecting lines stretch and sibling stars stay draggable. Run `cargo run --example constellation --features gradmesh`.*
 
@@ -256,7 +256,7 @@ The outer `substate` isolates the tile from the board. The inner `substate` unwr
 
 If your state IS the value you're dragging (a single scalar, a toggle, a slider), `substate` adds unnecessary indirection. Use it when your state is a collection and you're dragging one element.
 
-## `drop_target` -- Define a Drop Zone
+## `drop_target`: Define a Drop Zone
 
 Mark a node as a drop target that accepts drops from other nodes.
 
@@ -267,9 +267,9 @@ ViewNode::rectangle("zone", Vec2::splat(2.0))
     .draggable(|| drop_target("dropper", dropped_state))
 ```
 
-## `react_to` -- React to External Values
+## `react_to`: React to External Values
 
-Rebuild the drag spec when an external value changes, such as a modifier key:
+Rebuild the drag spec when an external input changes, like a modifier key:
 
 ```rust
 use bevy_composable_dragging::ops::react_to;
@@ -281,7 +281,7 @@ ViewNode::circle("reactor", 0.3)
     ))
 ```
 
-## `button` -- Click Without Dragging
+## `button`: Click Without Dragging
 
 A node that activates on press-and-release without moving:
 
@@ -292,7 +292,7 @@ ViewNode::circle("btn", 0.3)
     .draggable(|| button(clicked_state, 0.1))
 ```
 
-## `custom` -- Full Control
+## `custom`: Full Control
 
 Provide a custom compile function for complete control over drag behavior.
 
@@ -306,7 +306,7 @@ ViewNode::circle("custom", 0.3)
     }))
 ```
 
-## `during` -- Transform the Preview State
+## `during`: Transform the Preview State
 
 `.during()` transforms the drop state on every frame and shows the transformed state as the preview. It is like `.on_drop_with()` but also changes what the user sees during the drag. The gap is measured from the dragged node of the transformed preview.
 
@@ -322,7 +322,7 @@ closest_states(states)
     })
 ```
 
-## `switch_to_state_and_follow` -- Create and Follow a New Node
+## `switch_to_state_and_follow`: Create and Follow a New Node
 
 Switch to a new state and immediately start dragging a different node in that state. Used for chaining where the dragged node changes identity.
 
@@ -339,7 +339,7 @@ switch_to_state_and_follow(
 
 *Tile grid with `drop_target` trash bin and toolbar items that spawn and follow a new tile via `switch_to_state_and_follow`. Run `cargo run --example tessellations --features pbr`.*
 
-## `follow` -- Make a Node Follow the Pointer
+## `follow`: Make a Node Follow the Pointer
 
 A simple operator that makes the dragged node follow the pointer position directly, with no snapping or targets.
 
@@ -397,7 +397,7 @@ across_plane(|state, offset| {
 })
 ```
 
-### `Snap` -- Step Snapping for Value Operators
+### `Snap`: Step Snapping for Value Operators
 
 A `Snap` pulls the preview onto discrete steps. The preview is pulled toward the nearest step once the value is within the snap radius, and a drop commits the exact step.
 
@@ -414,14 +414,14 @@ Snap::step(0.1)
 Snap::step(0.5).within(0.3)
 ```
 
-### `Tracked` -- Deferred Snapping, Clamping, and Fallible Value Drags
+### `Tracked`: Deferred Snapping, Clamping, and Fallible Value Drags
 
-Value operators return a `Tracked<S>` that can be converted to a `DragSpec` via `into()`, or further configured before conversion:
+Value operators return a `Tracked<S>` that converts to a `DragSpec` via `into()`, or accepts further configuration first:
 
-- `.snap(Snap::step(0.5))` -- pulls previews toward discrete steps; pair with `.snap_origin(origin)` / `.snap_origin_2d(origin)` (or `Snap::apply_from`) to snap onto a fixed world grid instead of relative drag deltas.
-- `.clamp(min, max)` -- clamps 1D axis/angle drag deltas and reports overshoot beyond `[min, max]` as `frame.gap`, allowing bounded sliders/handles to compose cleanly with `closest` and `.when_far(...)`.
-- `.with_measured_gap()` -- measures `frame.gap` from the actual rendered node position to the pointer (useful when `apply` enforces custom domain bounds).
-- `try_along_axis`, `try_around_axis`, `try_across_plane` -- fallible variants accepting `Fn(&S, V) -> Option<S>` that retain the last valid state when `None` is returned and report the pointer distance as `gap`.
+- `.snap(Snap::step(0.5))`: pulls previews toward discrete steps; pair with `.snap_origin(origin)` / `.snap_origin_2d(origin)` (or `Snap::apply_from`) to snap onto a fixed world grid instead of relative drag deltas.
+- `.clamp(min, max)`: clamps 1D axis/angle drag deltas and reports overshoot beyond `[min, max]` as `frame.gap`, letting bounded sliders and handles compose with `closest` and `.when_far(...)`.
+- `.with_measured_gap()`: measures `frame.gap` from the actual rendered node position to the pointer (useful when `apply` enforces custom domain bounds).
+- `try_along_axis`, `try_around_axis`, `try_across_plane`: fallible variants accepting `Fn(&S, V) -> Option<S>` that retain the last valid state when `None` is returned and report the pointer distance as `gap`.
 
 ```rust
 use bevy_composable_dragging::ops::{along_axis, Snap};
@@ -441,7 +441,7 @@ Value operators are used by gizmos, curve handles, and 2D widgets for precise ed
 
 *Value operators (`along_axis`, `around_axis`, `Snap::step`), click `button` chips, live Shift/toggle `react_to`, and a `.during()` / `.on_drop_with()` drag aura. Run `cargo run --example operators_advanced --features gradmesh`.*
 
-## `paint_stroke` & `paint_polyline` -- Continuous Brush Strokes
+## `paint_stroke` & `paint_polyline`: Continuous Brush Strokes
 
 Accumulate world-space pointer samples from drag start to release as a single atomic transaction:
 
@@ -460,9 +460,9 @@ let smooth = paint_stroke_with(
 
 Speculative preview frames show the full accumulated stroke while leaving `DragModel::state()` untouched until release; dropping commits once (recording one entry in `DragHistory`), and pressing `Escape` rolls back the entire stroke cleanly. Use `paint_polyline` when your stroke function computes globally from `(&start_state, &[Vec3])`.
 
-## `wire_port` & `would_create_cycle` -- Typed-Port DAG Wiring
+## `wire_port` & `would_create_cycle`: Typed-Port DAG Wiring
 
-Build node-graph port wiring with type filtering, acyclicity checks, magnetic snapping, live valid-target highlighting, and click-lock tap-to-wire support:
+Build node-graph port wiring with type filtering, acyclicity checks, magnetic snapping, live valid-target overlays, and click-lock tap-to-wire:
 
 ```rust
 use bevy_composable_dragging::ops::{WireTarget, wire_port, would_create_cycle};
@@ -532,7 +532,7 @@ Every `DragSpec` supports modifier methods:
 
 ## Chaining
 
-`.with_chaining()` lets a drag continue seamlessly after switching states:
+`.with_chaining()` lets a drag continue directly after switching states:
 
 ```rust
 use bevy_composable_dragging::ops::closest_states;

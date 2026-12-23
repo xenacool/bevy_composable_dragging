@@ -622,7 +622,7 @@ mod tests {
         let castle = Castle::tour();
         let view = view(&castle);
         let root = view.get(&piece_id(1)).unwrap();
-        assert!(root.drag.is_some() && root.parent.is_none());
+        assert!(root.is_draggable() && root.parent.is_none());
         assert!(root.drag_space.is_some());
         let children = view
             .nodes()
@@ -630,7 +630,7 @@ mod tests {
             .filter(|node| node.parent.as_deref() == Some(piece_id(1).as_str()))
             .collect::<Vec<_>>();
         assert!(!children.is_empty());
-        assert!(children.iter().all(|node| node.drag.is_none()));
+        assert!(children.iter().all(|node| !node.is_draggable()));
     }
 
     fn drag(castle: &Castle, id: u32, to: Vec3) -> (Castle, Vec3) {
