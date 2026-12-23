@@ -98,7 +98,7 @@ impl MeshReport {
             ..Self::default()
         };
         let mut directed: HashMap<(usize, usize), usize> = HashMap::new();
-        for triangle in indices.chunks_exact(3) {
+        for triangle in indices.as_chunks::<3>().0 {
             let corners = [triangle[0], triangle[1], triangle[2]];
             let [a, b, c] = corners.map(|i| positions.get(i).copied().unwrap_or(Vec3::NAN));
             if !(a.is_finite() && b.is_finite() && c.is_finite()) {

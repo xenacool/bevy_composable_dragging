@@ -122,7 +122,7 @@ fn shares_edge(t1: [usize; 3], t2: [usize; 3]) -> bool {
 fn collect_non_degenerate_triangles(positions: &[Vec3], indices: &[u32]) -> (Vec<[usize; 3]>, Vec<Vec3>) {
     let mut triangles = Vec::new();
     let mut tri_normals = Vec::new();
-    for chunk in indices.chunks_exact(3) {
+    for chunk in indices.as_chunks::<3>().0 {
         let (i0, i1, i2) = (chunk[0] as usize, chunk[1] as usize, chunk[2] as usize);
         let normal = (positions[i1] - positions[i0]).cross(positions[i2] - positions[i0]);
         let len = normal.length();

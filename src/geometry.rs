@@ -337,7 +337,7 @@ impl Geometry {
             || (0..positions.len()).collect(),
             |indices| indices.iter().collect(),
         );
-        triangles.chunks_exact(3).any(|triangle| {
+        triangles.as_chunks::<3>().0.iter().any(|triangle| {
             let (a, b, c) = (
                 corner(triangle[0]),
                 corner(triangle[1]),
@@ -710,6 +710,59 @@ mod tests {
             let bounds = grad(Shape::arbitrary_polygon(square, DETAIL)).bounds();
             assert!((bounds.half_extents.x - 1.0).abs() < 1e-3);
             assert!(bounds.half_extents.z >= MIN_HALF_THICKNESS);
+        }
+
+        #[test]
+        fn holed_polygon_from_path_ops_passes_clicks_through_its_hole() {
+            use bevy_gradmesh::path_ops::{BoolOp, FillRule, Path2d, boolean_paths};
+
+            let outer = Path2d::from_points(
+                &[
+                    Vec2::new(-2.0, -2.0),
+                    Vec2::new(2.0, -2.0),
+                    Vec2::new(2.0, 2.0),
+                    Vec2::new(-2.0, 2.0),
+                ],
+                true,
+            );
+            let inner = Path2d::from_points(
+                &[
+                    Vec2::new(-0.8, -0.8),
+                    Vec2::new(0.8, -0.8),
+                    Vec2::new(0.8, 0.8),
+                    Vec2::new(-0.8, 0.8),
+                ],
+                true,
+            );
+            let result = boolean_paths(&outer, &inner, BoolOp::Subtract, FillRule::NonZero, 0.05)
+                .expect("subtract square hole");
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].holes.len(), 1);
+
+            let flat = grad(result[0].to_shape(DETAIL));
+            assert!(flat.is_outline_picked());
+            let ray_at = |x: f32, y: f32| {
+                Ray3d::new(Vec3::new(x, y, 5.0), bevy::math::Dir3::NEG_Z)
+            };
+            assert!(
+                intersect(ray_at(1.4, 0.0), &Transform::IDENTITY, &flat, 0.0).is_some(),
+                "solid border wall should be picked"
+            );
+            assert!(
+                intersect(ray_at(0.0, 0.0), &Transform::IDENTITY, &flat, 0.0).is_none(),
+                "interior carved hole must let clicks pass through"
+            );
+            assert!(
+                intersect(ray_at(2.5, 0.0), &Transform::IDENTITY, &flat, 0.0).is_none(),
+                "outside bounding box should miss"
+            );
+
+            let solid = grad(result[0].to_extruded_shape(0.6, 0.08, DETAIL));
+            assert!(!solid.is_outline_picked());
+            let bounds = solid.bounds();
+            assert!((bounds.half_extents.x - 2.0).abs() < 0.05);
+            assert!((bounds.half_extents.y - 2.0).abs() < 0.05);
+            assert!((bounds.half_extents.z - 0.3).abs() < 0.05);
         }
     }
 }

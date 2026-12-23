@@ -31,5 +31,5 @@ Bevy Composable Dragging follows five principles:
 
 | bevy_composable_dragging | Bevy | Rust |
 |--------------------------|------|------|
-| 0.4.x                    | 0.20 | 1.87+|
+| 0.4.x                    | 0.20 | 1.88+|
 | 0.3.x                    | 0.20 | 1.87+|

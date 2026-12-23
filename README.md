@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/bevy_composable_dragging.svg)](https://crates.io/crates/bevy_composable_dragging)
 [![docs.rs](https://img.shields.io/docsrs/bevy_composable_dragging)](https://docs.rs/bevy_composable_dragging)
 [![Bevy](https://img.shields.io/badge/Bevy-0.20-232326)](https://bevyengine.org/)
-[![Rust](https://img.shields.io/badge/rust-1.87%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/crates/l/bevy_composable_dragging.svg)](LICENSE-MIT)
 [![Last commit](https://img.shields.io/github/last-commit/xenacool/bevy_composable_dragging)](https://github.com/xenacool/bevy_composable_dragging/commits)
 

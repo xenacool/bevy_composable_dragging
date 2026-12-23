@@ -1,9 +1,9 @@
 [package]
 name = "bevy_composable_dragging"
-version = "0.4.0"
+version = "0.4.1"
 authors = ["Jessica Collins (https://github.com/xenacool)"]
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Declarative, composable dragging for Bevy, ported from Dragology"
 repository = "https://github.com/xenacool/bevy_composable_dragging"
@@ -60,7 +60,7 @@ shared-graph = []
 
 [dependencies]
 bevy = { version = "0.20", default-features = false, features = ["bevy_color", "bevy_scene"] }
-bevy_gradmesh = { version = "0.4.0", optional = true }
+bevy_gradmesh = { version = "0.4.1", optional = true }
 
 # Examples need windowing, tonemapping LUT textures and PNG support which the library does not require.
 [dev-dependencies]
@@ -268,6 +268,24 @@ test = true
 [[example]]
 name = "surface_globe"
 path = "examples/surface_globe.rs"
+required-features = ["shapes-3d"]
+test = true
+
+[[example]]
+name = "path_boolean_studio"
+path = "examples/path_boolean_studio.rs"
+required-features = ["shapes-2d"]
+test = true
+
+[[example]]
+name = "stroke_and_offset_lab"
+path = "examples/stroke_and_offset_lab.rs"
+required-features = ["shapes-2d"]
+test = true
+
+[[example]]
+name = "cookie_cutter_3d"
+path = "examples/cookie_cutter_3d.rs"
 required-features = ["shapes-3d"]
 test = true
 
