@@ -205,6 +205,7 @@ fn blend_pair<S>(a: &View<S>, b: &View<S>, pace: Pace, discrete: Option<&View<S>
             drag: None,
             drag_space: node.drag_space.clone(),
             click_lock: node.click_lock,
+            hit_slop_px: node.hit_slop_px,
             material: node.material.clone(),
             scene: None,
         });

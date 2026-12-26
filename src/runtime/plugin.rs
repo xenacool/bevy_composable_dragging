@@ -11,14 +11,17 @@ use bevy::scene::ScenePlugin;
 use crate::core::{View, ViewFn};
 #[cfg(feature = "gradmesh")]
 use crate::geometry::RenderConfig;
+use crate::rendering::Rendering;
+use crate::runtime::config::{
+    DragPlane, DraggableActive, DraggableConfig, PointerHitSlop, TouchConfig, is_plugin_active,
+    is_plugin_inactive,
+};
 use crate::runtime::input::{
-    DragInputState, DragPlane, DraggableActive, TouchConfig, clear_frame_capture,
-    deactivate_if_inactive, drive_click_lock, finish_pointer_input, is_plugin_active,
-    is_plugin_inactive, on_click, on_drag, on_drag_end, on_drag_start, on_press,
+    DragInputState, clear_frame_capture, deactivate_if_inactive, drive_click_lock,
+    finish_pointer_input, on_click, on_drag, on_drag_end, on_drag_start, on_press,
 };
 use crate::runtime::model::{DragModel, DragModelConfig};
 use crate::runtime::render::{NodeEntities, sync_nodes};
-use crate::rendering::Rendering;
 use crate::runtime::shapes::{MaterialCache, ShapeMeshes};
 
 /// Advances the running transition of the model, if any.
@@ -48,7 +51,9 @@ pub struct DraggablePlugin<S> {
     click_lock: bool,
     escape_cancel: bool,
     active: bool,
+    drag_plane: Option<DragPlane>,
     touch_config: Option<TouchConfig>,
+    pointer_hit_slop: Option<PointerHitSlop>,
     #[cfg(feature = "gradmesh")]
     render_config: Option<RenderConfig>,
     rendering: Rendering,
@@ -68,7 +73,9 @@ impl<S> DraggablePlugin<S> {
             click_lock: false,
             escape_cancel: true,
             active: true,
+            drag_plane: None,
             touch_config: None,
+            pointer_hit_slop: None,
             #[cfg(feature = "gradmesh")]
             render_config: None,
             rendering: Rendering::default(),
@@ -124,10 +131,26 @@ impl<S> DraggablePlugin<S> {
         self
     }
 
+    /// Sets the default drag plane for state `S` via [`DragPlane`] without overwriting other
+    /// mounted plugins' planes.
+    #[must_use]
+    pub fn with_drag_plane(mut self, plane: DragPlane) -> Self {
+        self.drag_plane = Some(plane);
+        self
+    }
+
     /// Configures touch hit-slop inflation and multi-touch camera handoff via [`TouchConfig`].
     #[must_use]
     pub fn with_touch_config(mut self, config: TouchConfig) -> Self {
         self.touch_config = Some(config);
+        self
+    }
+
+    /// Configures screen-space hit-slop radii for mouse and touch pointers via
+    /// [`PointerHitSlop`].
+    #[must_use]
+    pub fn with_pointer_hit_slop(mut self, slop: PointerHitSlop) -> Self {
+        self.pointer_hit_slop = Some(slop);
         self
     }
 
@@ -190,22 +213,29 @@ impl<S: Clone + Send + Sync + 'static> Plugin for DraggablePlugin<S> {
                 max_chains: self.max_chains,
             },
         );
+        let mut config = DraggableConfig::<S>::new().with_rendering(self.rendering);
+        if let Some(plane) = self.drag_plane {
+            config = config.with_drag_plane(plane);
+        }
+        if let Some(touch) = self.touch_config {
+            config = config.with_touch_config(touch);
+        }
+        if let Some(slop) = self.pointer_hit_slop {
+            config = config.with_pointer_hit_slop(slop);
+        }
         #[cfg(feature = "gradmesh")]
-        if let Some(config) = self.render_config {
-            app.insert_resource(config);
-        } else {
-            app.init_resource::<RenderConfig>();
+        if let Some(render_cfg) = self.render_config {
+            config = config.with_render_config(render_cfg);
         }
-        if let Some(config) = self.touch_config {
-            app.insert_resource(config);
-        } else {
-            app.init_resource::<TouchConfig>();
-        }
-        app.insert_resource(model)
+        #[cfg(feature = "gradmesh")]
+        app.init_resource::<RenderConfig>();
+        app.init_resource::<TouchConfig>()
+            .init_resource::<PointerHitSlop>()
+            .init_resource::<DragPlane>()
+            .insert_resource(model)
+            .insert_resource(config)
             .insert_resource(DragInputState::<S>::new(self.escape_cancel))
             .insert_resource(DraggableActive::<S>::new(self.active))
-            .insert_resource(self.rendering)
-            .init_resource::<DragPlane>()
             .init_resource::<ShapeMeshes>()
             .init_resource::<MaterialCache>()
             .init_resource::<NodeEntities<S>>()

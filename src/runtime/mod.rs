@@ -1,5 +1,7 @@
 //! Drag state machine, undo history, ECS rendering, pointer input, and plugin wiring.
 
+#[cfg(feature = "pbr")]
+pub(crate) mod config;
 pub mod history;
 #[cfg(feature = "pbr")]
 pub(crate) mod input;

@@ -520,6 +520,287 @@ mod gradmesh_headless {
             }
         }
     }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct StateA {
+        tag: &'static str,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct StateB {
+        tag: &'static str,
+    }
+
+    fn view_a(_state: &StateA) -> View<StateA> {
+        View::new().with(
+            ViewNode::grad("box-a", Shape::cuboid(Vec3::ONE, 0.05, ShapeDetail::Low))
+                .at(Vec3::new(-1.0, 0.0, 0.0)),
+        )
+    }
+
+    fn view_b(_state: &StateB) -> View<StateB> {
+        View::new().with(
+            ViewNode::rectangle("card-b", Vec2::new(80.0, 40.0)).at_xy(Vec2::new(40.0, 20.0)),
+        )
+    }
+
+    #[test]
+    fn dual_draggable_plugins_isolate_rendering_drag_plane_touch_and_render_config() {
+        use bevy_composable_dragging::{
+            DragPlane, DraggableConfig, RenderConfig, Rendering, TouchConfig,
+        };
+
+        for flat_second in [true, false] {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins);
+
+            let plugin_a = DraggablePlugin::new(StateA { tag: "A" }, view_a)
+                .with_rendering(Rendering::Spatial)
+                .with_drag_plane(DragPlane { z: 3.5 })
+                .with_touch_config(TouchConfig::new().with_hit_slop(0.4))
+                .with_render_config(RenderConfig::default().with_alpha_steps(8.0));
+            let plugin_b = DraggablePlugin::new(StateB { tag: "B" }, view_b)
+                .with_rendering(Rendering::Flat)
+                .with_drag_plane(DragPlane { z: -2.0 })
+                .with_touch_config(TouchConfig::new().with_hit_slop_px(24.0))
+                .with_render_config(RenderConfig::default().with_alpha_steps(24.0));
+
+            if flat_second {
+                app.add_plugins((plugin_a, plugin_b));
+            } else {
+                app.add_plugins((plugin_b, plugin_a));
+            }
+            app.update();
+
+            let ent_a = app
+                .world()
+                .resource::<NodeEntities<StateA>>()
+                .get("box-a")
+                .expect("StateA node spawned");
+            let ent_b = app
+                .world()
+                .resource::<NodeEntities<StateB>>()
+                .get("card-b")
+                .expect("StateB node spawned");
+
+            let ref_a = app.world().entity(ent_a);
+            assert!(ref_a.contains::<Mesh3d>(), "StateA must render as Mesh3d");
+            assert!(!ref_a.contains::<Mesh2d>(), "StateA must not render as Mesh2d");
+
+            let ref_b = app.world().entity(ent_b);
+            assert!(ref_b.contains::<Mesh2d>(), "StateB must render as Mesh2d");
+            assert!(!ref_b.contains::<Mesh3d>(), "StateB must not render as Mesh3d");
+
+            let cfg_a = app.world().resource::<DraggableConfig<StateA>>();
+            let cfg_b = app.world().resource::<DraggableConfig<StateB>>();
+            assert_eq!(cfg_a.rendering(), Rendering::Spatial);
+            assert_eq!(cfg_b.rendering(), Rendering::Flat);
+            assert_eq!(cfg_a.drag_plane(), Some(DragPlane { z: 3.5 }));
+            assert_eq!(cfg_b.drag_plane(), Some(DragPlane { z: -2.0 }));
+            assert_eq!(
+                cfg_a.touch_config(),
+                Some(TouchConfig::new().with_hit_slop(0.4))
+            );
+            assert_eq!(
+                cfg_b.touch_config(),
+                Some(TouchConfig::new().with_hit_slop_px(24.0))
+            );
+            assert_eq!(
+                cfg_a.render_config(),
+                Some(RenderConfig::default().with_alpha_steps(8.0))
+            );
+            assert_eq!(
+                cfg_b.render_config(),
+                Some(RenderConfig::default().with_alpha_steps(24.0))
+            );
+
+            // Runtime change of StateA's rendering updates StateA only.
+            app.world_mut()
+                .resource_mut::<DraggableConfig<StateA>>()
+                .set_rendering(Rendering::Flat);
+            app.update();
+            assert!(app.world().entity(ent_a).contains::<Mesh2d>());
+            assert!(app.world().entity(ent_b).contains::<Mesh2d>());
+        }
+    }
+
+    #[test]
+    fn toggling_draggable_active_gates_only_its_own_labels_and_label_camera() {
+        use bevy::camera::visibility::RenderLayers;
+        use bevy::transform::TransformPlugin;
+        use bevy::window::PrimaryWindow;
+        use bevy_composable_dragging::label::{LabelMarker, LabelScope};
+        use bevy_composable_dragging::{DraggableActive, Rendering};
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, TransformPlugin));
+        app.world_mut().spawn((
+            PrimaryWindow,
+            Window {
+                resolution: (1280, 720).into(),
+                ..default()
+            },
+        ));
+        app.world_mut().spawn((
+            Camera3d::default(),
+            Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+        app.world_mut().spawn((
+            Camera2d,
+            RenderLayers::layer(4),
+            Camera {
+                order: 5,
+                clear_color: ClearColorConfig::None,
+                ..default()
+            },
+        ));
+
+        app.insert_resource(LabelsResource::<StateA>::new(
+            |state, _| vec![Label::new("lbl-a", state.tag, "box-a")],
+            10,
+        ));
+        app.insert_resource(
+            LabelsResource::<StateB>::new(
+                |state, _| vec![Label::new("lbl-b", state.tag, "card-b")],
+                11,
+            )
+            .with_hud_layer(4),
+        );
+        app.add_plugins((
+            DraggablePlugin::new(StateA { tag: "A1" }, view_a).with_rendering(Rendering::Spatial),
+            DraggablePlugin::new(StateB { tag: "B1" }, view_b).with_rendering(Rendering::Flat),
+            LabelPlugin::<StateA>::default(),
+            LabelPlugin::<StateB>::default(),
+        ));
+        app.update();
+        app.update();
+
+        let label_state = |app: &mut App, key: &str| -> (String, Visibility) {
+            app.world_mut()
+                .query::<(&LabelMarker, &Text2d, &Visibility)>()
+                .iter(app.world())
+                .find(|(m, _, _)| m.0 == key)
+                .map(|(_, t, v)| (t.0.clone(), *v))
+                .expect("label exists")
+        };
+        let cam_active_a = |app: &mut App| -> bool {
+            app.world_mut()
+                .query_filtered::<&Camera, (With<LabelCamera>, With<LabelScope<StateA>>)>()
+                .single(app.world())
+                .expect("StateA label camera exists")
+                .is_active
+        };
+        let cam_active_b = |app: &mut App| -> bool {
+            app.world_mut()
+                .query_filtered::<&Camera, (With<LabelCamera>, With<LabelScope<StateB>>)>()
+                .single(app.world())
+                .expect("StateB label camera exists")
+                .is_active
+        };
+
+        assert_eq!(label_state(&mut app, "lbl-a"), ("A1".into(), Visibility::Inherited));
+        assert_eq!(label_state(&mut app, "lbl-b"), ("B1".into(), Visibility::Inherited));
+        assert!(cam_active_a(&mut app));
+        assert!(cam_active_b(&mut app));
+
+        // Pause StateA: only StateA's label and LabelCamera pause; StateB stays live.
+        app.world_mut()
+            .resource_mut::<DraggableActive<StateA>>()
+            .set_active(false);
+        app.update();
+
+        assert_eq!(label_state(&mut app, "lbl-a").1, Visibility::Hidden);
+        assert!(!cam_active_a(&mut app));
+        assert_eq!(label_state(&mut app, "lbl-b"), ("B1".into(), Visibility::Inherited));
+        assert!(cam_active_b(&mut app));
+
+        // Mutate StateA while paused, advance a frame so change ticks pass, then resume.
+        app.world_mut()
+            .resource_mut::<DragModel<StateA>>()
+            .set_state(StateA { tag: "A2" });
+        app.update();
+        assert_eq!(label_state(&mut app, "lbl-a").1, Visibility::Hidden);
+
+        app.world_mut()
+            .resource_mut::<DraggableActive<StateA>>()
+            .set_active(true);
+        app.update();
+
+        assert_eq!(label_state(&mut app, "lbl-a"), ("A2".into(), Visibility::Inherited));
+        assert!(cam_active_a(&mut app));
+        assert_eq!(label_state(&mut app, "lbl-b"), ("B1".into(), Visibility::Inherited));
+        assert!(cam_active_b(&mut app));
+    }
+
+    #[test]
+    fn label_plugin_starting_inactive_stays_paused_until_enabled() {
+        use bevy::transform::TransformPlugin;
+        use bevy::window::PrimaryWindow;
+        use bevy_composable_dragging::label::{LabelMarker, LabelScope};
+        use bevy_composable_dragging::{DraggableActive, Rendering};
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, TransformPlugin));
+        app.world_mut().spawn((
+            PrimaryWindow,
+            Window {
+                resolution: (1280, 720).into(),
+                ..default()
+            },
+        ));
+        app.world_mut().spawn((
+            Camera3d::default(),
+            Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+        app.insert_resource(LabelsResource::<StateA>::new(
+            |state, _| vec![Label::new("lbl-a", state.tag, "box-a")],
+            10,
+        ));
+        app.add_plugins((
+            DraggablePlugin::new(StateA { tag: "Paused" }, view_a)
+                .with_rendering(Rendering::Spatial)
+                .with_active(false),
+            LabelPlugin::<StateA>::default(),
+        ));
+        app.update();
+        app.update();
+
+        let cam_active = app
+            .world_mut()
+            .query_filtered::<&Camera, (With<LabelCamera>, With<LabelScope<StateA>>)>()
+            .single(app.world())
+            .expect("label camera exists")
+            .is_active;
+        assert!(!cam_active, "label camera should start inactive");
+        let label_count = app
+            .world_mut()
+            .query_filtered::<Entity, With<LabelMarker>>()
+            .iter(app.world())
+            .count();
+        assert_eq!(label_count, 0, "inactive plugin should not show labels");
+
+        app.world_mut()
+            .resource_mut::<DraggableActive<StateA>>()
+            .set_active(true);
+        app.update();
+
+        let cam_active = app
+            .world_mut()
+            .query_filtered::<&Camera, (With<LabelCamera>, With<LabelScope<StateA>>)>()
+            .single(app.world())
+            .expect("label camera exists")
+            .is_active;
+        assert!(cam_active);
+        let (text, vis) = app
+            .world_mut()
+            .query::<(&LabelMarker, &Text2d, &Visibility)>()
+            .iter(app.world())
+            .next()
+            .map(|(_, t, v)| (t.0.clone(), *v))
+            .expect("label spawned on activation");
+        assert_eq!(text, "Paused");
+        assert_eq!(vis, Visibility::Inherited);
+    }
 }
 
 #[cfg(feature = "pbr")]

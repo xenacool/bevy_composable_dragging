@@ -36,7 +36,9 @@ pub use selection::{
 };
 pub use state::{custom, state};
 pub use stroke::{
-    StrokeOptions, paint_polyline, paint_polyline_with, paint_stroke, paint_stroke_with,
+    DrawRect, DrawRectOptions, DrawSegment, DrawSegmentOptions, DrawnRect, DrawnSegment,
+    StrokeOptions, draw_rect, draw_rect_with, draw_segment, draw_segment_with, paint_polyline,
+    paint_polyline_with, paint_stroke, paint_stroke_with,
 };
 pub use substate::{Lens, substate};
 pub use value::{

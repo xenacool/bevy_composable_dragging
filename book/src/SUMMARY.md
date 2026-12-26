@@ -15,7 +15,7 @@
 - [Text Labels](./labels.md)
 - [Radial Menus](./radial.md)
 - [Shared Graphs](./graph.md)
-- [3D Face Snapping](./snapping.md)
+- [2D & 3D Snapping](./snapping.md)
 - [App Content](./app-content.md)
 - [Examples Index](./examples.md)
 - [Advanced Topics](./advanced.md)

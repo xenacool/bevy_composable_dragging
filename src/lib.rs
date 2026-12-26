@@ -40,7 +40,9 @@ pub use rendering::Rendering;
 pub use runtime::history;
 pub use runtime::history::{DragHistory, DragHistoryPlugin};
 #[cfg(feature = "pbr")]
-pub use runtime::input::{DragPlane, DraggableActive, TouchConfig};
+pub use runtime::config::{
+    DragPlane, DraggableActive, DraggableConfig, PointerHitSlop, TouchConfig,
+};
 pub use runtime::model::{DragLifecycleEvent, DragLifecycleKind, DragModel};
 #[cfg(feature = "pbr")]
 pub use runtime::plugin::DraggablePlugin;
@@ -49,6 +51,7 @@ pub use runtime::render::{DragNode, NodeEntities};
 pub use space::{DragSpace, Pointer, SurfaceSpace};
 #[cfg(feature = "gradmesh")]
 pub use tools::{gizmo, handles, snapping};
+pub use tools::snapping2d;
 #[cfg(feature = "shared-graph")]
 pub use tools::graph;
 #[cfg(feature = "gradmesh")]

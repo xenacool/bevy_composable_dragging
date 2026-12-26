@@ -6,8 +6,14 @@
 
 use bevy::math::Vec3;
 
-use crate::core::{DragContext, Frame};
-use crate::core::DragSpec;
+use crate::core::{DragContext, DragSpec, Frame};
+
+mod draw;
+
+pub use draw::{
+    DrawRect, DrawRectOptions, DrawSegment, DrawSegmentOptions, DrawnRect, DrawnSegment, draw_rect,
+    draw_rect_with, draw_segment, draw_segment_with,
+};
 
 /// Configuration for [`paint_stroke_with`] and [`paint_polyline_with`].
 #[derive(Clone, Copy, Debug, PartialEq)]

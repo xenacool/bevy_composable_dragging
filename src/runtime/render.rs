@@ -9,8 +9,11 @@ use bevy::prelude::*;
 
 use crate::core::{NodeId, ViewNode};
 use crate::geometry::Geometry;
-use crate::runtime::model::DragModel;
+#[cfg(feature = "gradmesh")]
+use crate::geometry::RenderConfig;
 use crate::rendering::{NodeMaterial, Rendering};
+use crate::runtime::config::DraggableConfig;
+use crate::runtime::model::DragModel;
 use crate::runtime::shapes::Looks;
 
 /// Tracks declarative node visibility alongside temporary hiding while a dragged node is absent
@@ -181,6 +184,7 @@ fn update_existing_node<S: Clone + Send + Sync + 'static>(
     opacity: f32,
     parent: Option<NodeId>,
     mode: Rendering,
+    #[cfg(feature = "gradmesh")] render_config: RenderConfig,
     reparent: &mut Vec<(Entity, Option<NodeId>)>,
 ) {
     if *transform != node.transform {
@@ -228,6 +232,8 @@ fn update_existing_node<S: Clone + Send + Sync + 'static>(
             node,
             opacity,
             mode,
+            #[cfg(feature = "gradmesh")]
+            render_config,
         );
         marker.geometry.clone_from(&node.geometry);
         marker.color = node.color;
@@ -263,6 +269,7 @@ fn spawn_or_recycle_node<S: Clone + Send + Sync + 'static>(
     opacity: f32,
     parent: Option<NodeId>,
     mode: Rendering,
+    #[cfg(feature = "gradmesh")] render_config: RenderConfig,
     reparent: &mut Vec<(Entity, Option<NodeId>)>,
 ) {
     let scene = settled
@@ -319,7 +326,15 @@ fn spawn_or_recycle_node<S: Clone + Send + Sync + 'static>(
         pickable(node.pickable, node.visible),
     ));
     looks.apply_mesh(&mut entity_commands, &node.geometry, mode);
-    looks.sync_material(&mut entity_commands, None, node, opacity, mode);
+    looks.sync_material(
+        &mut entity_commands,
+        None,
+        node,
+        opacity,
+        mode,
+        #[cfg(feature = "gradmesh")]
+        render_config,
+    );
     let entity = entity_commands.id();
     entities.active.insert(node.id.clone(), entity);
     if parent.is_some() {
@@ -386,13 +401,21 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
     mut commands: Commands,
     all_entities: &Entities,
     model: Res<DragModel<S>>,
+    config: Option<Res<DraggableConfig<S>>>,
     mut entities: ResMut<NodeEntities<S>>,
     mut looks: Looks,
     mut nodes: Query<(&mut DragNode<S>, &mut Transform)>,
 ) {
-    if !model.is_changed() {
+    let config_changed =
+        config.as_ref().is_some_and(DetectChanges::is_changed) || looks.global_config_changed();
+    if !model.is_changed() && !config_changed {
         return;
     }
+    let default_rendering =
+        DraggableConfig::resolve_rendering(config.as_deref(), looks.global_rendering());
+    #[cfg(feature = "gradmesh")]
+    let render_config =
+        DraggableConfig::resolve_render_config(config.as_deref(), looks.global_render_config());
     let view = model.view();
     let settled: HashMap<&str, &ViewNode<S>> = model
         .settled_view()
@@ -410,7 +433,7 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
             .parent
             .clone()
             .filter(|parent| ids.contains(parent.as_ref()));
-        let mode = looks.mode_of(node.rendering);
+        let mode = looks.mode_of(node.rendering, default_rendering);
         if let Some(entity) = entities.active.get(&node.id).copied() {
             if let Ok((mut marker, mut transform)) = nodes.get_mut(entity) {
                 update_existing_node(
@@ -424,6 +447,8 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
                     opacity,
                     parent,
                     mode,
+                    #[cfg(feature = "gradmesh")]
+                    render_config,
                     &mut reparent,
                 );
             }
@@ -438,6 +463,8 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
                 opacity,
                 parent,
                 mode,
+                #[cfg(feature = "gradmesh")]
+                render_config,
                 &mut reparent,
             );
         }

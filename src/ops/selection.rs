@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use bevy::color::Color;
-use bevy::math::{Dir3, Mat3, Quat, Vec2, Vec3};
+use bevy::math::{Dir3, Quat, Vec2, Vec3};
 
 use crate::core::{DragContext, DragSpec, Frame, NodeId, View, ViewNode};
 use crate::ops::button::button_from_start;
@@ -340,7 +340,7 @@ impl<S: Clone + Send + Sync + 'static> MarqueeSelect<S> {
             let dragged_id = context.dragged().to_owned();
             let grab_offset = context.grab_offset();
             let space = context.space().clone();
-            let plane_rotation = plane_basis_rotation(&space);
+            let plane_rotation = space.plane_rotation();
 
             let canvas_layer = base_view.get(&dragged_id).map_or(0, |node| node.layer);
             let canvas_rendering = base_view
@@ -405,16 +405,6 @@ struct MarqueeCandidate {
     center: Vec2,
     bmin: Vec2,
     bmax: Vec2,
-}
-
-fn plane_basis_rotation(space: &crate::space::DragSpace) -> Quat {
-    let (axis_u, axis_v) = space.basis();
-    let axis_w = axis_u.cross(axis_v).normalize_or_zero();
-    if axis_w.length_squared() > 0.5 {
-        Quat::from_mat3(&Mat3::from_cols(axis_u, axis_v, axis_w))
-    } else {
-        Quat::IDENTITY
-    }
 }
 
 fn collect_marquee_candidates<S>(

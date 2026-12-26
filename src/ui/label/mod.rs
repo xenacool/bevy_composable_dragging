@@ -74,8 +74,12 @@ use bevy::prelude::*;
 use bevy::sprite::Anchor;
 use bevy::window::PrimaryWindow;
 
-use crate::DragModel;
 use crate::core::View;
+use crate::{DragModel, DraggableActive};
+
+mod layout;
+
+use layout::{DEFAULT_MIN_FONT_SIZE, resolve_typography};
 
 /// The default font size of a label, in pixels.
 const DEFAULT_LABEL_SIZE: f32 = 14.0;
@@ -130,6 +134,21 @@ pub struct Label {
     /// Optional viewport edge margin (in logical pixels) to clamp the projected label inside the
     /// scene camera viewport. `None` leaves off-screen labels unclamped.
     pub clamp_margin: Option<Vec2>,
+    /// Optional world-space `(width, height)` box around the label anchor that the text scales
+    /// down to fit inside after projecting into logical pixels. `None` keeps fixed `font_size`
+    /// behavior.
+    pub fit_world_box: Option<Vec2>,
+    /// Minimum logical pixel font size allowed when [`fit_world_box`](Self::fit_world_box) is set.
+    /// If neither `text` nor any entry in [`fallbacks`](Self::fallbacks) fits at or above this
+    /// size, the label is hidden. Default is `8.0`.
+    pub min_font_size: f32,
+    /// When `true` and [`fit_world_box`](Self::fit_world_box) is set, rotates the label 90 degrees
+    /// counter-clockwise whenever a tall narrow box yields a strictly larger readable font size.
+    pub allow_rotate_90: bool,
+    /// Ordered fallback strings (from richer descriptions down to short identifiers) tried after
+    /// `text` when [`fit_world_box`](Self::fit_world_box) is set. The plugin selects the earliest
+    /// string that still fits at or above [`min_font_size`](Self::min_font_size).
+    pub fallbacks: Vec<String>,
 }
 
 impl Label {
@@ -147,6 +166,10 @@ impl Label {
             layer: 0,
             space: None,
             clamp_margin: None,
+            fit_world_box: None,
+            min_font_size: DEFAULT_MIN_FONT_SIZE,
+            allow_rotate_90: false,
+            fallbacks: Vec::new(),
         }
     }
 
@@ -164,6 +187,10 @@ impl Label {
             layer: 0,
             space: None,
             clamp_margin: None,
+            fit_world_box: None,
+            min_font_size: DEFAULT_MIN_FONT_SIZE,
+            allow_rotate_90: false,
+            fallbacks: Vec::new(),
         }
     }
 
@@ -217,6 +244,57 @@ impl Label {
         self.clamp_margin = Some(margin.max(Vec2::ZERO));
         self
     }
+
+    /// Fits the label inside the projected pixel footprint of a world-space `(width, height)` box,
+    /// scaling down from [`font_size`](Self::font_size) as needed and hiding when no tier reaches
+    /// [`min_font_size`](Self::min_font_size).
+    #[must_use]
+    pub fn with_fit_world_box(mut self, world_box: Vec2) -> Self {
+        let w = if world_box.x.is_finite() {
+            world_box.x.max(0.0)
+        } else {
+            0.0
+        };
+        let h = if world_box.y.is_finite() {
+            world_box.y.max(0.0)
+        } else {
+            0.0
+        };
+        self.fit_world_box = Some(Vec2::new(w, h));
+        self
+    }
+
+    /// Sets the minimum readable logical font size (clamped to `>= 1.0`) used with
+    /// [`with_fit_world_box`](Self::with_fit_world_box).
+    #[must_use]
+    pub fn with_min_font_size(mut self, size: f32) -> Self {
+        self.min_font_size = if size.is_finite() {
+            size.max(1.0)
+        } else {
+            DEFAULT_MIN_FONT_SIZE
+        };
+        self
+    }
+
+    /// Enables or disables automatic 90-degree rotation when a tall narrow fitted box yields
+    /// strictly larger readable typography.
+    #[must_use]
+    pub fn with_allow_rotate_90(mut self, allow: bool) -> Self {
+        self.allow_rotate_90 = allow;
+        self
+    }
+
+    /// Sets ordered fallback strings tried after [`text`](Self::text) when fitting inside
+    /// [`fit_world_box`](Self::fit_world_box).
+    #[must_use]
+    pub fn with_fallbacks<I, T>(mut self, fallbacks: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        self.fallbacks = fallbacks.into_iter().map(Into::into).collect();
+        self
+    }
 }
 
 /// Marks a Text2d entity managed by the label plugin.
@@ -227,8 +305,20 @@ pub struct LabelMarker(pub String);
 #[derive(Component)]
 pub struct LabelCamera;
 
-/// The query type for existing label entities.
-type LabelQuery<'w, 's> = Query<
+/// Associates a managed [`LabelMarker`] or [`LabelCamera`] entity with a specific state type `S`
+/// so multiple [`LabelPlugin`] instances coexist cleanly and [`DraggableActive<S>`] toggles only
+/// `S`'s labels.
+#[derive(Component, Debug)]
+pub struct LabelScope<S: 'static>(PhantomData<fn() -> S>);
+
+impl<S: 'static> Default for LabelScope<S> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+/// The query type for existing label entities belonging to state `S`.
+type LabelQuery<'w, 's, S> = Query<
     'w,
     's,
     (
@@ -241,6 +331,7 @@ type LabelQuery<'w, 's> = Query<
         &'static mut TextFont,
         &'static mut RenderLayers,
     ),
+    With<LabelScope<S>>,
 >;
 
 /// The query type for the cameras that may draw the scene.
@@ -344,6 +435,10 @@ struct SceneView {
     clip_from_world: Mat4,
     /// The size of the viewport in logical pixels.
     viewport: Vec2,
+    /// Camera world-space right basis vector (perpendicular to camera forward).
+    right: Vec3,
+    /// Camera world-space up basis vector (perpendicular to camera forward).
+    up: Vec3,
 }
 
 impl SceneView {
@@ -353,6 +448,20 @@ impl SceneView {
         let ndc = self.clip_from_world.project_point3(world);
         (ndc.is_finite() && (0.0..=1.0).contains(&ndc.z))
             .then(|| ndc.truncate() * self.viewport / 2.0)
+    }
+
+    /// Projected screen-space `(width_px, height_px)` footprint of a camera-aligned `world_box`
+    /// centered at `world`.
+    fn project_box(&self, world: Vec3, world_box: Vec2) -> Option<Vec2> {
+        if !world_box.is_finite() {
+            return None;
+        }
+        let half = world_box.max(Vec2::ZERO) * 0.5;
+        let left = self.project(world - self.right * half.x)?;
+        let right = self.project(world + self.right * half.x)?;
+        let down = self.project(world - self.up * half.y)?;
+        let up = self.project(world + self.up * half.y)?;
+        Some(Vec2::new(right.distance(left), up.distance(down)))
     }
 }
 
@@ -378,7 +487,17 @@ fn find_scene_view(
     Some(SceneView {
         clip_from_world: projection.get_clip_from_view() * Mat4::from(transform.affine().inverse()),
         viewport,
+        right: transform.right().as_vec3(),
+        up: transform.up().as_vec3(),
     })
+}
+
+/// Resolved placement and typography for one visible label.
+struct PlacedLabel<'a> {
+    pixel: Vec2,
+    text: &'a str,
+    font_size: f32,
+    rotation: Quat,
 }
 
 /// The world position a label is attached to: its parent node when that exists in the view,
@@ -392,34 +511,49 @@ fn label_world_position(worlds: &HashMap<&str, Transform>, label: &Label) -> Opt
         .or(label.at)
 }
 
-/// The pixel a label is drawn at, or `None` when it cannot be seen.
-fn label_pixel(
+/// Resolves the screen pixel, text tier, font size, and rotation of `label`, or `None` when it
+/// is off-camera or fails to fit above [`Label::min_font_size`].
+fn resolve_label_placement<'a>(
     world: Option<Vec3>,
-    label: &Label,
+    label: &'a Label,
     default_space: LabelSpace,
     scene_layer: usize,
     views: &[(usize, Option<SceneView>)],
     window_size: Option<Vec2>,
-) -> Option<Vec2> {
+) -> Option<PlacedLabel<'a>> {
     let world = world?;
     let space = label.space.unwrap_or(default_space);
-    let (mut pixel, viewport) = match space {
+    let (mut pixel, viewport, projected_box) = match space {
         LabelSpace::SceneProjected => {
             let scene = lookup_view(views, scene_layer)?;
-            (scene.project(world)? + label.offset, Some(scene.viewport))
+            let pixel = scene.project(world)? + label.offset;
+            let box_px = label
+                .fit_world_box
+                .and_then(|world_box| scene.project_box(world, world_box));
+            if label.fit_world_box.is_some() && box_px.is_none() {
+                return None;
+            }
+            (pixel, Some(scene.viewport), box_px)
         }
         LabelSpace::HudLayer(hud_layer) => {
             if let Some(hud_view) = lookup_view(views, hud_layer) {
-                (
-                    hud_view.project(world)? + label.offset,
-                    Some(hud_view.viewport),
-                )
+                let pixel = hud_view.project(world)? + label.offset;
+                let box_px = label
+                    .fit_world_box
+                    .and_then(|world_box| hud_view.project_box(world, world_box));
+                if label.fit_world_box.is_some() && box_px.is_none() {
+                    return None;
+                }
+                (pixel, Some(hud_view.viewport), box_px)
             } else {
                 // Direct 2D HUD fallback when no camera renders `hud_layer`.
                 if !world.is_finite() {
                     return None;
                 }
-                (world.truncate() + label.offset, window_size)
+                let box_px = label
+                    .fit_world_box
+                    .map(|world_box| world_box.max(Vec2::ZERO));
+                (world.truncate() + label.offset, window_size, box_px)
             }
         }
     };
@@ -428,7 +562,25 @@ fn label_pixel(
         let limit = (half - margin.max(Vec2::ZERO)).max(Vec2::ZERO);
         pixel = pixel.clamp(-limit, limit);
     }
-    Some(pixel)
+    let typography = resolve_typography(
+        &label.text,
+        &label.fallbacks,
+        projected_box,
+        label.font_size,
+        label.min_font_size,
+        label.allow_rotate_90,
+    )?;
+    let rotation = if typography.rotated_90 {
+        Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)
+    } else {
+        Quat::IDENTITY
+    };
+    Some(PlacedLabel {
+        pixel,
+        text: typography.text,
+        font_size: typography.font_size,
+        rotation,
+    })
 }
 
 fn lookup_view(views: &[(usize, Option<SceneView>)], layer: usize) -> Option<&SceneView> {
@@ -487,6 +639,8 @@ struct LabelCache {
     views: Vec<(usize, Option<SceneView>)>,
     /// Last primary window size (used when direct HUD fallback clamping is active).
     window_size: Option<Vec2>,
+    /// True after a frame where `DraggableActive<S>` was paused, forcing a full refresh on resume.
+    was_inactive: bool,
 }
 
 impl LabelCache {
@@ -515,11 +669,11 @@ fn assign<T: PartialEq>(mut slot: Mut<T>, value: T) {
     }
 }
 
-fn update_existing_labels<S>(
+fn update_existing_labels<S: 'static>(
     commands: &mut Commands,
     labels_res: &LabelsResource<S>,
     cache: &LabelCache,
-    existing: &mut LabelQuery,
+    existing: &mut LabelQuery<S>,
     seen: &mut [bool],
 ) {
     let (layer, depth) = (labels_res.layer, labels_res.depth);
@@ -536,10 +690,7 @@ fn update_existing_labels<S>(
         }
         let label = &cache.wanted[position];
 
-        if text.0 != label.text {
-            text.0.clone_from(&label.text);
-        }
-        match label_pixel(
+        if let Some(placed) = resolve_label_placement(
             cache.worlds[position],
             label,
             labels_res.default_space,
@@ -547,31 +698,42 @@ fn update_existing_labels<S>(
             &cache.views,
             cache.window_size,
         ) {
-            Some(pixel) => {
-                let translation = pixel.extend(depth);
-                if transform.translation != translation {
-                    transform.translation = translation;
-                }
-                if *visibility != Visibility::Inherited {
-                    *visibility = Visibility::Inherited;
-                }
+            if text.0 != placed.text {
+                text.0.clear();
+                text.0.push_str(placed.text);
             }
-            None => {
-                if *visibility != Visibility::Hidden {
-                    *visibility = Visibility::Hidden;
-                }
+            let translation = placed.pixel.extend(depth);
+            if transform.translation != translation {
+                transform.translation = translation;
             }
+            if transform.rotation != placed.rotation {
+                transform.rotation = placed.rotation;
+            }
+            if *visibility != Visibility::Inherited {
+                *visibility = Visibility::Inherited;
+            }
+            assign(
+                font.map_unchanged(|font| &mut font.font_size),
+                FontSize::Px(placed.font_size),
+            );
+        } else {
+            if text.0 != label.text {
+                text.0.clone_from(&label.text);
+            }
+            if *visibility != Visibility::Hidden {
+                *visibility = Visibility::Hidden;
+            }
+            assign(
+                font.map_unchanged(|font| &mut font.font_size),
+                FontSize::Px(label.font_size),
+            );
         }
         assign(color.map_unchanged(|color| &mut color.0), label.color);
-        assign(
-            font.map_unchanged(|font| &mut font.font_size),
-            FontSize::Px(label.font_size),
-        );
         assign(render_layers, RenderLayers::layer(label.layer.max(layer)));
     }
 }
 
-fn spawn_missing_labels<S>(
+fn spawn_missing_labels<S: 'static>(
     commands: &mut Commands,
     labels_res: &LabelsResource<S>,
     cache: &LabelCache,
@@ -582,7 +744,7 @@ fn spawn_missing_labels<S>(
         if seen[position] || cache.index[&label.key] != position {
             continue;
         }
-        let (translation, visibility) = match label_pixel(
+        let (text_str, font_size, transform, visibility) = match resolve_label_placement(
             cache.worlds[position],
             label,
             labels_res.default_space,
@@ -590,21 +752,33 @@ fn spawn_missing_labels<S>(
             &cache.views,
             cache.window_size,
         ) {
-            Some(pixel) => (pixel.extend(depth), Visibility::Inherited),
-            None => (Vec3::ZERO, Visibility::Hidden),
+            Some(placed) => (
+                placed.text,
+                placed.font_size,
+                Transform::from_translation(placed.pixel.extend(depth))
+                    .with_rotation(placed.rotation),
+                Visibility::Inherited,
+            ),
+            None => (
+                label.text.as_str(),
+                label.font_size,
+                Transform::IDENTITY,
+                Visibility::Hidden,
+            ),
         };
         commands.spawn((
             LabelMarker(label.key.clone()),
-            Text2d::new(label.text.clone()),
+            LabelScope::<S>::default(),
+            Text2d::new(text_str.to_owned()),
             TextFont {
-                font_size: FontSize::Px(label.font_size),
+                font_size: FontSize::Px(font_size),
                 ..default()
             },
             TextColor(label.color),
             TextLayout::justify(Justify::Center),
             Anchor::CENTER,
             RenderLayers::layer(label.layer.max(layer)),
-            Transform::from_translation(translation),
+            transform,
             visibility,
             Pickable::IGNORE,
         ));
@@ -613,19 +787,46 @@ fn spawn_missing_labels<S>(
 
 /// Keeps one `Text2d` entity for every label returned by the user's function, following the
 /// parent nodes as they move, and removes labels that are gone.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy system parameters for label sync, camera gating, and active state"
+)]
 fn sync_labels_system<S: Clone + Send + Sync + 'static>(
     labels_res: Option<Res<LabelsResource<S>>>,
+    active: Option<Res<DraggableActive<S>>>,
     mut commands: Commands,
     model: Option<Res<DragModel<S>>>,
-    mut existing: LabelQuery,
+    mut existing: LabelQuery<S>,
+    mut label_cameras: Query<&mut Camera, (With<LabelCamera>, With<LabelScope<S>>)>,
     cameras: SceneCameras,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut cache: Local<LabelCache>,
 ) {
+    let is_active = active.as_deref().is_none_or(DraggableActive::is_active);
+    if !is_active {
+        for mut camera in &mut label_cameras {
+            if camera.is_active {
+                camera.is_active = false;
+            }
+        }
+        for (_, _, _, _, mut visibility, _, _, _) in &mut existing {
+            if *visibility != Visibility::Hidden {
+                *visibility = Visibility::Hidden;
+            }
+        }
+        cache.was_inactive = true;
+        return;
+    }
+    for mut camera in &mut label_cameras {
+        if !camera.is_active {
+            camera.is_active = true;
+        }
+    }
     let (Some(labels_res), Some(model)) = (labels_res, model) else {
         return;
     };
-    let rebuilt = model.is_changed() || labels_res.is_changed();
+    let resumed = std::mem::take(&mut cache.was_inactive);
+    let rebuilt = resumed || model.is_changed() || labels_res.is_changed();
     if rebuilt {
         let state = model.preview_drop_state().unwrap_or_else(|| model.state());
         cache.rebuild((labels_res.labels_fn)(state, model.view()), model.view());
@@ -697,6 +898,7 @@ impl<S: Clone + Send + Sync + 'static> Plugin for LabelPlugin<S> {
 /// Spawns the `Camera2d` that draws the labels in pixels over the scene.
 fn spawn_label_camera<S: Send + Sync + 'static>(
     labels_res: Option<Res<LabelsResource<S>>>,
+    active: Option<Res<DraggableActive<S>>>,
     mut commands: Commands,
 ) {
     let Some(labels_res) = labels_res else {
@@ -704,11 +906,13 @@ fn spawn_label_camera<S: Send + Sync + 'static>(
     };
     commands.spawn((
         LabelCamera,
+        LabelScope::<S>::default(),
         Camera2d,
         RenderLayers::layer(labels_res.layer),
         Camera {
             order: labels_res.camera_order,
             clear_color: ClearColorConfig::None,
+            is_active: active.as_deref().is_none_or(DraggableActive::is_active),
             ..default()
         },
     ));
@@ -1402,5 +1606,140 @@ mod tests {
         let (hud_pos, hud_vis) = positions["hud"];
         assert_ne!(hud_vis, Visibility::Hidden);
         assert_pixel(hud_pos, Vec2::new(200.0, -100.0));
+    }
+
+    #[test]
+    fn box_fitted_label_downscales_selects_fallbacks_rotates_90_and_hides_below_min() {
+        #[derive(Clone, Copy, PartialEq)]
+        struct BoxState {
+            world_box: Vec2,
+            allow_rotate: bool,
+        }
+
+        fn box_view(state: &BoxState) -> View<BoxState> {
+            View::new().with(ViewNode::rectangle("tile", state.world_box))
+        }
+
+        fn box_labels(state: &BoxState, _: &View<BoxState>) -> Vec<Label> {
+            vec![
+                Label::new("lbl", "Conference Room", "tile")
+                    .with_font_size(24.0)
+                    .with_min_font_size(8.0)
+                    .with_fit_world_box(state.world_box)
+                    .with_allow_rotate_90(state.allow_rotate)
+                    .with_fallbacks(["Conf Rm", "CR"]),
+            ]
+        }
+
+        // flat_camera fits 8 vertical world units in 720px -> 90 px per world unit.
+        let mut app = App::new();
+        app.add_plugins((
+            WindowPlugin {
+                primary_window: Some(Window {
+                    resolution: (1280, 720).into(),
+                    ..default()
+                }),
+                ..default()
+            },
+            TransformPlugin,
+        ));
+        app.add_systems(Startup, |mut commands: Commands| flat_camera(&mut commands));
+        app.insert_resource(DragModel::new(
+            BoxState {
+                world_box: Vec2::new(3.0, 0.8), // 270 x 72 px -> full text fits comfortably.
+                allow_rotate: false,
+            },
+            box_view,
+        ))
+        .insert_resource(LabelsResource::<BoxState>::new(box_labels, 3))
+        .add_plugins(LabelPlugin::<BoxState>::default());
+        app.update();
+        app.update();
+
+        let inspect = |app: &mut App| -> (String, f32, Quat, Visibility) {
+            let mut q = app
+                .world_mut()
+                .query::<(&LabelMarker, &Text2d, &TextFont, &Transform, &Visibility)>();
+            let (_, text, font, tf, vis) = q.single(app.world()).expect("single label");
+            let FontSize::Px(px) = font.font_size else {
+                panic!("expected Px font size");
+            };
+            (text.0.clone(), px, tf.rotation, *vis)
+        };
+
+        // 1) Wide box (270 x 72 px): full text fits, downscaled slightly if needed or at max 24px.
+        let (text, fs, rot, vis) = inspect(&mut app);
+        assert_eq!(text, "Conference Room");
+        assert!((18.0..=24.0).contains(&fs), "fs={fs}");
+        assert!(rot.angle_between(Quat::IDENTITY) < 1e-4);
+        assert_eq!(vis, Visibility::Inherited);
+
+        // 2) Downscale full text inside a narrower box (120 x 40 px -> 1.33 x 0.44 world units).
+        app.world_mut()
+            .resource_mut::<DragModel<BoxState>>()
+            .set_state(BoxState {
+                world_box: Vec2::new(1.33, 0.44),
+                allow_rotate: false,
+            });
+        app.update();
+        let (text, fs, rot, vis) = inspect(&mut app);
+        assert_eq!(text, "Conference Room");
+        assert!((8.0..16.0).contains(&fs), "expected downscaled font, got {fs}");
+        assert!(rot.angle_between(Quat::IDENTITY) < 1e-4);
+        assert_eq!(vis, Visibility::Inherited);
+
+        // 3) Medium-narrow box (60 x 30 px -> 0.67 x 0.33 world): falls back to "Conf Rm".
+        app.world_mut()
+            .resource_mut::<DragModel<BoxState>>()
+            .set_state(BoxState {
+                world_box: Vec2::new(0.67, 0.33),
+                allow_rotate: false,
+            });
+        app.update();
+        let (text, fs, _, vis) = inspect(&mut app);
+        assert_eq!(text, "Conf Rm");
+        assert!(fs >= 8.0, "fs={fs}");
+        assert_eq!(vis, Visibility::Inherited);
+
+        // 4) Narrow tall vertical box (24 x 160 px -> 0.27 x 1.78 world) with allow_rotate_90:
+        // rotates 90 degrees CCW so "Conference Room" fits vertically at > 8px!
+        app.world_mut()
+            .resource_mut::<DragModel<BoxState>>()
+            .set_state(BoxState {
+                world_box: Vec2::new(0.27, 1.78),
+                allow_rotate: true,
+            });
+        app.update();
+        let (text, fs, rot, vis) = inspect(&mut app);
+        assert_eq!(text, "Conference Room");
+        assert!(fs >= 12.0, "expected readable vertical font, got {fs}");
+        assert!(
+            rot.abs_diff_eq(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), 1e-5),
+            "expected +90 deg Z rotation, got {rot:?}"
+        );
+        assert_eq!(vis, Visibility::Inherited);
+
+        // 5) Tiny box (8 x 8 px -> 0.09 x 0.09 world): even "CR" cannot reach min_font_size 8px -> hidden.
+        app.world_mut()
+            .resource_mut::<DragModel<BoxState>>()
+            .set_state(BoxState {
+                world_box: Vec2::new(0.09, 0.09),
+                allow_rotate: true,
+            });
+        app.update();
+        assert_eq!(inspect(&mut app).3, Visibility::Hidden);
+
+        // 6) Reshaping wide again restores visibility and resets rotation to identity.
+        app.world_mut()
+            .resource_mut::<DragModel<BoxState>>()
+            .set_state(BoxState {
+                world_box: Vec2::new(2.5, 0.6),
+                allow_rotate: true,
+            });
+        app.update();
+        let (text, _, rot, vis) = inspect(&mut app);
+        assert_eq!(text, "Conference Room");
+        assert!(rot.angle_between(Quat::IDENTITY) < 1e-4);
+        assert_eq!(vis, Visibility::Inherited);
     }
 }

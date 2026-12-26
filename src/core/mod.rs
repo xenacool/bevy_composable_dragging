@@ -6,7 +6,6 @@
 //! yielding [`Frame`]s that hold the preview [`View`] and optional [`Chaining`]. Keeping them in
 //! one cohesive module eliminates cross-module recursion while exposing a flat crate-root API.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -27,38 +26,17 @@ use crate::rendering::CustomMaterial;
 use crate::rendering::{NodeMaterial, Rendering};
 use crate::space::{DragSpace, Pointer};
 
+mod options;
 #[cfg(test)]
 mod tests;
 
-/// What a node does when it exists in only one of the two views that are blended.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Presence {
-    /// Fades in or out by scaling its opacity, and is dropped once it is invisible. This is what
-    /// Dragology does with elements that exist in one state only.
-    #[default]
-    Fade,
-    /// Switches at the midpoint of the blend.
-    Pop,
-    /// Grows from (or shrinks into) the node with the given id: scale zero and opacity zero at
-    /// that node's transform, as `dragologyEmergeFrom` does.
-    Emerge {
-        /// The node the node emerges from.
-        from: NodeId,
-    },
-}
-
-/// The render layer for gizmo handles. They sit on this layer so they are always picked first,
-/// even when scene geometry covers them. A camera that shows the scene should also show this
-/// layer, which the plugin does by default.
-pub const GIZMO_LAYER: usize = 31;
+pub use options::{
+    FloatingOptions, GIZMO_LAYER, Hit, NodeId, OverlayOptions, Presence, SnapOptions,
+};
 
 /// The radius of the sphere that stands in for a group, which is never seen.
 #[cfg(feature = "gradmesh")]
 const GROUP_RADIUS: f32 = 1e-3;
-
-/// The stable, globally unique identifier that matches a node across different views.
-pub type NodeId = Cow<'static, str>;
 
 /// What puts the scene of a node on its entity, built from the scene function of
 /// [`ViewNode::with_scene`].
@@ -123,6 +101,10 @@ pub struct ViewNode<S> {
     /// Whether clicking without holding locks a drag on this node until the next click. `None`
     /// inherits the default of the model or plugin.
     pub click_lock: Option<bool>,
+    /// Optional per-node screen-space hit-slop radius (in logical viewport pixels) used when exact
+    /// mesh picking misses. `None` inherits the pointer's configured [`PointerHitSlop`] /
+    /// [`TouchConfig`]; `Some(0.0)` opts this node out of slop picking.
+    pub hit_slop_px: Option<f32>,
     /// How the renderer manages material components on this node's entity.
     pub(crate) material: NodeMaterial,
     /// The scene of the app that goes on the entity of the node when the node first appears (see
@@ -158,6 +140,7 @@ impl<S> ViewNode<S> {
             drag: None,
             drag_space: None,
             click_lock: None,
+            hit_slop_px: None,
             material: NodeMaterial::Managed,
             scene: None,
         }
@@ -591,6 +574,22 @@ impl<S> ViewNode<S> {
         self
     }
 
+    /// Overrides the screen-space hit-slop radius (in logical viewport pixels) used when exact
+    /// mesh picking misses this node.
+    ///
+    /// Set a positive value on thin handles, divider lines, or wireframe edges so mouse and touch
+    /// pointers can grab them without inflating neighboring dense geometry. Set `0.0` to opt this
+    /// node out of plugin-wide hit-slop.
+    #[must_use]
+    pub fn with_hit_slop_px(mut self, logical_px: f32) -> Self {
+        self.hit_slop_px = Some(if logical_px.is_finite() {
+            logical_px.max(0.0)
+        } else {
+            0.0
+        });
+        self
+    }
+
     /// The same node for another state type. A drag spec of one state type cannot drive another,
     /// so the new node is not draggable.
     fn rebind<U>(&self) -> ViewNode<U> {
@@ -613,6 +612,7 @@ impl<S> ViewNode<S> {
             drag: None,
             drag_space: self.drag_space.clone(),
             click_lock: self.click_lock,
+            hit_slop_px: self.hit_slop_px,
             material: self.material.clone(),
             scene: None,
         }
@@ -764,7 +764,7 @@ impl<S> View<S> {
     /// does not show that layer, so they remain clickable when scene geometry covers them.
     #[must_use]
     pub fn hit_test_in(&self, ray: Ray3d, visible: impl Fn(usize) -> bool) -> Option<Hit> {
-        self.hit_test_in_with_slop(ray, visible, |_| 0.0, |_| true)
+        self.hit_test_in_with_slop(ray, visible, |_, _| 0.0, |_| true, None)
     }
 
     /// Like [`hit_test_in`](Self::hit_test_in), inflating each pickable node's bounds by `slop`
@@ -784,18 +784,19 @@ impl<S> View<S> {
         } else {
             0.0
         };
-        self.hit_test_in_with_slop(ray, visible, |_| slop, |_| true)
+        self.hit_test_in_with_slop(ray, visible, |_, _| slop, |_| true, None)
     }
 
-    /// Internal ray hit test supporting depth-dependent world slop (used for screen-pixel touch
-    /// hit-slop) and an optional node eligibility filter.
+    /// Internal ray hit test supporting per-node depth-dependent world slop (used for screen-pixel
+    /// mouse and touch hit-slop), an eligibility filter, and an optional occlusion depth limit.
     #[must_use]
     pub(crate) fn hit_test_in_with_slop(
         &self,
         ray: Ray3d,
         visible: impl Fn(usize) -> bool,
-        slop_at: impl Fn(Vec3) -> f32,
+        slop_at: impl Fn(&ViewNode<S>, Vec3) -> f32,
         include: impl Fn(&ViewNode<S>) -> bool,
+        max_slop_distance: Option<f32>,
     ) -> Option<Hit> {
         let worlds = self.world_transforms();
         let visibilities = self.effective_visibilities();
@@ -810,7 +811,7 @@ impl<S> View<S> {
             let Some(world) = worlds.get(node.id.as_ref()) else {
                 continue;
             };
-            let slop = slop_at(world.translation);
+            let slop = slop_at(node, world.translation);
             let slop = if slop.is_finite() {
                 slop.max(0.0)
             } else {
@@ -822,6 +823,11 @@ impl<S> View<S> {
                 let Some(d) = intersect(ray, world, &node.geometry, slop) else {
                     continue;
                 };
+                if node.layer != GIZMO_LAYER
+                    && max_slop_distance.is_some_and(|limit| d >= limit - 1e-4)
+                {
+                    continue;
+                }
                 (d, false)
             } else {
                 continue;
@@ -1028,17 +1034,6 @@ impl<S> View<S> {
         worlds.insert(id, world);
         world
     }
-}
-
-/// The node that a ray hit first, see [`View::hit_test`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct Hit {
-    /// The node that was hit.
-    pub id: NodeId,
-    /// The distance from the origin of the ray to the hit.
-    pub distance: f32,
-    /// The world position of the hit.
-    pub point: Vec3,
 }
 
 owned_fn! {
@@ -1514,76 +1509,6 @@ impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
 }
 
 // --- floating ---
-/// How far a floating node is lifted by default, along the normal of the drag space, so it is
-/// drawn above the others.
-const DEFAULT_FLOATING_LIFT: f32 = 0.5;
-
-owned_fn! {
-    /// Maps the distance between the pointer and the node's drop position to the distance the
-    /// floating node keeps from that position.
-    Tether<>, TetherCall, (distance: f32) -> f32
-}
-
-/// Options of [`with_floating_options`](DragSpec::with_floating_options). The defaults match
-/// [`with_floating`](DragSpec::with_floating).
-#[derive(Clone)]
-#[non_exhaustive]
-pub struct FloatingOptions {
-    /// How far the floating node is lifted along the normal of the drag space, so it is drawn
-    /// above its neighbors. Zero keeps it in the plane of the drag.
-    pub lift: f32,
-    /// When set, a copy of the dragged node stays where dropping would put it, drawn with its
-    /// alpha multiplied by this opacity. The copy has the id `ghost-<id>` and is not draggable.
-    /// Nodes drawn with a gradient style are not faded, only nodes drawn from their color.
-    pub ghost: Option<f32>,
-    tether: Option<Tether>,
-}
-
-impl Default for FloatingOptions {
-    fn default() -> Self {
-        Self {
-            lift: DEFAULT_FLOATING_LIFT,
-            ghost: None,
-            tether: None,
-        }
-    }
-}
-
-impl FloatingOptions {
-    /// The defaults: a lift of half a unit, no ghost and no tether.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Sets [`lift`](Self::lift).
-    #[must_use]
-    pub fn with_lift(mut self, lift: f32) -> Self {
-        self.lift = lift;
-        self
-    }
-
-    /// Leaves a ghost of the dragged node at its drop position, with the given opacity.
-    #[must_use]
-    pub fn with_ghost(mut self, opacity: f32) -> Self {
-        self.ghost = Some(opacity);
-        self
-    }
-
-    /// Limits how far the floating node strays from where dropping would put it: `tether` maps
-    /// the distance between the pointer and that position to the distance the node keeps, for
-    /// example `|distance| distance.min(40.0)` for a leash or `|distance| distance * 0.5` for a
-    /// rubber band.
-    #[must_use]
-    pub fn with_tether(
-        mut self,
-        tether: impl Fn(f32) -> f32 + Clone + Send + Sync + 'static,
-    ) -> Self {
-        self.tether = Some(Tether::new(tether));
-        self
-    }
-}
-
 impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
     /// Makes the dragged node float freely under the pointer while the rest of the preview
     /// shows what dropping would do. The dragged node is lifted by half a unit so it is drawn
@@ -1726,43 +1651,8 @@ impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
 }
 
 // --- overlay ---
-/// How far overlay nodes are lifted by default so they are drawn above everything, including a
-/// floating node (see [`with_floating`](DragSpec::with_floating)).
-const DEFAULT_OVERLAY_LIFT: f32 = 1.0;
-
 /// The prefix that keeps the ids of overlay nodes apart from the ids of the preview.
 const OVERLAY_PREFIX: &str = "overlay-";
-
-/// Options of [`with_overlay_options`](DragSpec::with_overlay_options). The defaults match
-/// [`with_overlay`](DragSpec::with_overlay).
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
-pub struct OverlayOptions {
-    /// How far overlay nodes are lifted along the Z axis of their parent, so they are drawn above
-    /// the preview, including a floating node. Zero leaves them where the overlay put them.
-    pub lift: f32,
-}
-
-impl Default for OverlayOptions {
-    fn default() -> Self {
-        Self { lift: DEFAULT_OVERLAY_LIFT }
-    }
-}
-
-impl OverlayOptions {
-    /// The defaults: a lift of one unit.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Sets [`lift`](Self::lift).
-    #[must_use]
-    pub fn with_lift(mut self, lift: f32) -> Self {
-        self.lift = lift;
-        self
-    }
-}
 
 impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
     /// Draws extra nodes on top of the preview while this spec is active, for example marks at
@@ -1823,41 +1713,6 @@ fn prefixed(id: &str) -> NodeId {
 }
 
 // --- snap ---
-/// Options of [`with_snap_radius_options`](DragSpec::with_snap_radius_options). The defaults
-/// match [`with_snap_radius`](DragSpec::with_snap_radius).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[non_exhaustive]
-pub struct SnapOptions {
-    /// When set, snapping and unsnapping count as a switch of branch that blends the preview over
-    /// this many seconds, instead of jumping.
-    pub transition: Option<f32>,
-    /// When set, a drag that is snapped to a state other than the one it started from continues
-    /// as a new drag from that state (see [`with_chaining`](DragSpec::with_chaining)).
-    pub chain: bool,
-}
-
-impl SnapOptions {
-    /// The defaults: no blending and no chaining.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Sets [`transition`](Self::transition).
-    #[must_use]
-    pub fn with_transition(mut self, seconds: f32) -> Self {
-        self.transition = Some(seconds);
-        self
-    }
-
-    /// Turns on [`chain`](Self::chain).
-    #[must_use]
-    pub fn with_chain(mut self) -> Self {
-        self.chain = true;
-        self
-    }
-}
-
 owned_fn! {
     /// Decides whether a drop state differs from the start state, for chaining.
     Differs<S>, DiffersCall, (drop_state: &S, start: &S) -> bool

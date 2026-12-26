@@ -460,6 +460,30 @@ let smooth = paint_stroke_with(
 
 Speculative preview frames show the full accumulated stroke while leaving `DragModel::state()` untouched until release; dropping commits once (recording one entry in `DragHistory`), and pressing `Escape` rolls back the entire stroke cleanly. Use `paint_polyline` when your stroke function computes globally from `(&start_state, &[Vec3])`.
 
+## `draw_rect` & `draw_segment`: Canvas Rubber-Band Creation
+
+Attach `draw_rect` or `draw_segment` to a background canvas node to drag out new rectangles (crop boxes, region annotations, obstacles) or oriented line segments with a minimum drag threshold, live rubber-band preview geometry, atomic drop commit, and clean `Escape` cancellation:
+
+```rust
+use bevy_composable_dragging::ops::{
+    DrawRectOptions, DrawSegmentOptions, draw_rect_with, draw_segment_with,
+};
+
+let rect_spec = draw_rect_with(
+    DrawRectOptions::new().with_min_drag(0.25),
+    |state: &Canvas, drawn| state.with_obstacle(drawn.rect()),
+)
+.into();
+
+let seg_spec = draw_segment_with(
+    DrawSegmentOptions::new().with_min_drag(0.25).with_thickness(0.1),
+    |state: &Canvas, seg| state.with_wall(seg.start, seg.end),
+)
+.into();
+```
+
+By default, both operators draw a live rubber-band overlay on top of the drag-start view while exposing the candidate drop state via `model.preview_drop_state()`. Call `.with_live_state_preview(true)` to render `view_fn(&next_state)` live during drag, or `.with_overlay(...)` to attach custom preview nodes. Drags shorter than `min_drag` are rejected without calling `apply`.
+
 ## `wire_port` & `would_create_cycle`: Typed-Port DAG Wiring
 
 Build node-graph port wiring with type filtering, acyclicity checks, magnetic snapping, live valid-target overlays, and click-lock tap-to-wire:

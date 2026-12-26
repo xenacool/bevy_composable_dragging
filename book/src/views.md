@@ -162,7 +162,8 @@ fn highlight_nodes(
 }
 ```
 
-For inspection, camera framing, and touch ergonomics, `View` and `ViewNode` also provide:
+For inspection, camera framing, and picking ergonomics, `View` and `ViewNode` also provide:
+- `ViewNode::with_hit_slop_px(logical_px)`: overrides the screen-space pick margin on a thin handle or divider line for both mouse and touch pointers (set `0.0` to opt a node out of plugin-wide `PointerHitSlop`).
 - `ViewNode::is_draggable(&self)` and `ViewNode::without_drag(self)`: inspect or strip a node's attached drag spec.
 - `View::effective_opacities(&self)`: ancestor-multiplied opacity per node id, useful for keeping custom `with_scene` content (like `Text2d`) in sync during crossfades.
 - `View::world_bounds(&self) -> Option<(Vec3, Vec3)>`: axis-aligned bounding box over all visible finite nodes (accounting for parent hierarchies, rotations, scales, and `Geometry::bounds()`).

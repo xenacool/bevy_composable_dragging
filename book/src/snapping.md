@@ -1,4 +1,26 @@
-# 3D Face Snapping (`snapping`)
+# 2D & 3D Snapping (`snapping2d` and `snapping`)
+
+## 2D Magnetic & Clearance Snapping (`snapping2d`)
+
+The `snapping2d` module requires no optional Cargo features and computes magnetic edge/center alignment, container clamping, obstacle clearance resolution, and alignment guide lines for 2D axis-aligned rectangles. Compose `snap_rect_2d` directly inside `ops::across_plane` or `ops::custom`:
+
+```rust
+use bevy::math::{Rect, Vec2};
+use bevy_composable_dragging::snapping2d::{Snap2dConfig, snap_rect_2d};
+
+let cfg = Snap2dConfig::new()
+    .with_clearance(8.0)
+    .with_snap_threshold(12.0)
+    .with_container(Rect::from_center_size(Vec2::ZERO, Vec2::new(600.0, 400.0)))
+    .with_container_margin(Vec2::splat(16.0));
+
+let snapped = snap_rect_2d(desired_center, card_size, &neighbor_rects, &cfg);
+// Use `snapped.center` (or `snapped.rect`) for state, and draw `snapped.guides` as alignment lines.
+```
+
+When a feasible placement exists inside the inset container with at least `clearance` separation from every obstacle (`rect_clearance(result.rect, obstacle) >= clearance`), `snap_rect_2d` sets `feasible = true` and returns the nearest valid position by searching the exact orthogonal clearance boundary grid.
+
+## 3D Face Snapping (`snapping`)
 
 The `snapping` module (available with the `gradmesh` / `shapes-3d` feature) computes flush face-to-face snap placements between convex 3D polyhedra in pure geometry, without a physics solver.
 

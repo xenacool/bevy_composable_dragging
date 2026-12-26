@@ -48,6 +48,25 @@ let clamped = Label::new("callout", "Target", "node-0").clamped(Vec2::splat(24.0
 
 When an active camera renders `hud_layer` (like `HudOverlayCamera`), HUD labels project through that camera so they stay aligned across every window resize while still rendering at crisp 1:1 logical pixel font sizes. When no camera renders `hud_layer`, HUD labels position directly from the node's 2D `(x, y)` coordinates.
 
+## Box-Fitted, Auto-Rotated, and Fallback-Tier Typography
+
+Dense 2D layouts, floorplans, and zoomed-out node graphs can fit labels inside a world-space box instead of overflowing small tiles:
+
+```rust
+Label::new("room-0", "Conference Room", "tile-0")
+    .with_font_size(20.0)
+    .with_min_font_size(8.0)
+    .with_fit_world_box(Vec2::new(width, height))
+    .with_allow_rotate_90(true)
+    .with_fallbacks(["Conf Rm", "CR"])
+```
+
+`LabelPlugin` projects `fit_world_box` through the active camera at the node's depth and picks the first string in `[text, fallbacks...]` that fits at or above `min_font_size`. When `allow_rotate_90` is enabled and a tall narrow box yields strictly larger text, the label rotates 90 degrees counter-clockwise; if no candidate fits, the label hides cleanly. Labels without `fit_world_box` render horizontally at their fixed `font_size`.
+
+## Pausing and Multi-Plugin Isolation
+
+Each `LabelPlugin<S>` tags its spawned `Text2d` entities and `LabelCamera` with `LabelScope<S>`, so multiple label plugins coexist in one `App` without clobbering each other. Setting `DraggableActive<S>::set_active(false)` hides `S`'s labels and pauses `S`'s `LabelCamera`; re-enabling refreshes them immediately from the latest model state.
+
 ## How it works
 
 Whenever the state or the scene camera changes, the plugin projects each label's parent node through the scene camera to a screen pixel and moves the text there. A frame in which neither changed does no work, so a scene can hold tens of thousands of labels. For the same reason the labels function runs only when the state changes, and must depend on its two arguments alone. The label camera uses one world unit per logical pixel with the origin at the center of the window, so text has the exact pixel size requested regardless of window size or camera scaling mode.
@@ -67,6 +86,10 @@ Each `Label` has:
 - `layer`: render layer, defaulting to 0.
 - `space`: optional `LabelSpace` override (`SceneProjected` or `HudLayer(usize)`).
 - `clamp_margin`: optional viewport edge margin in logical pixels (`.clamped(margin)`).
+- `fit_world_box`: optional world-space `(width, height)` box to scale text into (`.with_fit_world_box(size)`).
+- `min_font_size`: minimum logical font size before a fitted label hides, defaulting to `8.0` (`.with_min_font_size(px)`).
+- `allow_rotate_90`: rotates fitted labels 90 degrees on tall narrow boxes when that improves readability (`.with_allow_rotate_90(true)`).
+- `fallbacks`: ordered shorter strings tried after `text` when fitting inside `fit_world_box` (`.with_fallbacks([...])`).
 
 ```rust
 Label::new("label-1", "Start", "node-1")

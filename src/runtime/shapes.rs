@@ -344,7 +344,7 @@ pub(crate) struct Looks<'w> {
     #[cfg(feature = "gradmesh")]
     pool: ResMut<'w, GradMeshMaterialPool>,
     #[cfg(feature = "gradmesh")]
-    rendering: Res<'w, Rendering>,
+    rendering: Option<Res<'w, Rendering>>,
     #[cfg(feature = "gradmesh")]
     flat_2d: Option<ResMut<'w, Assets<ColorMaterial>>>,
     #[cfg(feature = "gradmesh")]
@@ -352,20 +352,56 @@ pub(crate) struct Looks<'w> {
     #[cfg(feature = "gradmesh")]
     sdf_2d: Option<ResMut<'w, Assets<SdfMaterial2d>>>,
     #[cfg(feature = "gradmesh")]
-    render_config: Res<'w, RenderConfig>,
+    render_config: Option<Res<'w, RenderConfig>>,
 }
 
 impl Looks<'_> {
-    /// The rendering mode of a node: its own, or the default of the plugin.
+    /// Global [`Rendering`] fallback used when no per-state [`DraggableConfig`] is present.
     #[cfg(feature = "gradmesh")]
-    pub(crate) fn mode_of(&self, own: Option<Rendering>) -> Rendering {
-        own.unwrap_or(*self.rendering)
+    pub(crate) fn global_rendering(&self) -> Option<&Rendering> {
+        self.rendering.as_deref()
+    }
+
+    /// Global [`Rendering`] fallback (always `None` without `gradmesh`).
+    #[cfg(not(feature = "gradmesh"))]
+    #[allow(clippy::unused_self)]
+    pub(crate) fn global_rendering(&self) -> Option<&Rendering> {
+        None
+    }
+
+    /// Global [`RenderConfig`] fallback used when a per-state override is unset.
+    #[cfg(feature = "gradmesh")]
+    pub(crate) fn global_render_config(&self) -> Option<&RenderConfig> {
+        self.render_config.as_deref()
+    }
+
+    /// Whether a legacy global rendering or render-config resource changed this frame.
+    pub(crate) fn global_config_changed(&self) -> bool {
+        #[cfg(feature = "gradmesh")]
+        {
+            self.rendering.as_ref().is_some_and(DetectChanges::is_changed)
+                || self
+                    .render_config
+                    .as_ref()
+                    .is_some_and(DetectChanges::is_changed)
+        }
+        #[cfg(not(feature = "gradmesh"))]
+        {
+            false
+        }
+    }
+
+    /// The rendering mode of a node: its own, or `default_mode`.
+    #[cfg(feature = "gradmesh")]
+    #[allow(clippy::unused_self)]
+    pub(crate) fn mode_of(&self, own: Option<Rendering>, default_mode: Rendering) -> Rendering {
+        own.unwrap_or(default_mode)
     }
 
     /// The rendering mode of a node, which is always spatial without the `gradmesh` feature.
     #[cfg(not(feature = "gradmesh"))]
     #[allow(clippy::unused_self)]
-    pub(crate) fn mode_of(&self, own: Option<Rendering>) -> Rendering {
+    pub(crate) fn mode_of(&self, own: Option<Rendering>, _default_mode: Rendering) -> Rendering {
         own.unwrap_or_default()
     }
 
@@ -430,6 +466,7 @@ impl Looks<'_> {
         node: &ViewNode<S>,
         opacity: f32,
         mode: Rendering,
+        #[cfg(feature = "gradmesh")] render_config: RenderConfig,
     ) {
         if let Some(prev) = prev {
             if matches!(prev, NodeMaterial::Managed)
@@ -451,7 +488,14 @@ impl Looks<'_> {
         }
         match &node.material {
             NodeMaterial::Managed => {
-                self.apply_material(entity, node, opacity, mode);
+                self.apply_material(
+                    entity,
+                    node,
+                    opacity,
+                    mode,
+                    #[cfg(feature = "gradmesh")]
+                    render_config,
+                );
             }
             NodeMaterial::None | NodeMaterial::External => {
                 set_shadow_casting(entity, node.casts_shadow);
@@ -477,13 +521,14 @@ impl Looks<'_> {
         node: &ViewNode<S>,
         opacity: f32,
         mode: Rendering,
+        #[cfg(feature = "gradmesh")] render_config: RenderConfig,
     ) {
         #[cfg(feature = "gradmesh")]
         if is_flat(mode) {
             entity
                 .remove::<MeshMaterial3d<StandardMaterial>>()
                 .remove::<MeshMaterial3d<GradMeshMaterial>>();
-            self.apply_flat_material(entity, node, opacity);
+            self.apply_flat_material(entity, node, opacity, render_config);
             return;
         }
         #[cfg(feature = "gradmesh")]
@@ -495,14 +540,14 @@ impl Looks<'_> {
         let _ = mode;
         #[cfg(feature = "gradmesh")]
         if node.geometry.is_gradient() {
-            let config = &*self.render_config;
             let mut style = node
                 .style
                 .clone()
-                .unwrap_or_else(|| gradient_style(node.color, config.gradient_shade));
+                .unwrap_or_else(|| gradient_style(node.color, render_config.gradient_shade));
             if opacity < 1.0 {
-                style =
-                    style.with_alpha((opacity * config.alpha_steps).round() / config.alpha_steps);
+                style = style.with_alpha(
+                    (opacity * render_config.alpha_steps).round() / render_config.alpha_steps,
+                );
             }
             set_shadow_casting(entity, node.casts_shadow && style.casts_shadows());
             let material = self.pool.get_or_add(&style, &mut self.gradient);
@@ -528,6 +573,7 @@ impl Looks<'_> {
         entity: &mut EntityCommands,
         node: &ViewNode<S>,
         opacity: f32,
+        render_config: RenderConfig,
     ) {
         if let Geometry::Sdf(base) = &node.geometry {
             let Some(sdf) = self.sdf_2d.as_mut() else {
@@ -552,14 +598,14 @@ impl Looks<'_> {
             return;
         };
         if node.geometry.is_gradient() {
-            let config = &*self.render_config;
             let mut style = node
                 .style
                 .clone()
-                .unwrap_or_else(|| gradient_style(node.color, config.gradient_shade));
+                .unwrap_or_else(|| gradient_style(node.color, render_config.gradient_shade));
             if opacity < 1.0 {
-                style =
-                    style.with_alpha((opacity * config.alpha_steps).round() / config.alpha_steps);
+                style = style.with_alpha(
+                    (opacity * render_config.alpha_steps).round() / render_config.alpha_steps,
+                );
             }
             let handle = self.materials.gradient_2d(&style, gradient);
             entity

@@ -1,6 +1,6 @@
 [package]
 name = "bevy_composable_dragging"
-version = "0.4.1"
+version = "0.4.2"
 authors = ["Jessica Collins (https://github.com/xenacool)"]
 edition = "2024"
 rust-version = "1.88"

@@ -8,3 +8,4 @@ pub mod graph;
 pub mod handles;
 #[cfg(feature = "gradmesh")]
 pub mod snapping;
+pub mod snapping2d;

@@ -12,130 +12,12 @@ use bevy::picking::pointer::{PointerAction, PointerButton, PointerId, PointerInp
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
+use crate::runtime::config::{
+    DraggableActive, PointerHitSlop, ResolvedInputConfig, TouchConfig, is_plugin_active,
+};
 use crate::runtime::model::DragModel;
 use crate::runtime::render::DragNode;
 use crate::space::DragSpace;
-
-/// Controls whether a [`DraggablePlugin<S>`](crate::DraggablePlugin)'s picking observers and
-/// update systems are active.
-///
-/// Insert or mutate this resource (`active.set_active(false)`) to pause one draggable interface
-/// while another mode or screen is active without depending on `bevy_state`. Deactivating mid-drag
-/// cleanly cancels any pending press or active drag session.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DraggableActive<S: 'static> {
-    active: bool,
-    marker: PhantomData<fn() -> S>,
-}
-
-impl<S: 'static> Default for DraggableActive<S> {
-    fn default() -> Self {
-        Self::new(true)
-    }
-}
-
-impl<S: 'static> DraggableActive<S> {
-    /// Creates an activation resource with the given initial state.
-    #[must_use]
-    pub fn new(active: bool) -> Self {
-        Self {
-            active,
-            marker: PhantomData,
-        }
-    }
-
-    /// Whether [`DraggablePlugin<S>`](crate::DraggablePlugin) is currently active.
-    #[must_use]
-    pub fn is_active(&self) -> bool {
-        self.active
-    }
-
-    /// Enables or pauses [`DraggablePlugin<S>`](crate::DraggablePlugin).
-    pub fn set_active(&mut self, active: bool) {
-        self.active = active;
-    }
-}
-
-pub(crate) fn is_plugin_active<S: 'static>(active: Option<Res<DraggableActive<S>>>) -> bool {
-    active.is_none_or(|a| a.is_active())
-}
-
-pub(crate) fn is_plugin_inactive<S: 'static>(active: Option<Res<DraggableActive<S>>>) -> bool {
-    active.is_some_and(|a| !a.is_active())
-}
-
-/// Touch and mobile ergonomics configuration for [`DraggablePlugin`](crate::DraggablePlugin).
-///
-/// Configures hit-slop inflation for `PointerId::Touch(_)` pointers (without altering mouse
-/// picking precision) and automatic cancellation when a second touch pointer lands so multi-touch
-/// camera pan/pinch gestures can take over cleanly.
-#[derive(Resource, Clone, Copy, Debug, PartialEq)]
-pub struct TouchConfig {
-    /// Extra world-space hit radius (in world units) added around draggable nodes for touch
-    /// pointers when exact mesh picking misses. Default is `0.0` (disabled).
-    pub hit_slop: f32,
-    /// Extra screen-space hit radius (in logical viewport pixels) converted at each camera and
-    /// node depth for touch pointers when exact mesh picking misses. Default is `0.0` (disabled).
-    pub hit_slop_px: f32,
-    /// When `true` (default), pressing a second touch pointer while a touch press or drag is
-    /// active cancels the drag (restoring the pre-drag state) and suppresses touch grabs until
-    /// all touch pointers lift, allowing multi-touch camera controllers to take over cleanly.
-    pub cancel_on_multi_touch: bool,
-}
-
-impl Default for TouchConfig {
-    fn default() -> Self {
-        Self {
-            hit_slop: 0.0,
-            hit_slop_px: 0.0,
-            cancel_on_multi_touch: true,
-        }
-    }
-}
-
-impl TouchConfig {
-    /// Creates a default touch configuration (`hit_slop: 0.0`, `hit_slop_px: 0.0`,
-    /// `cancel_on_multi_touch: true`).
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Sets the world-space touch hit-slop radius (clamped to `>= 0.0`).
-    #[must_use]
-    pub fn with_hit_slop(mut self, world_units: f32) -> Self {
-        self.hit_slop = if world_units.is_finite() {
-            world_units.max(0.0)
-        } else {
-            0.0
-        };
-        self
-    }
-
-    /// Sets the screen-space touch hit-slop radius in logical pixels (clamped to `>= 0.0`).
-    #[must_use]
-    pub fn with_hit_slop_px(mut self, logical_px: f32) -> Self {
-        self.hit_slop_px = if logical_px.is_finite() {
-            logical_px.max(0.0)
-        } else {
-            0.0
-        };
-        self
-    }
-
-    /// Sets whether a second touch pointer cancels an active touch drag for camera pan/pinch
-    /// handoff.
-    #[must_use]
-    pub fn with_cancel_on_multi_touch(mut self, enabled: bool) -> Self {
-        self.cancel_on_multi_touch = enabled;
-        self
-    }
-
-    fn has_slop(self) -> bool {
-        (self.hit_slop.is_finite() && self.hit_slop > 0.0)
-            || (self.hit_slop_px.is_finite() && self.hit_slop_px > 0.0)
-    }
-}
 
 /// Per-model input state for click-lock pointer tracking, touch handoff/slop driving,
 /// drop-click suppression, and `Escape` cancellation.
@@ -147,8 +29,9 @@ pub(crate) struct DragInputState<S: 'static> {
     pub(crate) suppressed_pointer: Option<PointerId>,
     /// Pointer that owns the current pending press or active drag, if any.
     pub(crate) active_pointer: Option<PointerId>,
-    /// Touch pointer that acquired its press via hit-slop (so raw `PointerInput` drives it).
-    pub(crate) slop_touch_pointer: Option<PointerId>,
+    /// Pointer (mouse or touch) that acquired its press via hit-slop, driven from raw
+    /// `PointerInput` events.
+    pub(crate) slop_pointer: Option<PointerId>,
     /// Currently pressed touch pointer IDs for multi-touch handoff detection.
     pub(crate) active_touches: Vec<u64>,
     /// True once >= 2 touches were active simultaneously under `cancel_on_multi_touch`, cleared
@@ -163,7 +46,7 @@ impl<S: 'static> DragInputState<S> {
             escape_cancel,
             suppressed_pointer: None,
             active_pointer: None,
-            slop_touch_pointer: None,
+            slop_pointer: None,
             active_touches: Vec::new(),
             multi_touch_suppressed: false,
             marker: PhantomData,
@@ -172,26 +55,6 @@ impl<S: 'static> DragInputState<S> {
 
     fn is_touch_suppressed(&self, pointer: PointerId) -> bool {
         self.multi_touch_suppressed && matches!(pointer, PointerId::Touch(_))
-    }
-}
-
-/// The space that drags happen in when a node does not choose one with
-/// [`ViewNode::draggable_in`](crate::ViewNode::draggable_in): the XY plane at depth `z`.
-///
-/// Drag specs work with positions in that plane. For 2D-style scenes the default of `z = 0` is
-/// what you want; scenes with a perspective camera can move the plane to the depth of the
-/// objects being dragged.
-#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
-pub struct DragPlane {
-    /// The depth of the plane.
-    pub z: f32,
-}
-
-impl DragPlane {
-    /// The drag space of the plane.
-    #[must_use]
-    pub fn space(self) -> DragSpace {
-        DragSpace::world_plane(self.z)
     }
 }
 
@@ -223,16 +86,98 @@ type InputCameras<'w, 's> = Query<
     ),
 >;
 
-/// Attempts to pick a draggable node via touch hit-slop across active cameras rendering
+/// Classification of exact mesh hits recorded in [`HoverMap`] for a pointer before running
+/// hit-slop fallback.
+#[derive(Clone, Copy, Debug)]
+enum ExactHitBarrier {
+    /// An external entity or a draggable `DragNode<S>` was hit directly: exact hit takes strict
+    /// precedence, so slop must not intercept.
+    BlockAll,
+    /// Only non-draggable `DragNode<S>` entities (such as panels or background boards) were hit;
+    /// slop may still grab a draggable node strictly in front of `(camera_order, depth)`.
+    NonDraggableOccluder { camera_order: isize, depth: f32 },
+    /// No blocking mesh hit (empty space / window only).
+    None,
+}
+
+fn classify_hover_hits<S: Clone + Send + Sync + 'static>(
+    pointer_id: PointerId,
+    hover_map: Option<&HoverMap>,
+    drop_targets: &Query<(), DropTargetFilter<S>>,
+    drag_nodes: &Query<&DragNode<S>>,
+    cameras: &InputCameras,
+    model: &DragModel<S>,
+) -> ExactHitBarrier {
+    let Some(hits) = hover_map.and_then(|map| map.get(&pointer_id)) else {
+        return ExactHitBarrier::None;
+    };
+    let view = model.interactive_view();
+    let mut occluder: Option<(isize, f32)> = None;
+    for (entity, hit_data) in hits {
+        if drop_targets.get(*entity).is_err() {
+            return ExactHitBarrier::BlockAll;
+        }
+        let Ok(drag_node) = drag_nodes.get(*entity) else {
+            continue;
+        };
+        if view.draggable_ancestor(&drag_node.id).is_some() {
+            return ExactHitBarrier::BlockAll;
+        }
+        let cam_order = cameras
+            .get(hit_data.camera)
+            .map_or(isize::MIN, |(_, cam, _, _, _)| cam.order);
+        let depth = hit_data.depth;
+        occluder = match occluder {
+            None => Some((cam_order, depth)),
+            Some((best_order, best_depth)) => {
+                if cam_order > best_order || (cam_order == best_order && depth < best_depth) {
+                    Some((cam_order, depth))
+                } else {
+                    Some((best_order, best_depth))
+                }
+            }
+        };
+    }
+    match occluder {
+        Some((camera_order, depth)) => ExactHitBarrier::NonDraggableOccluder {
+            camera_order,
+            depth,
+        },
+        None => ExactHitBarrier::None,
+    }
+}
+
+/// Attempts to pick a draggable node via mouse or touch hit-slop across active cameras rendering
 /// `event.location.target`, ordered highest `camera.order` first (matching Bevy picking).
-fn try_touch_slop_press<S: Clone + Send + Sync + 'static>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cohesive hit-slop raycast helper across active cameras"
+)]
+fn try_slop_press<S: Clone + Send + Sync + 'static>(
     event: &PointerInput,
     cameras: &InputCameras,
     primary_window: Option<Entity>,
     plane: DragSpace,
     touch_config: TouchConfig,
+    pointer_slop: PointerHitSlop,
+    barrier: ExactHitBarrier,
     model: &mut DragModel<S>,
 ) -> bool {
+    let default_world_slop = match event.pointer_id {
+        PointerId::Touch(_) if touch_config.hit_slop.is_finite() => touch_config.hit_slop.max(0.0),
+        _ => 0.0,
+    };
+    let default_px_slop = pointer_slop.px_for(event.pointer_id, touch_config);
+    let any_px_slop = default_px_slop > 0.0
+        || model
+            .interactive_view()
+            .nodes()
+            .iter()
+            .any(|node| node.hit_slop_px.is_some_and(|px| px > 0.0));
+    if default_world_slop <= 0.0 && !any_px_slop {
+        return false;
+    }
+
     let mut matching: Vec<(isize, Entity)> = cameras
         .iter()
         .filter(|(_, camera, _, _, target)| {
@@ -249,25 +194,27 @@ fn try_touch_slop_press<S: Clone + Send + Sync + 'static>(
     // Highest order renders on top and takes picking priority.
     matching.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-    let world_slop = if touch_config.hit_slop.is_finite() {
-        touch_config.hit_slop.max(0.0)
-    } else {
-        0.0
-    };
-    let px_slop = if touch_config.hit_slop_px.is_finite() {
-        touch_config.hit_slop_px.max(0.0)
-    } else {
-        0.0
-    };
-
-    for (_, cam_entity) in matching {
+    for (cam_order, cam_entity) in matching {
+        let max_slop_distance = match barrier {
+            ExactHitBarrier::BlockAll => return false,
+            ExactHitBarrier::NonDraggableOccluder {
+                camera_order,
+                depth,
+            } => {
+                if camera_order > cam_order {
+                    continue;
+                }
+                (camera_order == cam_order).then_some(depth)
+            }
+            ExactHitBarrier::None => None,
+        };
         let Ok((_, camera, transform, layers, _)) = cameras.get(cam_entity) else {
             continue;
         };
         let Ok(ray) = camera.viewport_to_world(transform, event.location.position) else {
             continue;
         };
-        let unit_px_ray = if px_slop > 0.0 {
+        let unit_px_ray = if any_px_slop {
             camera
                 .viewport_to_world(transform, event.location.position + Vec2::X)
                 .or_else(|_| camera.viewport_to_world(transform, event.location.position - Vec2::X))
@@ -282,14 +229,29 @@ fn try_touch_slop_press<S: Clone + Send + Sync + 'static>(
             view.hit_test_in_with_slop(
                 ray,
                 visible,
-                |world_pos| {
-                    let px_world = unit_px_ray.map_or(0.0, |adj| {
-                        let depth = (world_pos - ray.origin).dot(*ray.direction).max(0.0);
-                        (adj.get_point(depth) - ray.get_point(depth)).length() * px_slop
+                |node, world_pos| {
+                    let node_override = node.hit_slop_px.or_else(|| {
+                        view.draggable_ancestor(&node.id)
+                            .and_then(|ancestor| ancestor.hit_slop_px)
                     });
+                    let node_px = node_override.unwrap_or(default_px_slop);
+                    let world_slop = if node_override == Some(0.0) {
+                        0.0
+                    } else {
+                        default_world_slop
+                    };
+                    let px_world = if node_px > 0.0 {
+                        unit_px_ray.map_or(0.0, |adj| {
+                            let depth = (world_pos - ray.origin).dot(*ray.direction).max(0.0);
+                            (adj.get_point(depth) - ray.get_point(depth)).length() * node_px
+                        })
+                    } else {
+                        0.0
+                    };
                     world_slop + px_world
                 },
                 |node| view.draggable_ancestor(&node.id).is_some(),
+                max_slop_distance,
             )
         };
         let Some(hit) = hit else {
@@ -328,12 +290,12 @@ fn handle_multi_touch<S: Clone + Send + Sync + 'static>(
             if touch_cfg.cancel_on_multi_touch && input_state.active_touches.len() >= 2 {
                 input_state.multi_touch_suppressed = true;
                 if matches!(input_state.active_pointer, Some(PointerId::Touch(_)))
-                    || input_state.slop_touch_pointer.is_some()
+                    || matches!(input_state.slop_pointer, Some(PointerId::Touch(_)))
                 {
                     model.cancel_drag();
                     model.cancel_pending();
                     input_state.active_pointer = None;
-                    input_state.slop_touch_pointer = None;
+                    input_state.slop_pointer = None;
                 }
                 return true;
             }
@@ -355,15 +317,15 @@ fn handle_multi_touch<S: Clone + Send + Sync + 'static>(
     }
 }
 
-/// Drives a touch gesture acquired via hit-slop (where mesh picking missed the entity).
+/// Drives a mouse or touch gesture acquired via hit-slop (where exact mesh picking missed).
 /// Returns `true` if the event was consumed.
-fn drive_slop_touch_event<S: Clone + Send + Sync + 'static>(
+fn drive_slop_pointer_event<S: Clone + Send + Sync + 'static>(
     event: &PointerInput,
     cameras: &InputCameras,
     input_state: &mut DragInputState<S>,
     model: &mut DragModel<S>,
 ) -> bool {
-    if input_state.slop_touch_pointer != Some(event.pointer_id) {
+    if input_state.slop_pointer != Some(event.pointer_id) {
         return false;
     }
     match event.action {
@@ -380,7 +342,7 @@ fn drive_slop_touch_event<S: Clone + Send + Sync + 'static>(
             true
         }
         PointerAction::Release(PointerButton::Primary) => {
-            input_state.slop_touch_pointer = None;
+            input_state.slop_pointer = None;
             if model.is_dragging() && !model.is_click_locked() {
                 model.drop_drag();
                 input_state.active_pointer = None;
@@ -395,7 +357,7 @@ fn drive_slop_touch_event<S: Clone + Send + Sync + 'static>(
             true
         }
         PointerAction::Cancel => {
-            input_state.slop_touch_pointer = None;
+            input_state.slop_pointer = None;
             model.cancel_drag();
             model.cancel_pending();
             input_state.active_pointer = None;
@@ -451,60 +413,65 @@ fn drive_click_locked_event<S: Clone + Send + Sync + 'static>(
     }
 }
 
-/// Drives click-lock sessions, multi-touch camera handoff, and touch hit-slop presses from raw
-/// [`PointerInput`] messages after `generate_hovermap` and before `pointer_events`.
+/// Drives click-lock sessions, multi-touch camera handoff, and mouse/touch hit-slop presses from
+/// raw [`PointerInput`] messages after `generate_hovermap` and before `pointer_events`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Bevy system parameters for click-lock, hover inspection, and touch hit-slop"
+    reason = "Bevy system parameters for click-lock, hover inspection, and pointer hit-slop"
 )]
 pub(crate) fn drive_click_lock<S: Clone + Send + Sync + 'static>(
     mut events: MessageReader<PointerInput>,
     cameras: InputCameras,
     primary_windows: Query<Entity, With<PrimaryWindow>>,
     drop_targets: Query<(), DropTargetFilter<S>>,
-    drag_nodes: Query<(), With<DragNode<S>>>,
+    drag_nodes: Query<&DragNode<S>>,
     hover_map: Option<Res<HoverMap>>,
-    plane: Res<DragPlane>,
-    touch_config: Option<Res<TouchConfig>>,
+    input_cfg: ResolvedInputConfig<S>,
     mut input_state: ResMut<DragInputState<S>>,
     mut model: ResMut<DragModel<S>>,
 ) {
-    let touch_cfg = touch_config.map_or_else(TouchConfig::default, |cfg| *cfg);
+    let plane = input_cfg.drag_plane();
+    let touch_cfg = input_cfg.touch_config();
+    let pointer_slop = input_cfg.pointer_hit_slop();
     let primary_window = primary_windows.single().ok();
     let hover = hover_map.as_deref();
     for event in events.read() {
         if handle_multi_touch(event, touch_cfg, &mut input_state, &mut model)
             || input_state.suppressed_pointer == Some(event.pointer_id)
-            || drive_slop_touch_event(event, &cameras, &mut input_state, &mut model)
+            || drive_slop_pointer_event(event, &cameras, &mut input_state, &mut model)
         {
             continue;
         }
-        // Touch hit-slop fallback: when a single touch presses without hitting any `DragNode<S>`
-        // or external pickable widget, test draggable nodes with inflated touch bounds.
-        if matches!(event.pointer_id, PointerId::Touch(_))
+        // Hit-slop fallback for mouse and touch pointers when exact mesh picking missed
+        // draggable nodes and no external pickable widget or closer occluder took priority.
+        if matches!(event.pointer_id, PointerId::Mouse | PointerId::Touch(_))
             && matches!(event.action, PointerAction::Press(PointerButton::Primary))
             && !model.is_dragging()
             && model.pending_node().is_none()
-            && touch_cfg.has_slop()
+            && input_state.active_pointer.is_none()
         {
-            let pointer_hits = hover.and_then(|map| map.get(&event.pointer_id));
-            let hit_drag_node = pointer_hits
-                .is_some_and(|hits| hits.keys().any(|entity| drag_nodes.get(*entity).is_ok()));
-            let hit_external = pointer_hits
-                .is_some_and(|hits| hits.keys().any(|entity| drop_targets.get(*entity).is_err()));
-            if !hit_drag_node
-                && !hit_external
-                && try_touch_slop_press(
+            let barrier = classify_hover_hits(
+                event.pointer_id,
+                hover,
+                &drop_targets,
+                &drag_nodes,
+                &cameras,
+                &model,
+            );
+            if !matches!(barrier, ExactHitBarrier::BlockAll)
+                && try_slop_press(
                     event,
                     &cameras,
                     primary_window,
                     plane.space(),
                     touch_cfg,
+                    pointer_slop,
+                    barrier,
                     &mut model,
                 )
             {
                 input_state.active_pointer = Some(event.pointer_id);
-                input_state.slop_touch_pointer = Some(event.pointer_id);
+                input_state.slop_pointer = Some(event.pointer_id);
                 continue;
             }
         }
@@ -563,6 +530,7 @@ pub(crate) fn finish_pointer_input<S: Clone + Send + Sync + 'static>(
     {
         model.cancel_drag_from_escape();
         input_state.active_pointer = None;
+        input_state.slop_pointer = None;
     }
 }
 
@@ -584,8 +552,8 @@ pub(crate) fn deactivate_if_inactive<S: Clone + Send + Sync + 'static>(
     if input_state.suppressed_pointer.is_some() {
         input_state.suppressed_pointer = None;
     }
-    if input_state.slop_touch_pointer.is_some() {
-        input_state.slop_touch_pointer = None;
+    if input_state.slop_pointer.is_some() {
+        input_state.slop_pointer = None;
     }
     if !input_state.active_touches.is_empty() {
         input_state.active_touches.clear();
@@ -612,7 +580,7 @@ pub(crate) fn on_press<S: Clone + Send + Sync + 'static>(
     nodes: Query<&DragNode<S>>,
     cameras: Query<(&Camera, &GlobalTransform)>,
     camera_layers: Query<&RenderLayers, With<Camera>>,
-    plane: Res<DragPlane>,
+    input_cfg: ResolvedInputConfig<S>,
     mut input_state: ResMut<DragInputState<S>>,
     mut model: ResMut<DragModel<S>>,
 ) {
@@ -622,9 +590,12 @@ pub(crate) fn on_press<S: Clone + Send + Sync + 'static>(
     if press.button != PointerButton::Primary {
         return;
     }
-    if input_state.is_touch_suppressed(press.pointer.id) {
+    if input_state.is_touch_suppressed(press.pointer.id)
+        || input_state.slop_pointer == Some(press.pointer.id)
+    {
         return;
     }
+    let plane = input_cfg.drag_plane();
     if input_state.suppressed_pointer == Some(press.pointer.id) {
         press.propagate(false);
         return;
@@ -678,7 +649,9 @@ pub(crate) fn on_click<S: Clone + Send + Sync + 'static>(
     if click.button != PointerButton::Primary {
         return;
     }
-    if input_state.is_touch_suppressed(click.pointer.id) {
+    if input_state.is_touch_suppressed(click.pointer.id)
+        || input_state.slop_pointer == Some(click.pointer.id)
+    {
         return;
     }
     if input_state.suppressed_pointer == Some(click.pointer.id) {
@@ -708,7 +681,10 @@ pub(crate) fn on_drag_start<S: Clone + Send + Sync + 'static>(
     input_state: Res<DragInputState<S>>,
     mut model: ResMut<DragModel<S>>,
 ) {
-    if !is_plugin_active(active) || input_state.is_touch_suppressed(start.pointer.id) {
+    if !is_plugin_active(active)
+        || input_state.is_touch_suppressed(start.pointer.id)
+        || input_state.slop_pointer == Some(start.pointer.id)
+    {
         return;
     }
     let Ok(node) = nodes.get(start.entity) else {
@@ -735,7 +711,10 @@ pub(crate) fn on_drag<S: Clone + Send + Sync + 'static>(
     input_state: Res<DragInputState<S>>,
     mut model: ResMut<DragModel<S>>,
 ) {
-    if !is_plugin_active(active) || input_state.is_touch_suppressed(drag.pointer.id) {
+    if !is_plugin_active(active)
+        || input_state.is_touch_suppressed(drag.pointer.id)
+        || input_state.slop_pointer == Some(drag.pointer.id)
+    {
         return;
     }
     let Ok(node) = nodes.get(drag.entity) else {
@@ -761,7 +740,10 @@ pub(crate) fn on_drag_end<S: Clone + Send + Sync + 'static>(
     mut input_state: ResMut<DragInputState<S>>,
     mut model: ResMut<DragModel<S>>,
 ) {
-    if !is_plugin_active(active) || input_state.is_touch_suppressed(end.pointer.id) {
+    if !is_plugin_active(active)
+        || input_state.is_touch_suppressed(end.pointer.id)
+        || input_state.slop_pointer == Some(end.pointer.id)
+    {
         return;
     }
     let Ok(node) = nodes.get(end.entity) else {
@@ -1515,6 +1497,417 @@ mod tests {
         assert_eq!(
             *app.world().resource::<DragModel<Switch>>().state(),
             Switch::On
+        );
+    }
+
+    fn headless_custom_app<S: Clone + Send + Sync + 'static>(
+        plugin: DraggablePlugin<S>,
+    ) -> App {
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins
+                .set(RenderPlugin {
+                    render_creation: RenderCreation::Automatic(Box::new(WgpuSettings {
+                        backends: None,
+                        ..default()
+                    })),
+                    ..default()
+                })
+                .disable::<WinitPlugin>()
+                .disable::<LogPlugin>(),
+        )
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            16,
+        )))
+        .add_plugins(plugin.with_transition_duration(0.0));
+
+        app.world_mut()
+            .spawn((Camera3d::default(), Transform::from_xyz(0.0, 0.0, 10.0)));
+        app.finish();
+        app.cleanup();
+        for _ in 0..4 {
+            app.update();
+        }
+        app
+    }
+
+    #[test]
+    fn per_node_hit_slop_px_lets_mouse_grab_thin_handle_without_inflating_neighbors() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        struct Handles {
+            thin_on: bool,
+            neighbor_on: bool,
+        }
+
+        let initial = Handles {
+            thin_on: false,
+            neighbor_on: false,
+        };
+        let mut app = headless_custom_app(DraggablePlugin::new(initial, |state: &Handles| {
+            let thin_x = if state.thin_on { 0.0 } else { -2.5 };
+            let neighbor_x = if state.neighbor_on { 4.0 } else { 2.5 };
+            let thin_toggled = Handles {
+                thin_on: !state.thin_on,
+                ..*state
+            };
+            let neighbor_toggled = Handles {
+                neighbor_on: !state.neighbor_on,
+                ..*state
+            };
+            let current = *state;
+            View::new()
+                .with(
+                    ViewNode::rectangle("thin-divider", Vec2::new(0.03, 2.0))
+                        .at_xy(Vec2::new(thin_x, 0.0))
+                        .with_hit_slop_px(24.0)
+                        .draggable(move || between([current, thin_toggled])),
+                )
+                .with(
+                    ViewNode::rectangle("neighbor-divider", Vec2::new(0.03, 2.0))
+                        .at_xy(Vec2::new(neighbor_x, 0.0))
+                        .draggable(move || between([current, neighbor_toggled])),
+                )
+        }));
+
+        // 12px off the neighbor (no hit_slop_px, global mouse_px == 0) must NOT grab.
+        let neighbor_center = screen_pos_of(&mut app, Vec3::new(2.5, 0.0, 0.0));
+        let neighbor_miss = neighbor_center + Vec2::new(12.0, 0.0);
+        let neighbor_target = screen_pos_of(&mut app, Vec3::new(4.0, 0.0, 0.0));
+        send_pointer(
+            &mut app,
+            neighbor_miss,
+            PointerAction::Move {
+                delta: neighbor_miss,
+            },
+        );
+        send_pointer(
+            &mut app,
+            neighbor_miss,
+            PointerAction::Press(PointerButton::Primary),
+        );
+        send_pointer(
+            &mut app,
+            neighbor_target,
+            PointerAction::Move {
+                delta: neighbor_target - neighbor_miss,
+            },
+        );
+        send_pointer(
+            &mut app,
+            neighbor_target,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert!(
+            !app.world().resource::<DragModel<Handles>>().state().neighbor_on,
+            "neighbor without hit_slop_px must stay pixel-exact for mouse"
+        );
+
+        // 12px off the thin divider (hit_slop_px == 24) grabs and commits with PointerId::Mouse.
+        let thin_center = screen_pos_of(&mut app, Vec3::new(-2.5, 0.0, 0.0));
+        let thin_near_miss = thin_center + Vec2::new(12.0, 0.0);
+        let thin_target = screen_pos_of(&mut app, Vec3::new(0.0, 0.0, 0.0));
+        send_pointer(
+            &mut app,
+            thin_near_miss,
+            PointerAction::Move {
+                delta: thin_near_miss - neighbor_target,
+            },
+        );
+        send_pointer(
+            &mut app,
+            thin_near_miss,
+            PointerAction::Press(PointerButton::Primary),
+        );
+        assert!(
+            app.world().resource::<DragModel<Handles>>().captures_pointer(),
+            "mouse press within per-node hit_slop_px must capture"
+        );
+        send_pointer(
+            &mut app,
+            thin_target,
+            PointerAction::Move {
+                delta: thin_target - thin_near_miss,
+            },
+        );
+        assert!(app.world().resource::<DragModel<Handles>>().is_dragging());
+        send_pointer(
+            &mut app,
+            thin_target,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert!(app.world().resource::<DragModel<Handles>>().state().thin_on);
+    }
+
+    #[test]
+    fn pointer_hit_slop_mouse_global_opt_out_and_escape_cancel() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        struct Pair {
+            a_on: bool,
+            b_on: bool,
+        }
+
+        let initial = Pair {
+            a_on: false,
+            b_on: false,
+        };
+        let mut app = headless_custom_app(
+            DraggablePlugin::new(initial, |state: &Pair| {
+                let ax = if state.a_on { 0.0 } else { -2.5 };
+                let bx = if state.b_on { 4.0 } else { 2.5 };
+                let cur = *state;
+                let next_a = Pair {
+                    a_on: !state.a_on,
+                    ..cur
+                };
+                let next_b = Pair {
+                    b_on: !state.b_on,
+                    ..cur
+                };
+                View::new()
+                    .with(
+                        ViewNode::rectangle("node-a", Vec2::new(0.04, 1.5))
+                            .at_xy(Vec2::new(ax, 0.0))
+                            .draggable(move || between([cur, next_a])),
+                    )
+                    .with(
+                        ViewNode::rectangle("node-b", Vec2::new(0.04, 1.5))
+                            .at_xy(Vec2::new(bx, 0.0))
+                            .with_hit_slop_px(0.0)
+                            .draggable(move || between([cur, next_b])),
+                    )
+            })
+            .with_pointer_hit_slop(PointerHitSlop::new().with_mouse_px(28.0)),
+        );
+
+        // Node B opted out with hit_slop_px(0.0): clicking 14px away does NOT grab it.
+        let b_miss = screen_pos_of(&mut app, Vec3::new(2.5, 0.0, 0.0)) + Vec2::new(14.0, 0.0);
+        let b_target = screen_pos_of(&mut app, Vec3::new(4.0, 0.0, 0.0));
+        send_pointer(&mut app, b_miss, PointerAction::Move { delta: b_miss });
+        send_pointer(&mut app, b_miss, PointerAction::Press(PointerButton::Primary));
+        send_pointer(
+            &mut app,
+            b_target,
+            PointerAction::Move {
+                delta: b_target - b_miss,
+            },
+        );
+        send_pointer(
+            &mut app,
+            b_target,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert!(!app.world().resource::<DragModel<Pair>>().state().b_on);
+
+        // Node A inherits global mouse_px(28.0): start slop drag, cancel via Escape, then drag again.
+        let a_miss = screen_pos_of(&mut app, Vec3::new(-2.5, 0.0, 0.0)) + Vec2::new(14.0, 0.0);
+        let a_target = screen_pos_of(&mut app, Vec3::new(0.0, 0.0, 0.0));
+        send_pointer(
+            &mut app,
+            a_miss,
+            PointerAction::Move {
+                delta: a_miss - b_target,
+            },
+        );
+        send_pointer(&mut app, a_miss, PointerAction::Press(PointerButton::Primary));
+        send_pointer(
+            &mut app,
+            a_target,
+            PointerAction::Move {
+                delta: a_target - a_miss,
+            },
+        );
+        assert!(app.world().resource::<DragModel<Pair>>().is_dragging());
+
+        let window = app
+            .world_mut()
+            .query_filtered::<Entity, With<PrimaryWindow>>()
+            .single(app.world())
+            .expect("primary window");
+        app.world_mut()
+            .write_message(bevy::input::keyboard::KeyboardInput {
+                key_code: KeyCode::Escape,
+                logical_key: bevy::input::keyboard::Key::Escape,
+                state: bevy::input::ButtonState::Pressed,
+                text: None,
+                repeat: false,
+                window,
+            });
+        app.update();
+        assert!(!app.world().resource::<DragModel<Pair>>().is_dragging());
+        assert!(!app.world().resource::<DragModel<Pair>>().state().a_on);
+        app.world_mut()
+            .write_message(bevy::input::keyboard::KeyboardInput {
+                key_code: KeyCode::Escape,
+                logical_key: bevy::input::keyboard::Key::Escape,
+                state: bevy::input::ButtonState::Released,
+                text: None,
+                repeat: false,
+                window,
+            });
+        app.update();
+        send_pointer(
+            &mut app,
+            a_target,
+            PointerAction::Release(PointerButton::Primary),
+        );
+
+        // Clean follow-up slop drag succeeds and commits after Escape cleared slop_pointer.
+        send_pointer(
+            &mut app,
+            a_miss,
+            PointerAction::Move {
+                delta: a_miss - a_target,
+            },
+        );
+        send_pointer(&mut app, a_miss, PointerAction::Press(PointerButton::Primary));
+        send_pointer(
+            &mut app,
+            a_target,
+            PointerAction::Move {
+                delta: a_target - a_miss,
+            },
+        );
+        send_pointer(
+            &mut app,
+            a_target,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert!(app.world().resource::<DragModel<Pair>>().state().a_on);
+    }
+
+    #[test]
+    fn exact_mesh_hits_beat_slop_on_overlapping_front_and_occluding_nodes() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        struct Scene {
+            front_moved: bool,
+            thin_moved: bool,
+            occluded_moved: bool,
+        }
+
+        let initial = Scene {
+            front_moved: false,
+            thin_moved: false,
+            occluded_moved: false,
+        };
+        let mut app = headless_custom_app(DraggablePlugin::new(initial, |state: &Scene| {
+            let cur = *state;
+            let move_front = Scene {
+                front_moved: true,
+                ..cur
+            };
+            let move_thin = Scene {
+                thin_moved: true,
+                ..cur
+            };
+            let move_occluded = Scene {
+                occluded_moved: true,
+                ..cur
+            };
+            View::new()
+                // Non-draggable background board behind everything (z = -1.0).
+                .with(
+                    ViewNode::rectangle("bg-board", Vec2::new(14.0, 8.0))
+                        .at(Vec3::new(0.0, 0.0, -1.0)),
+                )
+                // Thin handle sitting in front of bg-board at x = -3.0, z = 0.0.
+                .with(
+                    ViewNode::rectangle("thin-over-bg", Vec2::new(0.04, 2.0))
+                        .at(Vec3::new(if state.thin_moved { -1.5 } else { -3.0 }, 0.0, 0.0))
+                        .with_hit_slop_px(30.0)
+                        .draggable(move || between([cur, move_thin])),
+                )
+                // Overlapping front draggable node at x = 0.25, z = 0.5 directly adjacent to thin handle.
+                .with(
+                    ViewNode::rectangle("front-draggable", Vec2::new(1.2, 2.0))
+                        .at(Vec3::new(if state.front_moved { 1.5 } else { 0.25 }, 0.0, 0.5))
+                        .draggable(move || between([cur, move_front])),
+                )
+                // Thin handle behind front-draggable/occluder on the right at x = 3.0, z = 0.0.
+                .with(
+                    ViewNode::rectangle("occluded-thin", Vec2::new(0.04, 2.0))
+                        .at(Vec3::new(if state.occluded_moved { 4.2 } else { 3.0 }, 0.0, 0.0))
+                        .with_hit_slop_px(30.0)
+                        .draggable(move || between([cur, move_occluded])),
+                )
+                // Closer non-draggable occluder panel sitting in front of occluded-thin at z = 1.0.
+                .with(
+                    ViewNode::rectangle("front-occluder", Vec2::new(1.2, 2.5))
+                        .at(Vec3::new(3.0, 0.0, 1.0)),
+                )
+        }));
+
+        // 1) Clicking 12px off thin-over-bg (directly over the farther non-draggable bg-board)
+        // grabs thin-over-bg via slop because bg-board is behind it and not draggable.
+        let thin_miss = screen_pos_of(&mut app, Vec3::new(-3.0, 0.0, 0.0)) + Vec2::new(12.0, 0.0);
+        let thin_dest = screen_pos_of(&mut app, Vec3::new(-1.5, 0.0, 0.0));
+        send_pointer(&mut app, thin_miss, PointerAction::Move { delta: thin_miss });
+        send_pointer(&mut app, thin_miss, PointerAction::Press(PointerButton::Primary));
+        send_pointer(
+            &mut app,
+            thin_dest,
+            PointerAction::Move {
+                delta: thin_dest - thin_miss,
+            },
+        );
+        send_pointer(
+            &mut app,
+            thin_dest,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert!(app.world().resource::<DragModel<Scene>>().state().thin_moved);
+
+        // 2) Clicking directly on front-draggable (exact hit) drags front-draggable, never slop.
+        let front_px = screen_pos_of(&mut app, Vec3::new(0.25, 0.0, 0.5));
+        let front_dest = screen_pos_of(&mut app, Vec3::new(1.5, 0.0, 0.5));
+        send_pointer(
+            &mut app,
+            front_px,
+            PointerAction::Move {
+                delta: front_px - thin_dest,
+            },
+        );
+        send_pointer(&mut app, front_px, PointerAction::Press(PointerButton::Primary));
+        send_pointer(
+            &mut app,
+            front_dest,
+            PointerAction::Move {
+                delta: front_dest - front_px,
+            },
+        );
+        send_pointer(
+            &mut app,
+            front_dest,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert!(app.world().resource::<DragModel<Scene>>().state().front_moved);
+
+        // 3) Clicking on the closer front-occluder (z = 1.0) within 12px of occluded-thin (z = 0.0)
+        // is blocked by the closer exact hit.
+        let occ_px = screen_pos_of(&mut app, Vec3::new(3.0, 0.0, 1.0)) + Vec2::new(10.0, 0.0);
+        let occ_dest = screen_pos_of(&mut app, Vec3::new(4.2, 0.0, 0.0));
+        send_pointer(
+            &mut app,
+            occ_px,
+            PointerAction::Move {
+                delta: occ_px - front_dest,
+            },
+        );
+        send_pointer(&mut app, occ_px, PointerAction::Press(PointerButton::Primary));
+        send_pointer(
+            &mut app,
+            occ_dest,
+            PointerAction::Move {
+                delta: occ_dest - occ_px,
+            },
+        );
+        send_pointer(
+            &mut app,
+            occ_dest,
+            PointerAction::Release(PointerButton::Primary),
+        );
+        assert!(
+            !app.world().resource::<DragModel<Scene>>().state().occluded_moved,
+            "closer exact mesh hit must block slop hit on a node behind it"
         );
     }
 }

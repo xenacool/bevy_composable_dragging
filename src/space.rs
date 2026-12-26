@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use bevy::math::{Dir3, Vec2, Vec3};
+use bevy::math::{Dir3, Mat3, Quat, Vec2, Vec3};
 use bevy::prelude::Ray3d;
 
 use crate::owned::owned_fn;
@@ -400,6 +400,17 @@ impl DragSpace {
     pub fn from_local(&self, local: Vec2) -> Vec3 {
         let (u, v) = self.basis();
         self.origin() + u * local.x + v * local.y
+    }
+
+    /// World orientation aligning a local XY plane onto this drag space's 2D basis.
+    pub(crate) fn plane_rotation(&self) -> Quat {
+        let (axis_u, axis_v) = self.basis();
+        let axis_w = axis_u.cross(axis_v).normalize_or_zero();
+        if axis_w.length_squared() > 0.5 {
+            Quat::from_mat3(&Mat3::from_cols(axis_u, axis_v, axis_w))
+        } else {
+            Quat::IDENTITY
+        }
     }
 }
 
