@@ -169,7 +169,7 @@ fn compute_workpiece(
     let ring_opts = StrokeOptions::new(0.085)
         .with_join(LineJoin::Round)
         .with_tolerance(TOL);
-    let star_rings = expand_stroke(&star, ring_opts).unwrap_or_default();
+    let star_rings = expand_stroke(&star, ring_opts.clone()).unwrap_or_default();
     let cap_rings = expand_stroke(&capsule, ring_opts).unwrap_or_default();
     let cutters = boolean_paths(&star, &capsule, BoolOp::Union, FillRule::NonZero, TOL)
         .unwrap_or_default();
