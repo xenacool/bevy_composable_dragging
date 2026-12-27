@@ -6,7 +6,7 @@ STILLS =
 # Examples that produce animated GIFs
 ANIMATIONS = toggle three_way reorder_list ring_of_beads slider stickiness equal_constraint clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations tactile_tessellations_3d gizmo_3d curve_handles_demo gradient_hanoi_3d gradient_kanban_2d constellation dag graspable_math morph_and_presence operators_advanced hud_and_radial gears heightmap_brush widgets_and_selection surface_globe path_boolean_studio stroke_and_offset_lab cookie_cutter_3d cozy_castle kart_racer_editor physics_lab gradmesh_studio
 
-.PHONY: $(EXAMPLES) all-examples book screenshots release-zip release clean cozy_castle_tour kart_racer_editor_tour
+.PHONY: $(EXAMPLES) all-examples book screenshots release-zip release clean cozy_castle_tour kart_racer_editor_tour webgpu-build webgpu-serve test-webgpu
 
 all-examples:
 	cargo build --examples --features shapes-2d,shapes-3d,basic-terrain,shared-graph
@@ -368,3 +368,61 @@ release: release-zip
 	@echo ""
 	@echo "Or amend an existing release:"
 	@echo "  gh release upload v$(VERSION) screenshots-v$(VERSION).zip --clobber"
+
+# WebGPU browser build, local server, and automated Chrome verification.
+# Override example(s), profile, or port on the command line:
+#   make test-webgpu WEBGPU_EXAMPLES="path_boolean_studio widgets_and_selection"
+#   make webgpu-serve WEBGPU_EXAMPLE=widgets_and_selection WEBGPU_PORT=8080
+WEBGPU_EXAMPLE ?= path_boolean_studio
+WEBGPU_EXAMPLES ?= path_boolean_studio widgets_and_selection
+WEBGPU_PROFILE ?= dev
+WEBGPU_PORT ?= 8080
+WEBGPU_TARGET_ROOT := $(or $(CARGO_TARGET_DIR),target)
+WEBGPU_DIR := $(WEBGPU_TARGET_ROOT)/webgpu
+WEBGPU_PROFILE_DIR := $(if $(filter release,$(WEBGPU_PROFILE)),release,debug)
+WEBGPU_CARGO_FLAGS := $(if $(filter release,$(WEBGPU_PROFILE)),--release,)
+
+define build_webgpu_example
+	@echo "=== Building $(1) for wasm32 WebGPU ($(WEBGPU_PROFILE)) ==="
+	@command -v wasm-bindgen >/dev/null 2>&1 || { echo "ERROR: wasm-bindgen CLI not found on PATH"; exit 1; }
+	cargo build --target wasm32-unknown-unknown $(WEBGPU_CARGO_FLAGS) --example $(1) --features $(2),bevy/webgpu
+	@mkdir -p $(WEBGPU_DIR)/$(1)
+	wasm-bindgen --target web --no-typescript \
+		--out-dir $(WEBGPU_DIR)/$(1) \
+		$(WEBGPU_TARGET_ROOT)/wasm32-unknown-unknown/$(WEBGPU_PROFILE_DIR)/examples/$(1).wasm
+	@printf '%s\n' \
+		'<!doctype html>' \
+		'<html lang="en">' \
+		'<head>' \
+		'  <meta charset="utf-8">' \
+		'  <title>bevy_composable_dragging: $(1) (WebGPU)</title>' \
+		'  <style>html, body { margin: 0; width: 100%%; height: 100%%; overflow: hidden; background: #0e111b; } canvas { display: block; width: 100%%; height: 100%%; }</style>' \
+		'</head>' \
+		'<body>' \
+		'  <script type="module">' \
+		'    import init from "./$(1).js";' \
+		'    init().catch((err) => {' \
+		'      if (!String(err).includes("Using exceptions for control flow")) {' \
+		'        console.error("WASM init failed:", err);' \
+		'        throw err;' \
+		'      }' \
+		'    });' \
+		'  </script>' \
+		'</body>' \
+		'</html>' > $(WEBGPU_DIR)/$(1)/index.html
+endef
+
+webgpu-build:
+	$(call build_webgpu_example,$(WEBGPU_EXAMPLE),$(feat_$(WEBGPU_EXAMPLE)))
+
+webgpu-serve: webgpu-build
+	@echo "Serving $(WEBGPU_EXAMPLE) on http://127.0.0.1:$(WEBGPU_PORT)/"
+	python3 -m http.server $(WEBGPU_PORT) --bind 127.0.0.1 --directory $(WEBGPU_DIR)/$(WEBGPU_EXAMPLE)
+
+test-webgpu:
+	@command -v node >/dev/null 2>&1 || { echo "ERROR: node not found on PATH"; exit 1; }
+	@for ex in $(WEBGPU_EXAMPLES); do \
+		$(MAKE) --no-print-directory webgpu-build WEBGPU_EXAMPLE=$$ex WEBGPU_PROFILE=$(WEBGPU_PROFILE) || exit 1; \
+		echo "=== Verifying $$ex in Chrome WebGPU ==="; \
+		node scripts/webgpu_verify.mjs $(WEBGPU_DIR)/$$ex || exit 1; \
+	done

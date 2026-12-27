@@ -1,6 +1,6 @@
 [package]
 name = "bevy_composable_dragging"
-version = "0.4.3"
+version = "0.4.4"
 authors = ["Jessica Collins (https://github.com/xenacool)"]
 edition = "2024"
 rust-version = "1.88"
@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 description = "Declarative, composable dragging for Bevy, ported from Dragology"
 repository = "https://github.com/xenacool/bevy_composable_dragging"
 readme = "README.md"
-exclude = ["screenshots/", "reference/", "target/", "Cargo.lock", "Makefile", "book/"]
+exclude = ["screenshots/", "reference/", "target/", "Cargo.lock", "Makefile", "book/", "scripts/"]
 
 [profile.dev]
 codegen-units = 8
@@ -60,7 +60,7 @@ shared-graph = []
 
 [dependencies]
 bevy = { version = "0.20", default-features = false, features = ["bevy_color", "bevy_scene"] }
-bevy_gradmesh = { version = "0.4.3", optional = true }
+bevy_gradmesh = { version = "0.4.4", optional = true }
 
 # Examples need windowing, tonemapping LUT textures and PNG support which the library does not require.
 [dev-dependencies]
@@ -72,6 +72,8 @@ avian3d = { version = "0.8", default-features = false, features = ["3d", "parry-
 # Reads the particle schema that the shared graph tests describe documents with.
 ron = "0.12"
 serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # Property-based testing for drag interaction correctness.
 proptest = "1"
 
