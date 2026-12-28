@@ -1,11 +1,10 @@
 //! The `vary` operator.
 
-use crate::core::Frame;
 use crate::constraint::Constraint;
+use crate::core::{DragSpec, EvalPass, Frame};
 use crate::owned::owned_fn;
 use crate::param::Param;
 use crate::solver::{Evaluation, minimize};
-use crate::core::DragSpec;
 
 owned_fn! {
     /// Reads a number a pin holds fixed.
@@ -165,6 +164,7 @@ fn solve<S: Clone + Send + Sync + 'static>(
     DragSpec::new(move |context| {
         let build = build.clone();
         let view_fn = context.view_fn();
+        let probing = context.is_probing_candidates() && view_fn.is_pass_aware();
         let dragged = context.dragged().to_owned();
         let space = context.space().clone();
         let steps = steps.clone();
@@ -178,7 +178,7 @@ fn solve<S: Clone + Send + Sync + 'static>(
             let (solution, evaluation) = minimize(&values, &steps, |candidate| {
                 let state = build(candidate);
                 let cost = view_fn
-                    .call(&state)
+                    .call_in(&state, EvalPass::Probe)
                     .world_position(&dragged)
                     .map_or(f32::INFINITY, |anchor| {
                         space.project_point(anchor).distance_squared(pointer.point)
@@ -195,11 +195,20 @@ fn solve<S: Clone + Send + Sync + 'static>(
             });
             values = solution;
             let drop_state = build(&values);
-            Frame::new(
-                view_fn.call(&drop_state),
-                drop_state,
-                evaluation.cost.sqrt(),
-            )
+            if probing {
+                Frame::new(
+                    view_fn.call_in(&drop_state, EvalPass::Probe),
+                    drop_state,
+                    evaluation.cost.sqrt(),
+                )
+                .mark_probed_dynamic_preview()
+            } else {
+                Frame::new(
+                    view_fn.call_in(&drop_state, EvalPass::InteractiveDrag),
+                    drop_state,
+                    evaluation.cost.sqrt(),
+                )
+            }
         })
     })
 }

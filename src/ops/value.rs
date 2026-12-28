@@ -239,7 +239,7 @@ where
         let state = context.start_state().clone();
         let space = context.space().clone();
         let anchor = context
-            .anchor_in(&context.render(&state))
+            .anchor_in(&context.probe(&state))
             .map_or(space.origin(), |anchor| space.project_point(anchor));
         let mut measure = start.call(&space, anchor, context.grab_offset());
         let apply = apply.clone();

@@ -86,6 +86,36 @@ Flat `Polygon2d::to_shape` nodes use triangle-level outline picking, so pointer 
 - Interactive Bezier stroke caps/joins and dumbbell offset pinch-off lab: `cargo run --example stroke_and_offset_lab --features shapes-2d`.
 - Live 2D boolean and offset profiles extruded into beveled 3D solids: `cargo run --example cookie_cutter_3d --features shapes-3d`.
 
+## GPU-Instanced Nodes (`ViewNode::instanced`) and `MeshData`
+
+When a scene scatters hundreds or thousands of repeated shapes, store per-instance transforms and `Style` attributes inside a `BatchInstances` Bevy asset and render the whole group as a single `ViewNode::instanced` entity backed by `bevy_gradmesh::InstancedBatchData`:
+
+```rust
+use bevy::prelude::*;
+use bevy_composable_dragging::{BatchInstance, BatchInstances, InstancedBatch, ViewNode};
+use bevy_gradmesh::{Shape, ShapeDetail, Style};
+
+let style = Style::dual_directional_up(Color::srgb(0.12, 0.45, 0.55), Color::srgb(0.45, 0.88, 0.72));
+let records: Vec<BatchInstance> = (0..256)
+    .map(|i| {
+        let x = (i % 16) as f32 * 0.4 - 3.0;
+        let z = (i / 16) as f32 * 0.4 - 3.0;
+        BatchInstance::with_style(Transform::from_xyz(x, 0.0, z), &style)
+    })
+    .collect();
+
+let batch = InstancedBatch::add(
+    &mut batch_assets,
+    Shape::cone(0.12, 0.45, ShapeDetail::Low),
+    records,
+);
+let _node = ViewNode::<()>::instanced("grove", batch);
+```
+
+Because `InstancedBatch` holds a `Handle<BatchInstances>`, cloning and comparing batches across speculative views runs in O(1), and the owning `ViewNode`'s world transform and effective opacity compose into every uploaded instance. Pass an `InstancedMesh::Mesh(mesh_geom)` (built from `bevy_gradmesh::MeshData::to_bevy_mesh()` and `MeshGeometry::add`) to instance custom procedural meshes with zero custom WGSL.
+
+- Pass-aware 3D courtyard with 256 GPU-instanced crystals and Draft-to-Final `MeshData` handle swaps: `cargo run --example instanced_grove --features shapes-3d`.
+
 *Towers of Hanoi in 3D where each gradmesh disk blends its gradient style as you drag it between pegs. Run `cargo run --example gradient_hanoi_3d --features shapes-3d`.*
 
 *A 2D Kanban board using flat gradmesh cards whose gradient styles blend across columns. Run `cargo run --example gradient_kanban_2d --features shapes-2d`.*

@@ -209,6 +209,10 @@ impl DragPlane {
     }
 }
 
+/// Default maximum number of idle, scene-free entities kept warm in [`NodeEntities`](crate::NodeEntities)'s
+/// recycle pool.
+pub(crate) const DEFAULT_MAX_POOLED_ENTITIES: usize = 256;
+
 /// Per-state runtime configuration inserted by [`DraggablePlugin<S>`](crate::DraggablePlugin).
 ///
 /// Scoping [`Rendering`], [`DragPlane`], [`TouchConfig`], and (with `gradmesh`)
@@ -227,6 +231,7 @@ pub struct DraggableConfig<S: 'static> {
     pointer_hit_slop: Option<PointerHitSlop>,
     #[cfg(feature = "gradmesh")]
     render_config: Option<RenderConfig>,
+    max_pooled_entities: usize,
     marker: PhantomData<fn() -> S>,
 }
 
@@ -237,7 +242,8 @@ impl<S: 'static> Default for DraggableConfig<S> {
 }
 
 impl<S: 'static> DraggableConfig<S> {
-    /// Creates a per-state configuration with default [`Rendering::Spatial`] and unset overrides.
+    /// Creates a per-state configuration with default [`Rendering::Spatial`], pool cap `256`,
+    /// and unset overrides.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -247,6 +253,7 @@ impl<S: 'static> DraggableConfig<S> {
             pointer_hit_slop: None,
             #[cfg(feature = "gradmesh")]
             render_config: None,
+            max_pooled_entities: DEFAULT_MAX_POOLED_ENTITIES,
             marker: PhantomData,
         }
     }
@@ -342,6 +349,32 @@ impl<S: 'static> DraggableConfig<S> {
     #[cfg(feature = "gradmesh")]
     pub fn set_render_config(&mut self, config: RenderConfig) {
         self.render_config = Some(config);
+    }
+
+    /// Maximum number of idle, scene-free entities kept warm in [`NodeEntities`](crate::NodeEntities)'s
+    /// recycle pool. Default is `256`.
+    #[must_use]
+    pub fn max_pooled_entities(&self) -> usize {
+        self.max_pooled_entities
+    }
+
+    /// Sets the maximum recycle pool capacity for state `S` (builder form). Setting `0` disables
+    /// entity pooling so removed nodes despawn immediately.
+    #[must_use]
+    pub fn with_max_pooled_entities(mut self, max: usize) -> Self {
+        self.max_pooled_entities = max;
+        self
+    }
+
+    /// Updates the maximum recycle pool capacity for state `S` at runtime.
+    pub fn set_max_pooled_entities(&mut self, max: usize) {
+        self.max_pooled_entities = max;
+    }
+
+    /// Resolves the effective recycle pool cap for `S`, defaulting to `256`.
+    #[must_use]
+    pub(crate) fn resolve_max_pooled_entities(config: Option<&Self>) -> usize {
+        config.map_or(DEFAULT_MAX_POOLED_ENTITIES, Self::max_pooled_entities)
     }
 
     /// Resolves the effective [`DragPlane`] for `S`, falling back to `global` then default.

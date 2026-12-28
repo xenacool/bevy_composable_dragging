@@ -7,10 +7,12 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::ecs::entity::Entities;
 use bevy::prelude::*;
 
+#[cfg(feature = "gradmesh")]
+use crate::core::View;
 use crate::core::{NodeId, ViewNode};
 use crate::geometry::Geometry;
 #[cfg(feature = "gradmesh")]
-use crate::geometry::RenderConfig;
+use crate::geometry::{BatchInstances, RenderConfig};
 use crate::rendering::{NodeMaterial, Rendering};
 use crate::runtime::config::DraggableConfig;
 use crate::runtime::model::DragModel;
@@ -34,6 +36,37 @@ impl NodeVisibility {
     }
 }
 
+/// Tracks the last `InstancedBatchData` state uploaded for an instanced node.
+#[cfg(feature = "gradmesh")]
+#[derive(Clone, Copy, PartialEq)]
+enum InstancedUpload {
+    None,
+    Hidden,
+    Visible(Transform),
+}
+
+#[cfg(feature = "gradmesh")]
+impl InstancedUpload {
+    fn for_view<S>(view: &View<S>, node: &ViewNode<S>) -> Self {
+        if !node.geometry.is_instanced() {
+            Self::None
+        } else if view.is_effectively_visible(&node.id) {
+            Self::Visible(view.world_transform(&node.id).unwrap_or(node.transform))
+        } else {
+            Self::Hidden
+        }
+    }
+}
+
+struct NodeSync<'a, S> {
+    node: &'a ViewNode<S>,
+    opacity: f32,
+    parent: Option<NodeId>,
+    mode: Rendering,
+    #[cfg(feature = "gradmesh")]
+    upload: InstancedUpload,
+}
+
 /// Marks the entity that renders the view node with the given id.
 #[derive(Component)]
 pub struct DragNode<S: 'static> {
@@ -43,21 +76,17 @@ pub struct DragNode<S: 'static> {
     color: LinearRgba,
     #[cfg(feature = "gradmesh")]
     style: Option<bevy_gradmesh::Style>,
-    /// The opacity the node was drawn with, multiplied through its ancestors.
     opacity: f32,
     casts_shadow: bool,
-    /// Whether the pointer can hit the entity.
     pickable: bool,
-    /// Declarative and preview-removal visibility state.
     visibility: NodeVisibility,
-    /// The rendering mode the entity was drawn with.
     mode: Rendering,
-    /// The render layer of the entity.
     layer: usize,
-    /// How material components on the entity are managed.
     material: NodeMaterial,
-    /// Whether the scene of the node is on the entity.
-    scene: SceneState,
+    #[cfg(feature = "gradmesh")]
+    instanced_upload: InstancedUpload,
+    memo: Option<(u64, usize)>,
+    scene_applied: bool,
     state: PhantomData<fn() -> S>,
 }
 
@@ -67,26 +96,69 @@ impl<S: 'static> DragNode<S> {
     pub fn id(&self) -> &str {
         self.id.as_ref()
     }
-}
 
-/// Whether the scene of a node is on its entity.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SceneState {
-    /// The settled view has no scene for the node yet, so there is none to apply.
-    Waiting,
-    /// The scene is on the entity.
-    Applied,
-}
+    fn sync_fields(&mut self, spec: &NodeSync<'_, S>) {
+        self.geometry.clone_from(&spec.node.geometry);
+        self.color = spec.node.color;
+        self.opacity = spec.opacity;
+        self.casts_shadow = spec.node.casts_shadow;
+        self.pickable = spec.node.pickable;
+        self.mode = spec.mode;
+        self.layer = spec.node.layer;
+        self.material.clone_from(&spec.node.material);
+        #[cfg(feature = "gradmesh")]
+        {
+            self.style.clone_from(&spec.node.style);
+            self.instanced_upload = spec.upload;
+        }
+    }
 
-/// Maximum number of idle, scene-free entities kept warm in [`NodeEntities`]'s recycle pool.
-const MAX_POOLED_ENTITIES: usize = 256;
+    fn look_changed(&self, spec: &NodeSync<'_, S>) -> bool {
+        #[cfg(feature = "gradmesh")]
+        let style_diff = self.style != spec.node.style;
+        #[cfg(not(feature = "gradmesh"))]
+        let style_diff = false;
+        self.geometry != spec.node.geometry
+            || self.color != spec.node.color
+            || style_diff
+            || (self.opacity - spec.opacity).abs() > f32::EPSILON
+            || self.casts_shadow != spec.node.casts_shadow
+            || self.pickable != spec.node.pickable
+            || self.mode != spec.mode
+            || self.layer != spec.node.layer
+            || self.material != spec.node.material
+    }
+
+    fn matches_memo(&self, spec: &NodeSync<'_, S>) -> bool {
+        #[cfg(feature = "gradmesh")]
+        let instanced_ok = !spec.node.subtree.has_instanced
+            || (spec.node.subtree.len == 1 && self.instanced_upload == spec.upload);
+        #[cfg(not(feature = "gradmesh"))]
+        let instanced_ok = true;
+        spec.node
+            .memo_key
+            .is_some_and(|key| self.memo == Some((key, spec.node.subtree.len)))
+            && self.parent == spec.parent
+            && (self.opacity - spec.opacity).abs() <= f32::EPSILON
+            && self.visibility.declared == spec.node.visible
+            && !self.visibility.hidden_by_preview
+            && instanced_ok
+    }
+}
 
 /// Maps node ids to the entities that render them, with an internal recycle pool for dynamic
 /// views that add and remove scene-free node ids across frames.
 #[derive(Resource)]
 pub struct NodeEntities<S: 'static> {
     active: HashMap<NodeId, Entity>,
+    roots: Vec<Entity>,
     pool: Vec<Entity>,
+    hidden_dragged: Option<Entity>,
+    last_default_rendering: Option<Rendering>,
+    #[cfg(feature = "gradmesh")]
+    last_render_config: Option<RenderConfig>,
+    last_sync_visited: usize,
+    last_sync_skipped: usize,
     marker: PhantomData<fn() -> S>,
 }
 
@@ -94,7 +166,14 @@ impl<S> Default for NodeEntities<S> {
     fn default() -> Self {
         Self {
             active: HashMap::new(),
+            roots: Vec::new(),
             pool: Vec::new(),
+            hidden_dragged: None,
+            last_default_rendering: None,
+            #[cfg(feature = "gradmesh")]
+            last_render_config: None,
+            last_sync_visited: 0,
+            last_sync_skipped: 0,
             marker: PhantomData,
         }
     }
@@ -129,10 +208,60 @@ impl<S: 'static> NodeEntities<S> {
     pub fn pooled_len(&self) -> usize {
         self.pool.len()
     }
+
+    /// Number of `ViewNode`s actively visited during the last `sync_nodes` pass.
+    #[must_use]
+    pub fn last_sync_visited(&self) -> usize {
+        self.last_sync_visited
+    }
+
+    /// Number of `ViewNode`s skipped in O(1) via matching `memo_key` subtrees during the last pass.
+    #[must_use]
+    pub fn last_sync_skipped(&self) -> usize {
+        self.last_sync_skipped
+    }
+
+    fn live_entity(&self, id: &str, all_entities: &Entities) -> Option<Entity> {
+        self.active
+            .get(id)
+            .copied()
+            .filter(|e| all_entities.contains(*e))
+    }
 }
 
-/// The picking behavior of a node: hit as usual when pickable and declaratively visible, or
-/// ignored by the pointer altogether.
+fn resolve_parent_opacity<'a, S>(
+    node: &'a ViewNode<S>,
+    view_nodes: &'a [ViewNode<S>],
+    opacities: &HashMap<&'a str, f32>,
+    lazy_index: &mut Option<HashMap<&'a str, usize>>,
+) -> (Option<NodeId>, f32) {
+    let Some(parent_id) = node.parent.as_deref() else {
+        return (None, 1.0);
+    };
+    if let Some(&opacity) = opacities.get(parent_id) {
+        return (node.parent.clone(), opacity);
+    }
+    let index = lazy_index.get_or_insert_with(|| {
+        view_nodes.iter().enumerate().map(|(i, n)| (n.id.as_ref(), i)).collect()
+    });
+    if !index.contains_key(parent_id) {
+        return (None, 1.0);
+    }
+    let (mut total, mut cur) = (1.0, parent_id);
+    for _ in 0..view_nodes.len() {
+        if let Some(&cached) = opacities.get(cur) {
+            return (node.parent.clone(), total * cached);
+        }
+        let ancestor = &view_nodes[index[cur]];
+        total *= ancestor.opacity;
+        let Some(p) = ancestor.parent.as_deref().filter(|p| index.contains_key(*p)) else {
+            break;
+        };
+        cur = p;
+    }
+    (node.parent.clone(), total)
+}
+
 fn pickable(pickable: bool, visible: bool) -> Pickable {
     if pickable && visible {
         Pickable::default()
@@ -141,259 +270,299 @@ fn pickable(pickable: bool, visible: bool) -> Pickable {
     }
 }
 
-/// Whether the gradient style of `node` differs from the one it was drawn with.
-fn style_changed<S: 'static>(marker: &DragNode<S>, node: &ViewNode<S>) -> bool {
+struct SyncContext<'a, 'w, 's, 'lw> {
+    commands: &'a mut Commands<'w, 's>,
+    looks: &'a mut Looks<'lw>,
+    settled: &'a HashMap<&'a str, &'a crate::core::SceneFactory>,
     #[cfg(feature = "gradmesh")]
-    return marker.style != node.style;
-    #[cfg(not(feature = "gradmesh"))]
-    {
-        let _ = (marker, node);
-        false
-    }
+    render_config: RenderConfig,
+    #[cfg(feature = "gradmesh")]
+    render_config_changed: bool,
+    #[cfg(feature = "gradmesh")]
+    batch_instances: Option<&'a Assets<BatchInstances>>,
+    reparent: Vec<(Entity, Option<NodeId>)>,
 }
 
-fn look_changed<S>(
-    marker: &DragNode<S>,
-    node: &ViewNode<S>,
-    opacity: f32,
-    mode: Rendering,
-) -> bool {
-    marker.geometry != node.geometry
-        || marker.color != node.color
-        || style_changed(marker, node)
-        || (marker.opacity - opacity).abs() > f32::EPSILON
-        || marker.casts_shadow != node.casts_shadow
-        || marker.pickable != node.pickable
-        || marker.mode != mode
-        || marker.layer != node.layer
-        || marker.material != node.material
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "cohesive per-node ECS update helper factored out of sync_nodes"
-)]
-fn update_existing_node<S: Clone + Send + Sync + 'static>(
-    commands: &mut Commands,
-    looks: &mut Looks,
-    settled: &HashMap<&str, &ViewNode<S>>,
-    entity: Entity,
-    marker: &mut DragNode<S>,
-    transform: &mut Transform,
-    node: &ViewNode<S>,
-    opacity: f32,
-    parent: Option<NodeId>,
-    mode: Rendering,
-    #[cfg(feature = "gradmesh")] render_config: RenderConfig,
-    reparent: &mut Vec<(Entity, Option<NodeId>)>,
-) {
-    if *transform != node.transform {
-        *transform = node.transform;
+impl SyncContext<'_, '_, '_, '_> {
+    fn apply_visuals<S: Clone + Send + Sync + 'static>(
+        &mut self,
+        entity: Entity,
+        prev_material: Option<&NodeMaterial>,
+        spec: &NodeSync<'_, S>,
+        update_mesh: bool,
+    ) {
+        let mut ec = self.commands.entity(entity);
+        #[cfg(feature = "gradmesh")]
+        if let Geometry::Instanced(batch) = &spec.node.geometry {
+            let (world, visible) = match spec.upload {
+                InstancedUpload::Visible(t) => (t, true),
+                InstancedUpload::Hidden | InstancedUpload::None => (Transform::IDENTITY, false),
+            };
+            self.looks.apply_instanced(
+                &mut ec,
+                prev_material,
+                batch,
+                self.batch_instances,
+                world,
+                spec.opacity,
+                visible,
+            );
+            return;
+        }
+        if update_mesh {
+            self.looks
+                .apply_mesh(&mut ec, &spec.node.geometry, spec.mode);
+        }
+        self.looks.sync_material(
+            &mut ec,
+            prev_material,
+            spec.node,
+            spec.opacity,
+            spec.mode,
+            #[cfg(feature = "gradmesh")]
+            self.render_config,
+        );
     }
-    let visibility_changed =
-        marker.visibility.hidden_by_preview || marker.visibility.declared != node.visible;
-    if visibility_changed {
-        let declared_changed = marker.visibility.declared != node.visible;
-        marker.visibility = NodeVisibility {
+
+    fn update_existing<S: Clone + Send + Sync + 'static>(
+        &mut self,
+        entity: Entity,
+        marker: &mut DragNode<S>,
+        transform: &mut Transform,
+        spec: &NodeSync<'_, S>,
+    ) {
+        let node = spec.node;
+        if *transform != node.transform {
+            *transform = node.transform;
+        }
+        let next_vis = NodeVisibility {
             declared: node.visible,
             hidden_by_preview: false,
         };
-        let mut entity_commands = commands.entity(entity);
-        entity_commands.insert(marker.visibility.to_bevy());
-        if declared_changed {
-            entity_commands.insert(pickable(node.pickable, node.visible));
+        if marker.visibility != next_vis {
+            let declared_changed = marker.visibility.declared != node.visible;
+            marker.visibility = next_vis;
+            let mut ec = self.commands.entity(entity);
+            ec.insert(next_vis.to_bevy());
+            if declared_changed {
+                ec.insert(pickable(node.pickable, node.visible));
+            }
         }
-    }
-    // A node that first showed up in a preview the settled view has no scene for gets it once the
-    // settled view has one, and what the engine writes is written over it again.
-    if marker.scene == SceneState::Waiting
-        && let Some(scene) = settled
-            .get(node.id.as_ref())
-            .and_then(|settled_node| settled_node.scene.as_ref())
-    {
-        let apply = scene();
-        commands
-            .entity(entity)
-            .queue(move |mut entity: EntityWorldMut| apply(&mut entity))
-            .insert(node.transform);
-        marker.scene = SceneState::Applied;
-    }
-    if look_changed(marker, node, opacity, mode) {
-        let mut entity_commands = commands.entity(entity);
-        if marker.geometry != node.geometry || marker.mode != mode {
-            looks.apply_mesh(&mut entity_commands, &node.geometry, mode);
+        if !marker.scene_applied
+            && let Some(scene) = self.settled.get(node.id.as_ref())
+        {
+            let apply = scene();
+            self.commands
+                .entity(entity)
+                .queue(move |mut e: EntityWorldMut| apply(&mut e))
+                .insert(node.transform);
+            marker.scene_applied = true;
         }
-        if marker.layer != node.layer {
-            entity_commands.insert(RenderLayers::layer(node.layer));
-        }
-        looks.sync_material(
-            &mut entity_commands,
-            Some(&marker.material),
-            node,
-            opacity,
-            mode,
-            #[cfg(feature = "gradmesh")]
-            render_config,
-        );
-        marker.geometry.clone_from(&node.geometry);
-        marker.color = node.color;
-        marker.opacity = opacity;
-        marker.casts_shadow = node.casts_shadow;
-        if marker.pickable != node.pickable {
-            entity_commands.insert(pickable(node.pickable, node.visible));
-            marker.pickable = node.pickable;
-        }
-        marker.mode = mode;
-        marker.layer = node.layer;
-        marker.material.clone_from(&node.material);
-        #[cfg(feature = "gradmesh")]
-        marker.style.clone_from(&node.style);
-    }
-    if marker.parent != parent {
-        marker.parent.clone_from(&parent);
-        reparent.push((entity, parent));
-    }
-}
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "cohesive node spawn/recycle helper factored out of sync_nodes"
-)]
-fn spawn_or_recycle_node<S: Clone + Send + Sync + 'static>(
-    commands: &mut Commands,
-    all_entities: &Entities,
-    entities: &mut NodeEntities<S>,
-    looks: &mut Looks,
-    settled: &HashMap<&str, &ViewNode<S>>,
-    node: &ViewNode<S>,
-    opacity: f32,
-    parent: Option<NodeId>,
-    mode: Rendering,
-    #[cfg(feature = "gradmesh")] render_config: RenderConfig,
-    reparent: &mut Vec<(Entity, Option<NodeId>)>,
-) {
-    let scene = settled
-        .get(node.id.as_ref())
-        .and_then(|settled_node| settled_node.scene.as_ref());
-    let next_visibility = NodeVisibility {
-        declared: node.visible,
-        hidden_by_preview: false,
-    };
-    let recycled = loop {
-        let Some(candidate) = entities.pool.pop() else {
-            break None;
+        let (was_instanced, now_instanced) =
+            (marker.geometry.is_instanced(), node.geometry.is_instanced());
+        #[cfg(feature = "gradmesh")]
+        let instanced_changed = now_instanced
+            && (!was_instanced
+                || marker.geometry != node.geometry
+                || marker.instanced_upload != spec.upload
+                || (marker.opacity - spec.opacity).abs() > f32::EPSILON);
+        #[cfg(feature = "gradmesh")]
+        let config_refresh =
+            !now_instanced && self.render_config_changed && node.geometry.is_gradient();
+        #[cfg(not(feature = "gradmesh"))]
+        let (instanced_changed, config_refresh) = (false, false);
+
+        if was_instanced != now_instanced
+            || instanced_changed
+            || config_refresh
+            || marker.look_changed(spec)
+        {
+            let mut ec = self.commands.entity(entity);
+            if marker.layer != node.layer {
+                ec.insert(RenderLayers::layer(node.layer));
+            }
+            if marker.pickable != node.pickable {
+                ec.insert(pickable(node.pickable, node.visible));
+            }
+            if was_instanced && !now_instanced {
+                Looks::remove_instanced(&mut ec);
+            }
+            if !now_instanced || instanced_changed {
+                let prev = (!was_instanced || now_instanced).then_some(&marker.material);
+                let update_mesh =
+                    was_instanced || marker.geometry != node.geometry || marker.mode != spec.mode;
+                self.apply_visuals(entity, prev, spec, update_mesh);
+            }
+            marker.sync_fields(spec);
+        }
+        marker.memo = node.memo_key.map(|k| (k, node.subtree.len));
+        if marker.parent != spec.parent {
+            marker.parent.clone_from(&spec.parent);
+            self.reparent.push((entity, spec.parent.clone()));
+        }
+    }
+
+    fn spawn_or_recycle<S: Clone + Send + Sync + 'static>(
+        &mut self,
+        all_entities: &Entities,
+        entities: &mut NodeEntities<S>,
+        spec: &NodeSync<'_, S>,
+    ) -> Entity {
+        let node = spec.node;
+        let scene = self.settled.get(node.id.as_ref()).copied();
+        let next_visibility = NodeVisibility {
+            declared: node.visible,
+            hidden_by_preview: false,
         };
-        if all_entities.contains(candidate) {
-            break Some(candidate);
+        let recycled =
+            std::iter::from_fn(|| entities.pool.pop()).find(|e| all_entities.contains(*e));
+        let mut ec = if let Some(e) = recycled {
+            self.commands.entity(e)
+        } else {
+            self.commands.spawn_empty()
+        };
+        if let Some(scene) = scene {
+            let apply = scene();
+            ec.queue(move |mut e: EntityWorldMut| apply(&mut e));
         }
-    };
-    let mut entity_commands = if let Some(entity) = recycled {
-        commands.entity(entity)
-    } else {
-        commands.spawn_empty()
-    };
-    // The scene goes on first, so that what the engine writes is written over it.
-    if let Some(scene) = scene {
-        let apply = scene();
-        entity_commands.queue(move |mut entity: EntityWorldMut| apply(&mut entity));
-    }
-    entity_commands.insert((
-        Name::new(node.id.to_string()),
-        node.transform,
-        DragNode::<S> {
-            id: node.id.clone(),
-            parent: parent.clone(),
-            geometry: node.geometry.clone(),
-            color: node.color,
-            #[cfg(feature = "gradmesh")]
-            style: node.style.clone(),
-            opacity,
-            casts_shadow: node.casts_shadow,
-            pickable: node.pickable,
-            visibility: next_visibility,
-            mode,
-            layer: node.layer,
-            material: node.material.clone(),
-            scene: if scene.is_some() {
-                SceneState::Applied
-            } else {
-                SceneState::Waiting
+        ec.insert((
+            Name::new(node.id.to_string()),
+            node.transform,
+            DragNode::<S> {
+                id: node.id.clone(),
+                parent: spec.parent.clone(),
+                geometry: node.geometry.clone(),
+                color: node.color,
+                #[cfg(feature = "gradmesh")]
+                style: node.style.clone(),
+                opacity: spec.opacity,
+                casts_shadow: node.casts_shadow,
+                pickable: node.pickable,
+                visibility: next_visibility,
+                mode: spec.mode,
+                layer: node.layer,
+                material: node.material.clone(),
+                #[cfg(feature = "gradmesh")]
+                instanced_upload: spec.upload,
+                memo: node.memo_key.map(|k| (k, node.subtree.len)),
+                scene_applied: scene.is_some(),
+                state: PhantomData,
             },
-            state: PhantomData,
-        },
-        next_visibility.to_bevy(),
-        RenderLayers::layer(node.layer),
-        pickable(node.pickable, node.visible),
-    ));
-    looks.apply_mesh(&mut entity_commands, &node.geometry, mode);
-    looks.sync_material(
-        &mut entity_commands,
-        None,
-        node,
-        opacity,
-        mode,
-        #[cfg(feature = "gradmesh")]
-        render_config,
-    );
-    let entity = entity_commands.id();
-    entities.active.insert(node.id.clone(), entity);
-    if parent.is_some() {
-        reparent.push((entity, parent));
+            next_visibility.to_bevy(),
+            RenderLayers::layer(node.layer),
+            pickable(node.pickable, node.visible),
+        ));
+        let entity = ec.id();
+        self.apply_visuals(entity, None, spec, true);
+        entities.active.insert(node.id.clone(), entity);
+        if spec.parent.is_some() {
+            self.reparent.push((entity, spec.parent.clone()));
+        }
+        entity
+    }
+
+    fn apply_reparent<S: 'static>(self, entities: &NodeEntities<S>) {
+        for (entity, parent) in self.reparent {
+            match parent.and_then(|p| entities.active.get(&p).copied()) {
+                Some(parent) => self.commands.entity(entity).insert(ChildOf(parent)),
+                None => self.commands.entity(entity).remove::<ChildOf>(),
+            };
+        }
     }
 }
 
-fn retire_missing_nodes<S: Clone + Send + Sync + 'static>(
+#[cfg(feature = "gradmesh")]
+type InstancedQuery<'w, 's, S> =
+    Query<'w, 's, &'static mut bevy_gradmesh::InstancedBatchData, With<DragNode<S>>>;
+
+fn collect_stale_entities(
+    prev_roots: Vec<Entity>,
+    visited: &[Entity],
+    children: &Query<&Children>,
+    live: &HashSet<Entity>,
+) -> HashSet<Entity> {
+    let mut walk: Vec<Entity> = prev_roots
+        .into_iter()
+        .filter(|r| !live.contains(r))
+        .collect();
+    let push_dead = |walk: &mut Vec<Entity>, parent: Entity| {
+        if let Ok(kids) = children.get(parent) {
+            walk.extend(kids.iter().filter(|c| !live.contains(c)));
+        }
+    };
+    for &parent in visited {
+        push_dead(&mut walk, parent);
+    }
+    let mut stale = HashSet::new();
+    while let Some(entity) = walk.pop() {
+        if stale.insert(entity) {
+            push_dead(&mut walk, entity);
+        }
+    }
+    stale
+}
+
+fn retire_stale_nodes<S: Clone + Send + Sync + 'static>(
     commands: &mut Commands,
     entities: &mut NodeEntities<S>,
     nodes: &mut Query<(&mut DragNode<S>, &mut Transform)>,
-    ids: &HashSet<&str>,
+    #[cfg(feature = "gradmesh")] instanced_batches: &mut InstancedQuery<'_, '_, S>,
+    stale: &HashSet<Entity>,
     dragged: Option<&str>,
-) {
-    // The entity being dragged keeps receiving pointer events, so it must outlive a preview that
-    // removes its node (for example while hovering a trash bin). It is hidden instead.
-    let mut to_despawn = Vec::new();
-    let mut to_pool = Vec::new();
-    let pooled_now = entities.pool.len();
-    entities.active.retain(|id, entity| {
-        if ids.contains(id.as_ref()) {
-            return true;
-        }
-        if dragged == Some(id.as_ref()) {
-            if let Ok((mut marker, _)) = nodes.get_mut(*entity)
-                && !marker.visibility.hidden_by_preview
-            {
+    max_pooled: usize,
+) -> Option<(Entity, bool)> {
+    let mut kept_dragged = None;
+    for &entity in stale {
+        let Ok((mut marker, _)) = nodes.get_mut(entity) else {
+            continue;
+        };
+        if dragged == Some(marker.id.as_ref()) {
+            let mut ec = commands.entity(entity);
+            if !marker.visibility.hidden_by_preview {
                 marker.visibility.hidden_by_preview = true;
-                commands.entity(*entity).insert(Visibility::Hidden);
+                ec.insert(Visibility::Hidden);
+                #[cfg(feature = "gradmesh")]
+                if marker.geometry.is_instanced() {
+                    marker.instanced_upload = InstancedUpload::Hidden;
+                    if let Ok(mut batch) = instanced_batches.get_mut(entity) {
+                        batch.instance_count = 0;
+                        batch.transforms.clear();
+                        batch.properties.clear();
+                        batch.dirty = true;
+                    }
+                }
             }
-            return true;
+            if marker
+                .parent
+                .as_ref()
+                .is_some_and(|p| entities.active.get(p).is_none_or(|pe| stale.contains(pe)))
+            {
+                marker.parent = None;
+                ec.remove::<ChildOf>();
+            }
+            kept_dragged = Some((entity, marker.parent.is_none()));
+            continue;
         }
-        if let Ok((marker, _)) = nodes.get(*entity)
-            && marker.scene == SceneState::Waiting
-            && pooled_now + to_pool.len() < MAX_POOLED_ENTITIES
-        {
-            let mut entity_commands = commands.entity(*entity);
-            // Detach before any former parent is despawned, remove `DragNode<S>` and `Name` so
-            // active queries never match parked entities, and strip meshes/materials so unused
-            // assets still free cleanly.
-            entity_commands
-                .remove::<(DragNode<S>, ChildOf, Name)>()
+        if entities.active.get(&marker.id) == Some(&entity) {
+            entities.active.remove(&marker.id);
+        }
+        if !marker.scene_applied && entities.pool.len() < max_pooled {
+            let mut ec = commands.entity(entity);
+            ec.remove::<(DragNode<S>, ChildOf, Name)>()
                 .insert((Visibility::Hidden, Pickable::IGNORE));
-            Looks::remove_mesh(&mut entity_commands);
-            Looks::remove_managed_materials(&mut entity_commands);
+            Looks::remove_mesh(&mut ec);
+            Looks::remove_managed_materials(&mut ec);
+            Looks::remove_instanced(&mut ec);
             if let NodeMaterial::Custom(prev_custom) = &marker.material {
-                prev_custom.remove(&mut entity_commands);
+                prev_custom.remove(&mut ec);
             }
-            to_pool.push(*entity);
-            return false;
+            entities.pool.push(entity);
+        } else {
+            commands.entity(entity).try_despawn();
         }
-        to_despawn.push(*entity);
-        false
-    });
-    entities.pool.extend(to_pool);
-    for entity in to_despawn {
-        // A node whose ancestor is removed too goes down with it, so its entity may already be gone.
-        commands.entity(entity).try_despawn();
     }
+    kept_dragged
 }
 
 /// Spawns, updates and despawns entities so they show the current view.
@@ -405,85 +574,179 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
     mut entities: ResMut<NodeEntities<S>>,
     mut looks: Looks,
     mut nodes: Query<(&mut DragNode<S>, &mut Transform)>,
+    children_query: Query<&Children>,
+    #[cfg(feature = "gradmesh")] mut instanced_batches: InstancedQuery<'_, '_, S>,
+    #[cfg(feature = "gradmesh")] batch_instances: Option<Res<Assets<BatchInstances>>>,
 ) {
+    #[cfg(feature = "gradmesh")]
+    for mut batch in &mut instanced_batches {
+        if batch.dirty {
+            batch.dirty = false;
+        }
+    }
+
+    let max_pooled = DraggableConfig::resolve_max_pooled_entities(config.as_deref());
+    while entities.pool.len() > max_pooled
+        && let Some(entity) = entities.pool.pop()
+    {
+        commands.entity(entity).try_despawn();
+    }
+
     let config_changed =
         config.as_ref().is_some_and(DetectChanges::is_changed) || looks.global_config_changed();
     if !model.is_changed() && !config_changed {
         return;
     }
+
     let default_rendering =
         DraggableConfig::resolve_rendering(config.as_deref(), looks.global_rendering());
+    let rendering_changed =
+        entities.last_default_rendering.replace(default_rendering) != Some(default_rendering);
     #[cfg(feature = "gradmesh")]
     let render_config =
         DraggableConfig::resolve_render_config(config.as_deref(), looks.global_render_config());
-    let view = model.view();
-    let settled: HashMap<&str, &ViewNode<S>> = model
-        .settled_view()
-        .nodes()
-        .iter()
-        .map(|node| (node.id.as_ref(), node))
-        .collect();
-    let opacities = view.effective_opacities();
-    let ids: HashSet<&str> = view.nodes().iter().map(|node| node.id.as_ref()).collect();
-    let mut reparent: Vec<(Entity, Option<NodeId>)> = Vec::new();
+    #[cfg(feature = "gradmesh")]
+    let render_config_changed =
+        entities.last_render_config.replace(render_config) != Some(render_config);
+    #[cfg(not(feature = "gradmesh"))]
+    let render_config_changed = false;
 
-    for node in view.nodes() {
-        let opacity = opacities[node.id.as_ref()];
-        let parent = node
-            .parent
-            .clone()
-            .filter(|parent| ids.contains(parent.as_ref()));
-        let mode = looks.mode_of(node.rendering, default_rendering);
-        if let Some(entity) = entities.active.get(&node.id).copied() {
-            if let Ok((mut marker, mut transform)) = nodes.get_mut(entity) {
-                update_existing_node(
-                    &mut commands,
-                    &mut looks,
-                    &settled,
-                    entity,
-                    &mut marker,
-                    &mut transform,
-                    node,
-                    opacity,
-                    parent,
-                    mode,
-                    #[cfg(feature = "gradmesh")]
-                    render_config,
-                    &mut reparent,
-                );
-            }
-        } else {
-            spawn_or_recycle_node(
-                &mut commands,
-                all_entities,
-                &mut entities,
-                &mut looks,
-                &settled,
-                node,
-                opacity,
-                parent,
-                mode,
-                #[cfg(feature = "gradmesh")]
-                render_config,
-                &mut reparent,
-            );
+    let view = model.view();
+    let mut settled = HashMap::new();
+    let mut has_pending_scene = false;
+    for settled_node in model.settled_view().scene_nodes() {
+        if let Some(scene) = settled_node.scene.as_ref() {
+            settled.insert(settled_node.id.as_ref(), scene);
+        }
+        if let Some(&entity) = entities.active.get(&settled_node.id)
+            && let Ok((marker, _)) = nodes.get(entity)
+            && !marker.scene_applied
+        {
+            has_pending_scene = true;
         }
     }
 
-    // Re-parenting happens before despawning/pooling so children of removed nodes are not despawned.
-    for (entity, parent) in reparent {
-        match parent.and_then(|parent| entities.active.get(&parent).copied()) {
-            Some(parent) => commands.entity(entity).insert(ChildOf(parent)),
-            None => commands.entity(entity).remove::<ChildOf>(),
+    let force_full_sync = rendering_changed
+        || render_config_changed
+        || has_pending_scene
+        || entities.hidden_dragged.is_some()
+        || !view.has_memo_keys();
+
+    let (mut opacities, mut lazy_index) = (HashMap::new(), None);
+    let (mut live, mut visited_entities, mut next_roots) = (HashSet::new(), Vec::new(), Vec::new());
+    let (mut active_subtrees, mut visited, mut skipped) = (Vec::<(Entity, usize)>::new(), 0, 0);
+    let mut sync_ctx = SyncContext {
+        commands: &mut commands,
+        looks: &mut looks,
+        settled: &settled,
+        #[cfg(feature = "gradmesh")]
+        render_config,
+        #[cfg(feature = "gradmesh")]
+        render_config_changed,
+        #[cfg(feature = "gradmesh")]
+        batch_instances: batch_instances.as_deref(),
+        reparent: Vec::new(),
+    };
+
+    let view_nodes = view.nodes();
+    let mut index = 0usize;
+    while index < view_nodes.len() {
+        while active_subtrees.last().is_some_and(|&(_, end)| end <= index) {
+            active_subtrees.pop();
+        }
+        let node = &view_nodes[index];
+        let (parent, parent_opacity) =
+            resolve_parent_opacity(node, view_nodes, &opacities, &mut lazy_index);
+        let opacity = parent_opacity * node.opacity;
+        let parent_entity = parent
+            .as_deref()
+            .and_then(|p| entities.live_entity(p, all_entities));
+
+        if let Some(pe) = parent_entity
+            && !active_subtrees.iter().any(|&(e, _)| e == pe)
+        {
+            visited_entities.push(pe);
+            if let Ok((mut pm, _)) = nodes.get_mut(pe)
+                && pm.memo.is_some_and(|(_, len)| len > 1)
+            {
+                pm.memo = None;
+            }
+        }
+
+        opacities.insert(node.id.as_ref(), opacity);
+        let spec = NodeSync {
+            node,
+            opacity,
+            parent,
+            mode: Looks::mode_of(node.rendering, default_rendering),
+            #[cfg(feature = "gradmesh")]
+            upload: InstancedUpload::for_view(view, node),
         };
+        let existing = entities.live_entity(&node.id, all_entities);
+        let (entity, step) = if !force_full_sync
+            && node.memo_key.is_some()
+            && (spec.parent.is_none() || parent_entity.is_some())
+            && let Some(entity) = existing
+            && let Ok((marker, mut transform)) = nodes.get_mut(entity)
+            && marker.matches_memo(&spec)
+        {
+            if *transform == node.transform {
+                skipped += node.subtree.len;
+            } else {
+                *transform = node.transform;
+                visited += 1;
+                skipped += node.subtree.len.saturating_sub(1);
+            }
+            if node.subtree.len == 1 && children_query.get(entity).is_ok() {
+                visited_entities.push(entity);
+            }
+            (entity, node.subtree.len)
+        } else {
+            visited += 1;
+            let entity = if let Some(entity) = existing {
+                if let Ok((mut marker, mut transform)) = nodes.get_mut(entity) {
+                    sync_ctx.update_existing(entity, &mut marker, &mut transform, &spec);
+                }
+                entity
+            } else {
+                sync_ctx.spawn_or_recycle(all_entities, &mut entities, &spec)
+            };
+            visited_entities.push(entity);
+            if node.subtree.len > 1 {
+                active_subtrees.push((entity, index + node.subtree.len));
+            }
+            (entity, 1)
+        };
+        live.insert(entity);
+        if spec.parent.is_none() {
+            next_roots.push(entity);
+        }
+        index += step;
     }
-    retire_missing_nodes(
+
+    sync_ctx.apply_reparent(&entities);
+
+    let prev_roots = std::mem::take(&mut entities.roots);
+    let stale = collect_stale_entities(prev_roots, &visited_entities, &children_query, &live);
+    let kept_dragged = retire_stale_nodes(
         &mut commands,
         &mut entities,
         &mut nodes,
-        &ids,
+        #[cfg(feature = "gradmesh")]
+        &mut instanced_batches,
+        &stale,
         model.dragged_node(),
+        max_pooled,
     );
+    entities.hidden_dragged = kept_dragged.map(|(entity, is_root)| {
+        if is_root {
+            next_roots.push(entity);
+        }
+        entity
+    });
+    entities.roots = next_roots;
+    entities.last_sync_visited = visited;
+    entities.last_sync_skipped = skipped;
 }
 
 #[cfg(all(test, feature = "gradmesh"))]

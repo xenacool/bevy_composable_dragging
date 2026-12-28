@@ -32,6 +32,8 @@ Nodes handle several geometry types:
 | Star | `ViewNode::star(id, points, outer, inner)` | `gradmesh` |
 | SDF shape | `ViewNode::sdf(id, shape)` | `gradmesh` |
 | Custom mesh | `ViewNode::mesh(id, mesh_geometry)` | `pbr` |
+| External mesh + material | `ViewNode::mesh_with_material(id, mesh_geometry, material)` | `pbr` |
+| GPU-instanced batch | `ViewNode::instanced(id, instanced_batch)` | `gradmesh` |
 | Group | `ViewNode::group(id)` | `gradmesh` |
 
 ## Transforms and Hierarchy
@@ -142,7 +144,30 @@ ViewNode::sphere("gizmo-tip", 0.3).visible(show_tip)
 
 Setting `.visible(false)` sets `Visibility::Hidden` and `Pickable::IGNORE` while keeping the node's entity, mesh, material, and `with_scene` state intact; hidden nodes and their descendants are excluded from `View::hit_test` and `View::world_bounds()`.
 
-When views add and remove many scene-free nodes across frames (timeline ticks, search lists, grid cells), `sync_nodes` recycles departing scene-free entities from a bounded internal pool. Parked entities have `DragNode<S>`, `Name`, `ChildOf`, meshes, and materials stripped so active ECS queries ignore them and weak-`AssetId` materials still free cleanly. Nodes with `with_scene` components are always despawned normally so custom components never leak.
+When views add and remove many scene-free nodes across frames (timeline ticks, search lists, grid cells), `sync_nodes` recycles departing scene-free entities from a bounded internal pool (default cap `256`). Configure or disable the cap per plugin with `DraggablePlugin::with_max_pooled_entities(cap)` or `DraggableConfig::with_max_pooled_entities(cap)` (set `0` to despawn immediately). Parked entities have `DragNode<S>`, `Name`, `ChildOf`, meshes, and materials stripped so active ECS queries ignore them and weak-`AssetId` materials still free cleanly. Nodes with `with_scene` components are always despawned normally so custom components never leak.
+
+## Subtree Memoization (`push_subtree` and `memo_key`)
+
+Large scenes often change only one panel, room, or spline while hundreds of sibling nodes stay untouched. Tag a node with `.with_memo_key(key)` (any `Into<u64>`, including a `graph::Id`) and push its children inside `View::push_subtree`:
+
+```rust
+use bevy::prelude::*;
+use bevy_composable_dragging::{View, ViewNode};
+
+fn push_panel<S>(view: &mut View<S>, id: &str, content_hash: u64, pos: Vec2) {
+    let root = ViewNode::rectangle(id.to_owned(), Vec2::new(2.0, 1.2))
+        .at_xy(pos)
+        .with_memo_key(content_hash);
+    view.push_subtree(root, |v| {
+        // Children with `parent: None` attach to the subtree root automatically.
+        v.push(ViewNode::circle(format!("{id}-badge"), 0.25).at_xy(Vec2::new(0.7, 0.35)));
+    });
+}
+```
+
+`View::push_subtree` records the contiguous child span and folds any nested child `memo_key`s into the root key. When a node's key, parent, inherited opacity, and visibility match the previous frame, `sync_nodes` skips diffing its descendants in O(1) and updates only the root `Transform` if the whole subtree translated or rotated. Calling `View::get_mut` or `View::set_world_transform` on a descendant invalidates every enclosing subtree key automatically.
+
+Inspect how much work the last sync pass saved through `NodeEntities::last_sync_visited()` and `NodeEntities::last_sync_skipped()`. Run `cargo run --example memoized_mosaic --features gradmesh,shared-graph` to see live visited and skipped counts on a 12-panel board.
 
 Downstream ECS systems can inspect managed entities directly without scanning `Name` components:
 

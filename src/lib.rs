@@ -27,13 +27,13 @@ pub use anim::lerp::{blend_views, lerp_transform, lerp_views};
 pub use bevy_gradmesh::SdfMaterial2d;
 pub use constraint::Constraint;
 pub use core::{
-    Chaining, DragBehavior, DragContext, DragSpec, Frame, GIZMO_LAYER, Hit, NodeId, Presence,
-    View, ViewFn, ViewNode,
+    Chaining, DragBehavior, DragContext, DragSpec, EvalPass, Frame, GIZMO_LAYER, Hit, NodeId,
+    Presence, View, ViewFn, ViewNode,
 };
 #[cfg(feature = "pbr")]
 pub use geometry::MeshGeometry;
 #[cfg(feature = "gradmesh")]
-pub use geometry::RenderConfig;
+pub use geometry::{BatchInstance, BatchInstances, InstancedBatch, InstancedMesh, RenderConfig};
 pub use geometry::{Bounds, Geometry};
 pub use param::Param;
 pub use rendering::Rendering;

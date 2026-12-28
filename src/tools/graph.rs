@@ -61,6 +61,20 @@ use bevy::ecs::prelude::Resource;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Id(u32);
 
+impl Id {
+    /// Returns the raw integer index backing this interned node id.
+    #[must_use]
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+impl From<Id> for u64 {
+    fn from(id: Id) -> Self {
+        Self::from(id.0)
+    }
+}
+
 /// The number of the node, which names a use of it in a view.
 impl fmt::Display for Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

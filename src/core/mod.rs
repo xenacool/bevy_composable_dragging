@@ -7,16 +7,20 @@
 //! one cohesive module eliminates cross-module recursion while exposing a flat crate-root API.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use bevy::color::LinearRgba;
 use bevy::ecs::error::BevyError;
 use bevy::math::{Quat, Vec2, Vec3};
-use bevy::prelude::{Color, EntityWorldMut, Ray3d, Scene, Transform};
+use bevy::prelude::{Color, Ray3d, Scene, Transform};
 use bevy::scene::EntityWorldMutSceneExt;
 #[cfg(feature = "gradmesh")]
 use bevy_gradmesh::{SdfMaterial2d, Shape, ShapeDetail, Style};
 
+#[cfg(feature = "gradmesh")]
+use crate::geometry::InstancedBatch;
 #[cfg(feature = "pbr")]
 use crate::geometry::MeshGeometry;
 use crate::geometry::{Geometry, intersect, ray_point_distance_sq, to_local};
@@ -30,21 +34,15 @@ mod options;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use options::{SceneFactory, SubtreeMeta};
 pub use options::{
-    FloatingOptions, GIZMO_LAYER, Hit, NodeId, OverlayOptions, Presence, SnapOptions,
+    EvalPass, FloatingOptions, GIZMO_LAYER, Hit, NodeId, OverlayOptions, Presence, SnapOptions,
 };
+use options::{HitCandidate, ProbedPreview, non_negative_finite, prefixed_overlay_id};
 
 /// The radius of the sphere that stands in for a group, which is never seen.
 #[cfg(feature = "gradmesh")]
 const GROUP_RADIUS: f32 = 1e-3;
-
-/// What puts the scene of a node on its entity, built from the scene function of
-/// [`ViewNode::with_scene`].
-pub(crate) type SceneApplier = Box<dyn FnOnce(&mut EntityWorldMut) -> Result<(), BevyError> + Send>;
-
-/// Lazily builds the scene of a node, so the scene function only runs for a node that appears
-/// in the shown world and never for a speculative view.
-pub(crate) type SceneFactory = Box<dyn Fn() -> SceneApplier + Send + Sync>;
 
 /// A single element of a [`View`].
 ///
@@ -105,6 +103,10 @@ pub struct ViewNode<S> {
     /// mesh picking misses. `None` inherits the pointer's configured [`PointerHitSlop`] /
     /// [`TouchConfig`]; `Some(0.0)` opts this node out of slop picking.
     pub hit_slop_px: Option<f32>,
+    /// Optional content-hash or hash-consed subtree key (for example from `graph::Id`).
+    pub memo_key: Option<u64>,
+    /// Contiguous subtree span metadata populated by [`View::push`] / [`View::push_subtree`].
+    pub(crate) subtree: SubtreeMeta,
     /// How the renderer manages material components on this node's entity.
     pub(crate) material: NodeMaterial,
     /// The scene of the app that goes on the entity of the node when the node first appears (see
@@ -141,6 +143,8 @@ impl<S> ViewNode<S> {
             drag_space: None,
             click_lock: None,
             hit_slop_px: None,
+            memo_key: None,
+            subtree: SubtreeMeta::LEAF,
             material: NodeMaterial::Managed,
             scene: None,
         }
@@ -172,6 +176,25 @@ impl<S> ViewNode<S> {
     #[cfg(feature = "pbr")]
     pub fn mesh(id: impl Into<NodeId>, mesh: MeshGeometry) -> Self {
         Self::new(id, Geometry::Mesh(mesh))
+    }
+
+    /// Creates a node drawn with an application-supplied mesh and material handle pair, updating
+    /// `Mesh3d` and `MeshMaterial3d<M>` in place whenever either handle swaps (for example during
+    /// async Draft -> Final asset promotion).
+    #[cfg(feature = "pbr")]
+    pub fn mesh_with_material<M: bevy::pbr::Material>(
+        id: impl Into<NodeId>,
+        mesh: MeshGeometry,
+        material: bevy::asset::Handle<M>,
+    ) -> Self {
+        Self::mesh(id, mesh).with_material(material)
+    }
+
+    /// Creates a single `ViewNode` backed by a GPU-instanced [`InstancedBatch`] rendered through
+    /// `bevy_gradmesh::InstancedBatchData` without spawning per-instance ECS entities.
+    #[cfg(feature = "gradmesh")]
+    pub fn instanced(id: impl Into<NodeId>, batch: InstancedBatch) -> Self {
+        Self::new(id, Geometry::Instanced(batch)).casts_shadow(false)
     }
 
     /// Creates a node drawn with any `bevy_gradmesh` shape, at the dimensions of the shape.
@@ -582,11 +605,15 @@ impl<S> ViewNode<S> {
     /// node out of plugin-wide hit-slop.
     #[must_use]
     pub fn with_hit_slop_px(mut self, logical_px: f32) -> Self {
-        self.hit_slop_px = Some(if logical_px.is_finite() {
-            logical_px.max(0.0)
-        } else {
-            0.0
-        });
+        self.hit_slop_px = Some(non_negative_finite(logical_px));
+        self
+    }
+
+    /// Attaches a content-hash or hash-consed subtree key (for example `graph::Id`) so
+    /// `sync_nodes` skips unchanged subtrees in O(1).
+    #[must_use]
+    pub fn with_memo_key(mut self, key: impl Into<u64>) -> Self {
+        self.memo_key = Some(key.into());
         self
     }
 
@@ -613,6 +640,8 @@ impl<S> ViewNode<S> {
             drag_space: self.drag_space.clone(),
             click_lock: self.click_lock,
             hit_slop_px: self.hit_slop_px,
+            memo_key: self.memo_key,
+            subtree: self.subtree,
             material: self.material.clone(),
             scene: None,
         }
@@ -623,11 +652,17 @@ impl<S> ViewNode<S> {
 #[derive(Clone)]
 pub struct View<S> {
     nodes: Vec<ViewNode<S>>,
+    has_memo_keys: bool,
+    scene_indices: Vec<usize>,
 }
 
 impl<S> Default for View<S> {
     fn default() -> Self {
-        Self { nodes: Vec::new() }
+        Self {
+            nodes: Vec::new(),
+            has_memo_keys: false,
+            scene_indices: Vec::new(),
+        }
     }
 }
 
@@ -641,13 +676,62 @@ impl<S> View<S> {
     /// Adds `node` and returns the view, for chaining.
     #[must_use]
     pub fn with(mut self, node: ViewNode<S>) -> Self {
-        self.nodes.push(node);
+        self.push(node);
         self
     }
 
     /// Adds `node` to the view.
-    pub fn push(&mut self, node: ViewNode<S>) {
+    pub fn push(&mut self, mut node: ViewNode<S>) {
+        let index = self.nodes.len();
+        if node.scene.is_some() {
+            self.scene_indices.push(index);
+        }
+        node.subtree = SubtreeMeta {
+            len: 1,
+            has_instanced: node.geometry.is_instanced(),
+        };
+        self.has_memo_keys |= node.memo_key.is_some();
         self.nodes.push(node);
+    }
+
+    /// Adds `root` followed by a contiguous subtree built by `children`.
+    ///
+    /// Direct children pushed with `parent: None` automatically inherit `root`'s id as their
+    /// parent. When `root` carries a [`memo_key`](ViewNode::memo_key), nested child `memo_key`s
+    /// fold into `root`'s key so `sync_nodes` skips the entire subtree in O(1) whenever the key
+    /// and inherited ancestor state are unchanged.
+    pub fn push_subtree(&mut self, root: ViewNode<S>, children: impl FnOnce(&mut Self)) {
+        let (start, root_id) = (self.nodes.len(), root.id.clone());
+        self.push(root);
+        children(self);
+        let end = self.nodes.len();
+        let len = end - start;
+        let (mut has_instanced, mut valid) = (self.nodes[start].subtree.has_instanced, true);
+        for i in (start + 1)..end {
+            match self.nodes[i].parent.as_deref() {
+                None => self.nodes[i].parent = Some(root_id.clone()),
+                Some(p)
+                    if p != root_id.as_ref() && !self.nodes[start..i].iter().any(|n| n.id == p) =>
+                {
+                    valid = false;
+                }
+                _ => {}
+            }
+            has_instanced |= self.nodes[i].subtree.has_instanced;
+        }
+        self.nodes[start].subtree = SubtreeMeta { len, has_instanced };
+        if !valid {
+            self.nodes[start].memo_key = None;
+        } else if let Some(root_key) = self.nodes[start].memo_key {
+            let mut hasher = DefaultHasher::new();
+            (root_key, len).hash(&mut hasher);
+            for (offset, child) in self.nodes[start + 1..end].iter().enumerate() {
+                if let Some(child_key) = child.memo_key {
+                    (offset + 1, &child.id, child_key).hash(&mut hasher);
+                }
+            }
+            self.nodes[start].memo_key = Some(hasher.finish());
+        }
     }
 
     /// The same scene for another state type, as when a spec for part of a state previews the
@@ -657,6 +741,32 @@ impl<S> View<S> {
     pub fn rebind<U>(&self) -> View<U> {
         View {
             nodes: self.nodes.iter().map(ViewNode::rebind).collect(),
+            has_memo_keys: self.has_memo_keys,
+            scene_indices: Vec::new(),
+        }
+    }
+
+    /// Iterates only the nodes in this view that carry a [`with_scene`](ViewNode::with_scene)
+    /// factory, in `O(scene_nodes)` time.
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    pub(crate) fn scene_nodes(&self) -> impl Iterator<Item = &ViewNode<S>> {
+        self.scene_indices.iter().map(|&idx| &self.nodes[idx])
+    }
+
+    /// Whether any node in this view carries a [`memo_key`](ViewNode::memo_key).
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    pub(crate) fn has_memo_keys(&self) -> bool {
+        self.has_memo_keys
+    }
+
+    fn invalidate_memo_at(&mut self, index: usize) {
+        if !self.has_memo_keys {
+            return;
+        }
+        for (i, node) in self.nodes[..=index].iter_mut().enumerate() {
+            if i + node.subtree.len > index {
+                node.memo_key = None;
+            }
         }
     }
 
@@ -664,6 +774,11 @@ impl<S> View<S> {
     #[must_use]
     pub fn nodes(&self) -> &[ViewNode<S>] {
         &self.nodes
+    }
+
+    /// Iterates over the nodes of the view in insertion order.
+    pub fn iter(&self) -> std::slice::Iter<'_, ViewNode<S>> {
+        self.nodes.iter()
     }
 
     /// Returns the node with the given id.
@@ -674,7 +789,9 @@ impl<S> View<S> {
 
     /// Returns the node with the given id for modification.
     pub fn get_mut(&mut self, id: &str) -> Option<&mut ViewNode<S>> {
-        self.nodes.iter_mut().find(|node| node.id == id)
+        let index = self.nodes.iter().position(|node| node.id == id)?;
+        self.invalidate_memo_at(index);
+        Some(&mut self.nodes[index])
     }
 
     /// The number of nodes in the view.
@@ -689,21 +806,35 @@ impl<S> View<S> {
         self.nodes.is_empty()
     }
 
+    fn ancestors(&self, id: &str) -> impl Iterator<Item = &ViewNode<S>> {
+        let mut next = self.get(id);
+        let mut remaining = self.nodes.len();
+        std::iter::from_fn(move || {
+            let node = next?;
+            if remaining == 0 {
+                return None;
+            }
+            remaining -= 1;
+            next = node.parent.as_deref().and_then(|p| self.get(p));
+            Some(node)
+        })
+    }
+
     /// The world transform of the node with the given id, composed through its parents.
     ///
     /// A parent id that is not part of the view is treated as the world.
     #[must_use]
     pub fn world_transform(&self, id: &str) -> Option<Transform> {
-        let mut node = self.get(id)?;
-        let mut world = node.transform;
-        for _ in 0..self.nodes.len() {
-            let Some(parent) = node.parent.as_deref().and_then(|parent| self.get(parent)) else {
-                break;
-            };
-            world = parent.transform.mul_transform(world);
-            node = parent;
-        }
-        Some(world)
+        self.get(id)?;
+        Some(self.ancestors(id).fold(Transform::IDENTITY, |world, node| {
+            node.transform.mul_transform(world)
+        }))
+    }
+
+    /// Whether the node with the given id and every ancestor present in this view are visible.
+    #[cfg(feature = "gradmesh")]
+    pub(crate) fn is_effectively_visible(&self, id: &str) -> bool {
+        self.get(id).is_some() && self.ancestors(id).all(|node| node.visible)
     }
 
     /// The transform of the node with the given id, relative to its parent.
@@ -723,18 +854,15 @@ impl<S> View<S> {
     ///
     /// Returns `false` when the view has no such node.
     pub fn set_world_transform(&mut self, id: &str, world: Transform) -> bool {
-        let worlds = self.world_transforms();
-        if !worlds.contains_key(id) {
+        let Some(index) = self.nodes.iter().position(|node| node.id == id) else {
             return false;
-        }
-        let parent_world = self
-            .get(id)
-            .and_then(|node| node.parent.as_deref())
-            .and_then(|parent| worlds.get(parent).copied());
-        let local = to_local(world, parent_world);
-        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
-            node.transform = local;
-        }
+        };
+        let parent_world = self.nodes[index]
+            .parent
+            .as_deref()
+            .and_then(|parent| self.world_transform(parent));
+        self.invalidate_memo_at(index);
+        self.nodes[index].transform = to_local(world, parent_world);
         true
     }
 
@@ -779,11 +907,7 @@ impl<S> View<S> {
         visible: impl Fn(usize) -> bool,
         slop: f32,
     ) -> Option<Hit> {
-        let slop = if slop.is_finite() {
-            slop.max(0.0)
-        } else {
-            0.0
-        };
+        let slop = non_negative_finite(slop);
         self.hit_test_in_with_slop(ray, visible, |_, _| slop, |_| true, None)
     }
 
@@ -800,8 +924,7 @@ impl<S> View<S> {
     ) -> Option<Hit> {
         let worlds = self.world_transforms();
         let visibilities = self.effective_visibilities();
-        // (hit, exact, perp_dist_sq, is_gizmo)
-        let mut best: Option<(Hit, bool, f32, bool)> = None;
+        let mut best: Option<HitCandidate> = None;
         for node in self.nodes.iter().filter(|node| {
             node.pickable
                 && visibilities.get(node.id.as_ref()).copied().unwrap_or(true)
@@ -811,12 +934,7 @@ impl<S> View<S> {
             let Some(world) = worlds.get(node.id.as_ref()) else {
                 continue;
             };
-            let slop = slop_at(node, world.translation);
-            let slop = if slop.is_finite() {
-                slop.max(0.0)
-            } else {
-                0.0
-            };
+            let slop = non_negative_finite(slop_at(node, world.translation));
             let (distance, exact) = if let Some(d) = intersect(ray, world, &node.geometry, 0.0) {
                 (d, true)
             } else if slop > 0.0 {
@@ -832,95 +950,58 @@ impl<S> View<S> {
             } else {
                 continue;
             };
-            let is_gizmo = node.layer == GIZMO_LAYER;
-            let perp_dist_sq = ray_point_distance_sq(ray, world.translation);
-            let wins = match best.as_ref() {
-                None => true,
-                Some((best_hit, best_exact, best_perp, best_gizmo)) => {
-                    if exact != *best_exact {
-                        exact
-                    } else if exact {
-                        // Exact-hit tie-breaking matches legacy `hit_test_in` verbatim.
-                        #[allow(
-                            clippy::float_cmp,
-                            reason = "hits at exactly the same distance are the tie that is being broken"
-                        )]
-                        if is_gizmo {
-                            best_hit.distance < distance
-                                || (best_hit.distance == distance
-                                    && best_hit.id != node.id.as_ref())
-                        } else {
-                            distance <= best_hit.distance
-                        }
-                    } else if is_gizmo != *best_gizmo {
-                        is_gizmo
-                    } else {
-                        perp_dist_sq < *best_perp
-                            || ((perp_dist_sq - *best_perp).abs() <= f32::EPSILON
-                                && distance <= best_hit.distance)
-                    }
-                }
+            let candidate = HitCandidate {
+                hit: Hit {
+                    id: node.id.clone(),
+                    distance,
+                    point: ray.get_point(distance),
+                },
+                exact,
+                perp_dist_sq: ray_point_distance_sq(ray, world.translation),
+                is_gizmo: node.layer == GIZMO_LAYER,
             };
-            if wins {
-                best = Some((
-                    Hit {
-                        id: node.id.clone(),
-                        distance,
-                        point: ray.get_point(distance),
-                    },
-                    exact,
-                    perp_dist_sq,
-                    is_gizmo,
-                ));
+            if candidate.beats(best.as_ref()) {
+                best = Some(candidate);
             }
         }
-        best.map(|(hit, _, _, _)| hit)
+        best.map(|candidate| candidate.hit)
     }
 
     /// The node with the given id if it is draggable, and otherwise its nearest draggable
     /// ancestor. This is the node a press on `id` grabs.
     #[must_use]
     pub fn draggable_ancestor(&self, id: &str) -> Option<&ViewNode<S>> {
-        let mut current = self.get(id)?;
-        for _ in 0..=self.nodes.len() {
-            if current.is_draggable() {
-                return Some(current);
-            }
-            current = self.get(current.parent.as_deref()?)?;
-        }
-        None
+        self.ancestors(id).find(|node| node.is_draggable())
+    }
+
+    fn fold_ancestors<T>(
+        &self,
+        init: impl Fn(&ViewNode<S>) -> T,
+        combine: impl Fn(T, &ViewNode<S>) -> T,
+    ) -> HashMap<&str, T> {
+        let index: HashMap<&str, &ViewNode<S>> =
+            self.nodes.iter().map(|n| (n.id.as_ref(), n)).collect();
+        self.nodes
+            .iter()
+            .map(|node| {
+                let mut acc = init(node);
+                let mut cur = node;
+                for _ in 0..self.nodes.len() {
+                    let Some(p) = cur.parent.as_deref().and_then(|p| index.get(p)) else {
+                        break;
+                    };
+                    acc = combine(acc, p);
+                    cur = p;
+                }
+                (node.id.as_ref(), acc)
+            })
+            .collect()
     }
 
     /// Whether each node is visible after inheriting `visible == false` from any ancestor.
     #[must_use]
     pub(crate) fn effective_visibilities(&self) -> HashMap<&str, bool> {
-        let index: HashMap<&str, &ViewNode<S>> = self
-            .nodes
-            .iter()
-            .map(|node| (node.id.as_ref(), node))
-            .collect();
-        self.nodes
-            .iter()
-            .map(|node| {
-                let mut visible = node.visible;
-                let mut current = node;
-                for _ in 0..self.nodes.len() {
-                    if !visible {
-                        break;
-                    }
-                    let Some(parent) = current
-                        .parent
-                        .as_deref()
-                        .and_then(|parent| index.get(parent))
-                    else {
-                        break;
-                    };
-                    visible &= parent.visible;
-                    current = parent;
-                }
-                (node.id.as_ref(), visible)
-            })
-            .collect()
+        self.fold_ancestors(|n| n.visible, |v, p| v && p.visible)
     }
 
     /// World-space axis-aligned bounding box `(min, max)` covering all visible nodes with finite
@@ -938,32 +1019,11 @@ impl<S> View<S> {
             if !visibilities.get(node.id.as_ref()).copied().unwrap_or(true) {
                 continue;
             }
-            let Some(world) = worlds.get(node.id.as_ref()) else {
-                continue;
-            };
-            if !world.translation.is_finite()
-                || !world.scale.is_finite()
-                || !world.rotation.is_finite()
-            {
-                continue;
-            }
-            let bounds = node.geometry.bounds();
-            if !bounds.center.is_finite() || !bounds.half_extents.is_finite() {
-                continue;
-            }
-            let h = bounds.half_extents;
-            for sx in [-1.0_f32, 1.0] {
-                for sy in [-1.0_f32, 1.0] {
-                    for sz in [-1.0_f32, 1.0] {
-                        let corner = bounds.center + Vec3::new(sx * h.x, sy * h.y, sz * h.z);
-                        let p = world.transform_point(corner);
-                        if p.is_finite() {
-                            min = min.min(p);
-                            max = max.max(p);
-                            any = true;
-                        }
-                    }
-                }
+            if let Some(world) = worlds.get(node.id.as_ref()) {
+                any |= node
+                    .geometry
+                    .bounds()
+                    .accumulate_world_aabb(world, &mut min, &mut max);
             }
         }
         any.then_some((min, max))
@@ -972,30 +1032,7 @@ impl<S> View<S> {
     /// The opacity of every node multiplied by the opacities of its ancestors, as in SVG.
     #[must_use]
     pub fn effective_opacities(&self) -> HashMap<&str, f32> {
-        let index: HashMap<&str, &ViewNode<S>> = self
-            .nodes
-            .iter()
-            .map(|node| (node.id.as_ref(), node))
-            .collect();
-        self.nodes
-            .iter()
-            .map(|node| {
-                let mut opacity = node.opacity;
-                let mut current = node;
-                for _ in 0..self.nodes.len() {
-                    let Some(parent) = current
-                        .parent
-                        .as_deref()
-                        .and_then(|parent| index.get(parent))
-                    else {
-                        break;
-                    };
-                    opacity *= parent.opacity;
-                    current = parent;
-                }
-                (node.id.as_ref(), opacity)
-            })
-            .collect()
+        self.fold_ancestors(|n| n.opacity, |o, p| o * p.opacity)
     }
 
     /// World transforms of all nodes, resolved once per node.
@@ -1036,12 +1073,70 @@ impl<S> View<S> {
     }
 }
 
-owned_fn! {
-    /// Builds the [`View`] of a state. This is the pure `state -> view` function of an interface.
-    ///
-    /// It is owned by one value and cloned with whatever it captures, so a view function that
-    /// captures data clones that data; most capture nothing.
-    pub ViewFn<S>, ViewCall, (state: &S) -> View<S>
+impl<'a, S> IntoIterator for &'a View<S> {
+    type Item = &'a ViewNode<S>;
+    type IntoIter = std::slice::Iter<'a, ViewNode<S>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+owned_fn!(PassViewFn<S>, PassViewCall, (state: &S, pass: EvalPass) -> View<S>);
+
+/// Builds the [`View`] of a state. This is the pure `state -> view` function of an interface.
+///
+/// Construct with [`ViewFn::new`] when all evaluation phases share one implementation, or
+/// [`ViewFn::with_pass`] to distinguish speculative [`EvalPass::Probe`], live
+/// [`EvalPass::InteractiveDrag`], and committed [`EvalPass::Settled`] passes.
+pub struct ViewFn<S> {
+    function: PassViewFn<S>,
+    pass_aware: bool,
+}
+
+impl<S> Clone for ViewFn<S> {
+    fn clone(&self) -> Self {
+        Self {
+            function: self.function.clone(),
+            pass_aware: self.pass_aware,
+        }
+    }
+}
+
+impl<S> ViewFn<S> {
+    /// Wraps `function`, ignoring the evaluation pass across all phases.
+    pub fn new(function: impl Fn(&S) -> View<S> + Clone + Send + Sync + 'static) -> Self {
+        Self {
+            function: PassViewFn::new(move |state, _| function(state)),
+            pass_aware: false,
+        }
+    }
+
+    /// Wraps a pass-aware `function` that receives the active evaluation pass.
+    pub fn with_pass(
+        function: impl Fn(&S, EvalPass) -> View<S> + Clone + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            function: PassViewFn::new(function),
+            pass_aware: true,
+        }
+    }
+
+    /// Calls the closure in [`EvalPass::Settled`].
+    pub fn call(&self, state: &S) -> View<S> {
+        self.call_in(state, EvalPass::Settled)
+    }
+
+    /// Calls the closure with the explicit evaluation pass.
+    pub fn call_in(&self, state: &S, pass: EvalPass) -> View<S> {
+        self.function.call(state, pass)
+    }
+
+    /// Whether this function was constructed with [`with_pass`](Self::with_pass).
+    #[must_use]
+    pub fn is_pass_aware(&self) -> bool {
+        self.pass_aware
+    }
 }
 
 /// What a drag shows for one pointer position.
@@ -1071,6 +1166,9 @@ pub struct Frame<S> {
     /// State rendered for `view` when `view` was cloned from a cached preview and `on_drop_with`
     /// may later transform `drop_state` independently.
     preview_state: Option<S>,
+    /// Whether `view` was evaluated in `EvalPass::Probe` and still needs upgrading to
+    /// `EvalPass::InteractiveDrag` if this candidate branch wins.
+    probed_preview: Option<ProbedPreview>,
 }
 
 /// How a drag continues from the state it has just switched to.
@@ -1149,17 +1247,53 @@ impl<S> Frame<S> {
             drop_transition: None,
             chain: None,
             preview_state: None,
+            probed_preview: None,
         }
     }
 
-    /// Records the state that `view` was rendered from so `DragModel` can recover `with_scene`
-    /// factories even when `view` was cloned or `on_drop_with` transforms `drop_state`.
     pub(crate) fn with_preview_state(mut self, state: S) -> Self {
         self.preview_state = Some(state);
         self
     }
 
-    /// Takes the recorded preview state, if any.
+    pub(crate) fn mark_probed_dynamic_preview(mut self) -> Self {
+        self.probed_preview = Some(ProbedPreview::Dynamic);
+        self
+    }
+
+    pub(crate) fn invalidate_probe_cache(&mut self) {
+        if self.probed_preview == Some(ProbedPreview::Static) {
+            self.probed_preview = Some(ProbedPreview::Dynamic);
+        }
+    }
+
+    pub(crate) fn upgrade_interactive(&mut self, view_fn: &ViewFn<S>) {
+        if self.probed_preview.take().is_some() {
+            let state = self.preview_state.as_ref().unwrap_or(&self.drop_state);
+            self.view = view_fn.call_in(state, EvalPass::InteractiveDrag);
+        }
+    }
+
+    pub(crate) fn upgrade_interactive_cached(
+        &mut self,
+        view_fn: &ViewFn<S>,
+        cache: &mut HashMap<u64, View<S>>,
+    ) where
+        S: Clone,
+    {
+        let Some(kind) = self.probed_preview.take() else {
+            return;
+        };
+        let state = self.preview_state.as_ref().unwrap_or(&self.drop_state);
+        self.view = match kind {
+            ProbedPreview::Static => cache
+                .entry(self.branch)
+                .or_insert_with(|| view_fn.call_in(state, EvalPass::InteractiveDrag))
+                .clone(),
+            ProbedPreview::Dynamic => view_fn.call_in(state, EvalPass::InteractiveDrag),
+        };
+    }
+
     pub(crate) fn take_preview_state(&mut self) -> Option<S> {
         self.preview_state.take()
     }
@@ -1190,6 +1324,7 @@ pub struct DragContext<S> {
     start_state: S,
     grab_offset: Vec3,
     space: DragSpace,
+    probing_candidates: bool,
 }
 
 impl<S: Clone> Clone for DragContext<S> {
@@ -1200,6 +1335,7 @@ impl<S: Clone> Clone for DragContext<S> {
             start_state: self.start_state.clone(),
             grab_offset: self.grab_offset,
             space: self.space.clone(),
+            probing_candidates: self.probing_candidates,
         }
     }
 }
@@ -1215,6 +1351,16 @@ impl<S> DragContext<S> {
         Self::with_view_fn(ViewFn::new(view_fn), dragged, start_state)
     }
 
+    /// Creates the context for dragging `dragged` out of `start_state` with a pass-aware
+    /// `view_fn`.
+    pub fn new_with_pass(
+        view_fn: impl Fn(&S, EvalPass) -> View<S> + Clone + Send + Sync + 'static,
+        dragged: NodeId,
+        start_state: S,
+    ) -> Self {
+        Self::with_view_fn(ViewFn::with_pass(view_fn), dragged, start_state)
+    }
+
     /// Creates the context for dragging the node `dragged` out of `start_state`, where the
     /// interface is drawn by `view_fn`.
     pub fn with_view_fn(view_fn: ViewFn<S>, dragged: NodeId, start_state: S) -> Self {
@@ -1224,6 +1370,7 @@ impl<S> DragContext<S> {
             start_state,
             grab_offset: Vec3::ZERO,
             space: DragSpace::default(),
+            probing_candidates: false,
         }
     }
 
@@ -1268,9 +1415,24 @@ impl<S> DragContext<S> {
         &self.space
     }
 
-    /// Speculatively renders `state`. This only builds plain data.
+    /// Renders `state` for an active drag preview ([`EvalPass::InteractiveDrag`]). This only
+    /// builds plain data.
     pub fn render(&self, state: &S) -> View<S> {
-        self.view_fn.call(state)
+        self.view_fn.call_in(state, EvalPass::InteractiveDrag)
+    }
+
+    /// Renders `state` with the explicit [`EvalPass`].
+    pub fn render_in(&self, state: &S, pass: EvalPass) -> View<S> {
+        self.view_fn.call_in(state, pass)
+    }
+
+    /// Speculatively probes `state` in [`EvalPass::Probe`] to measure anchors, bounds, or costs.
+    pub fn probe(&self, state: &S) -> View<S> {
+        self.view_fn.call_in(state, EvalPass::Probe)
+    }
+
+    pub(crate) fn is_probing_candidates(&self) -> bool {
+        self.probing_candidates
     }
 
     /// A copy of the view function, for operators that evaluate many states while a drag runs.
@@ -1305,9 +1467,9 @@ impl<S> DragContext<S> {
             .map_or(f32::INFINITY, |anchor| self.gap_to(anchor, pointer))
     }
 
-    /// Speculatively renders the state the drag started from.
+    /// Speculatively renders the state the drag started from in [`EvalPass::InteractiveDrag`].
     pub fn start_view(&self) -> View<S> {
-        self.view_fn.call(&self.start_state)
+        self.render(&self.start_state)
     }
 
     /// World position of the dragged node in `view`, projected onto the space of the drag.
@@ -1329,8 +1491,45 @@ impl<S: Clone> DragContext<S> {
     /// Clones the starting state together with its speculatively rendered [`View`].
     pub fn start_snapshot(&self) -> (S, View<S>) {
         let start = self.start_state.clone();
-        let view = self.view_fn.call(&start);
+        let view = self.render(&start);
         (start, view)
+    }
+
+    pub(crate) fn for_candidate_probing(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.probing_candidates = true;
+        cloned
+    }
+
+    /// Builds a reusable frame factory for a fixed target state whose `probe_view` was already
+    /// evaluated in [`EvalPass::Probe`].
+    pub(crate) fn static_target_frame(
+        &self,
+        target: S,
+        probe_view: View<S>,
+    ) -> impl FnMut(f32) -> Frame<S> + Send + Sync + 'static
+    where
+        S: Send + Sync + 'static,
+    {
+        let (pass_aware, probing) = (self.view_fn.is_pass_aware(), self.probing_candidates);
+        let view_fn = self.view_fn.clone();
+        let mut interactive_view: Option<View<S>> = None;
+        move |gap| {
+            if pass_aware && probing {
+                let mut frame = Frame::new(probe_view.clone(), target.clone(), gap)
+                    .with_preview_state(target.clone());
+                frame.probed_preview = Some(ProbedPreview::Static);
+                return frame;
+            }
+            let view = if pass_aware {
+                interactive_view
+                    .get_or_insert_with(|| view_fn.call_in(&target, EvalPass::InteractiveDrag))
+                    .clone()
+            } else {
+                probe_view.clone()
+            };
+            Frame::new(view, target.clone(), gap).with_preview_state(target.clone())
+        }
     }
 }
 
@@ -1372,38 +1571,384 @@ impl<S> DragSpec<S> {
     }
 }
 
-// --- branch ---
+owned_fn! {
+    /// Decides whether a drop state differs from the start state, for chaining.
+    Differs<S>, DiffersCall, (drop_state: &S, start: &S) -> bool
+}
+
 impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
+    fn map_frame(self, f: impl Fn(&mut Frame<S>) + Clone + Send + Sync + 'static) -> Self {
+        Self::new(move |context| {
+            let mut inner = self.compile(context);
+            let f = f.clone();
+            Box::new(move |pointer| {
+                let mut frame = inner(pointer);
+                f(&mut frame);
+                frame
+            })
+        })
+    }
+
     /// Sets how long, in seconds, the preview takes to blend when the drag switches between
     /// branches, for example between the alternatives of a [`closest`](crate::ops::closest) or
     /// between the foreground and background of [`when_far`](Self::when_far). Zero switches
     /// instantly. Without this, switches use the model's transition duration.
     #[must_use]
     pub fn with_branch_transition(self, seconds: f32) -> Self {
-        Self::new(move |context| {
-            let mut inner = self.compile(context);
-            Box::new(move |pointer| {
-                let mut frame = inner(pointer);
-                frame.branch_transition = Some(seconds);
-                frame
-            })
-        })
+        self.map_frame(move |frame| frame.branch_transition = Some(seconds))
     }
-}
 
-// --- chaining ---
-impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
     /// Sets how long, in seconds, the animation after a drop takes. Zero snaps instantly.
     /// Without this, drops use the model's transition duration (see
     /// [`DragModel::set_transition_duration`](crate::DragModel::set_transition_duration)).
     #[must_use]
     pub fn with_drop_transition(self, seconds: f32) -> Self {
+        self.map_frame(move |frame| frame.drop_transition = Some(seconds))
+    }
+
+    /// Changes the gap this spec reports, for example to reweight one branch of a
+    /// [`closest`](crate::ops::closest): a smaller gap makes the branch win from further away.
+    #[must_use]
+    pub fn change_gap(self, change: impl Fn(f32) -> f32 + Clone + Send + Sync + 'static) -> Self {
+        self.change_result(move |mut frame| {
+            frame.gap = change(frame.gap);
+            frame
+        })
+    }
+
+    /// Transforms the whole [`Frame`] this spec produces on every pointer position. This is the
+    /// most general wrapper: it can change the preview, the drop state, the gap and the rest.
+    #[must_use]
+    pub fn change_result(
+        self,
+        change: impl Fn(Frame<S>) -> Frame<S> + Clone + Send + Sync + 'static,
+    ) -> Self {
         Self::new(move |context| {
             let mut inner = self.compile(context);
+            let (change, view_fn) = (change.clone(), context.view_fn());
+            let probing = context.is_probing_candidates();
             Box::new(move |pointer| {
                 let mut frame = inner(pointer);
-                frame.drop_transition = Some(seconds);
+                if !probing {
+                    frame.upgrade_interactive(&view_fn);
+                }
+                change(frame)
+            })
+        })
+    }
+
+    /// Remaps the pointer position (a world point in the space of the drag) before it reaches
+    /// this spec, for example to scale or offset the motion of the dragged node.
+    #[must_use]
+    pub fn change_frame(
+        self,
+        remap: impl Fn(Vec3) -> Vec3 + Clone + Send + Sync + 'static,
+    ) -> Self {
+        Self::new(move |context| {
+            let mut inner = self.compile(context);
+            let remap = remap.clone();
+            Box::new(move |pointer| inner(pointer.moved_to(remap(pointer.point))))
+        })
+    }
+
+    /// Transforms the drop state on every frame and shows the transformed state as the preview.
+    ///
+    /// This is [`on_drop_with`](Self::on_drop_with) that also changes what the user sees. The gap
+    /// is measured again from the dragged node of the transformed preview. A node that is missing
+    /// from the transformed preview gives an infinite gap.
+    #[must_use]
+    pub fn during(self, transform: impl Fn(&S) -> S + Clone + Send + Sync + 'static) -> Self {
+        Self::new(move |context| {
+            let mut inner = self.compile(context);
+            let (context, transform) = (context.clone(), transform.clone());
+            let probing = context.is_probing_candidates() && context.view_fn().is_pass_aware();
+            Box::new(move |pointer| {
+                let mut frame = inner(pointer);
+                let transformed = transform(&frame.drop_state);
+                frame.view = if probing {
+                    context.probe(&transformed)
+                } else {
+                    context.render(&transformed)
+                };
+                frame.gap = context.gap_in(&frame.view, &pointer);
+                frame.drop_state = transformed;
+                frame.preview_state = None;
+                frame.probed_preview = probing.then_some(ProbedPreview::Dynamic);
                 frame
+            })
+        })
+    }
+
+    /// Makes the dragged node float freely under the pointer while the rest of the preview
+    /// shows what dropping would do. The dragged node is lifted by half a unit so it is drawn
+    /// above its neighbors; the drop state is unchanged.
+    #[must_use]
+    pub fn with_floating(self) -> Self {
+        self.with_floating_options(FloatingOptions::new())
+    }
+
+    /// Like [`with_floating`](Self::with_floating), with the ghost and tether of
+    /// [`FloatingOptions`].
+    #[must_use]
+    pub fn with_floating_options(self, options: FloatingOptions) -> Self {
+        Self::new(move |context| {
+            let mut inner = self.compile(context);
+            let (view_fn, dragged) = (context.view_fn(), context.dragged().to_owned());
+            let (space, options) = (context.space().clone(), options.clone());
+            Box::new(move |pointer| {
+                let mut frame = inner(pointer);
+                frame.upgrade_interactive(&view_fn);
+                let home_world = frame.view.world_transform(&dragged);
+                if let Some(opacity) = options.ghost
+                    && let Some(node) = frame.view.get(&dragged)
+                {
+                    let mut ghost = node.clone().without_drag();
+                    ghost.id = format!("ghost-{}", node.id).into();
+                    ghost.color.alpha *= opacity;
+                    frame.view.push(ghost);
+                }
+                if let Some(mut world) = home_world {
+                    let home = world.translation;
+                    let proj = space.project_point(home);
+                    let target = match &options.tether {
+                        Some(tether) => {
+                            let offset = pointer.point - proj;
+                            let distance = offset.length();
+                            if distance > 1e-6 {
+                                proj + offset * (tether.call(distance) / distance)
+                            } else {
+                                pointer.point
+                            }
+                        }
+                        None => pointer.point,
+                    };
+                    world.translation = target + (home - proj) + *space.normal() * options.lift;
+                    frame.view.set_world_transform(&dragged, world);
+                }
+                frame
+            })
+        })
+    }
+
+    /// Transforms the [`DragContext`] before this spec compiles, for example to drag another
+    /// node with [`DragContext::with_dragged`] or to start from another state with
+    /// [`DragContext::with_start_state`].
+    #[must_use]
+    pub fn with_init_context(
+        self,
+        change: impl Fn(&DragContext<S>) -> DragContext<S> + Clone + Send + Sync + 'static,
+    ) -> Self {
+        Self::new(move |context| self.compile(&change(context)))
+    }
+
+    /// Wraps the behavior of this spec in a behavior of your own. This is the extension point
+    /// for new modifiers, the counterpart of Dragology's `modifier`: every built-in modifier
+    /// such as [`during`](Self::during) or [`when_far`](Self::when_far) is a wrapper of this
+    /// shape.
+    ///
+    /// `wrapper` runs once per drag with the context and the compiled behavior of this spec, and
+    /// returns the behavior that replaces it. It may keep state between frames, call the inner
+    /// behavior any number of times, change the pointer it passes in and change the frame it
+    /// gets back. A wrapper that needs neither the context nor state is simpler as
+    /// [`change_frame`](Self::change_frame) or [`change_result`](Self::change_result).
+    ///
+    /// ```
+    /// use bevy_composable_dragging::DragSpec;
+    ///
+    /// fn smooth_pointer<S: Clone + Send + Sync + 'static>(
+    ///     spec: DragSpec<S>,
+    ///     follow: f32,
+    /// ) -> DragSpec<S> {
+    ///     spec.wrap(move |_context, mut inner| {
+    ///         let mut trailing = None;
+    ///         Box::new(move |pointer| {
+    ///             let from = trailing.unwrap_or(pointer.point);
+    ///             let point = from.lerp(pointer.point, follow.clamp(0.0, 1.0));
+    ///             trailing = Some(point);
+    ///             inner(pointer.moved_to(point))
+    ///         })
+    ///     })
+    /// }
+    /// # let _ = smooth_pointer::<u32>;
+    /// ```
+    #[must_use]
+    pub fn wrap(
+        self,
+        wrapper: impl Fn(&DragContext<S>, DragBehavior<S>) -> DragBehavior<S>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self::new(move |context| wrapper(context, self.compile(context)))
+    }
+
+    /// Keeps the preview but makes dropping switch to `state` instead.
+    #[must_use]
+    pub fn on_drop(self, state: S) -> Self {
+        self.on_drop_with(move |_| state.clone())
+    }
+
+    /// Keeps the preview but makes dropping switch to the state computed from the preview's
+    /// drop state, for example to round a free position to a grid.
+    #[must_use]
+    pub fn on_drop_with(self, transform: impl Fn(&S) -> S + Clone + Send + Sync + 'static) -> Self {
+        self.map_frame(move |frame| frame.drop_state = transform(&frame.drop_state))
+    }
+
+    /// Draws extra nodes on top of the preview while this spec is active, for example marks at
+    /// the drop targets. `overlay` sees the frame the spec produced and returns the nodes to
+    /// add.
+    ///
+    /// Overlay nodes are never draggable, are lifted above the rest of the view, and disappear
+    /// on drop because the dropped state does not draw them. In a branch of a
+    /// [`closest`](crate::ops::closest) they show only while that branch is the active one.
+    ///
+    /// Overlay ids live in their own namespace: the preview shows an overlay node `"mark"` as
+    /// `"overlay-mark"`, so overlay ids can never collide with the ids of the view. A parent that
+    /// names another node of the same overlay stays within the overlay; any other parent names a
+    /// node of the preview, so an overlay can be attached to the dragged node.
+    #[must_use]
+    pub fn with_overlay(
+        self,
+        overlay: impl Fn(&Frame<S>) -> Vec<ViewNode<S>> + Clone + Send + Sync + 'static,
+    ) -> Self {
+        self.with_overlay_options(overlay, OverlayOptions::new())
+    }
+
+    /// Like [`with_overlay`](Self::with_overlay), with the lift of [`OverlayOptions`].
+    #[must_use]
+    pub fn with_overlay_options(
+        self,
+        overlay: impl Fn(&Frame<S>) -> Vec<ViewNode<S>> + Clone + Send + Sync + 'static,
+        options: OverlayOptions,
+    ) -> Self {
+        Self::new(move |context| {
+            let mut inner = self.compile(context);
+            let (view_fn, overlay) = (context.view_fn(), overlay.clone());
+            Box::new(move |pointer| {
+                let mut frame = inner(pointer);
+                frame.upgrade_interactive(&view_fn);
+                let nodes = overlay(&frame);
+                let ids: Vec<NodeId> = nodes.iter().map(|node| node.id.clone()).collect();
+                for node in nodes {
+                    let mut node = node.without_drag();
+                    node.transform.translation.z += options.lift;
+                    node.id = prefixed_overlay_id(&node.id);
+                    node.parent = node.parent.map(|parent| {
+                        if ids.contains(&parent) {
+                            prefixed_overlay_id(&parent)
+                        } else {
+                            parent
+                        }
+                    });
+                    frame.view.push(node);
+                }
+                frame
+            })
+        })
+    }
+
+    /// Snaps the preview to the drop state's own layout once the dragged node is within `radius`
+    /// world units of where that layout places it. This only changes the preview, not the drop
+    /// state, and is typically combined with [`with_floating`](Self::with_floating) so the
+    /// floating node settles into place when it gets close.
+    ///
+    /// See [`with_snap_radius_options`](Self::with_snap_radius_options) to blend the change and
+    /// to chain into a new drag.
+    #[must_use]
+    pub fn with_snap_radius(self, radius: f32) -> Self {
+        self.snapping(radius, None, None)
+    }
+
+    fn snapping(self, radius: f32, transition: Option<f32>, chain: Option<Differs<S>>) -> Self {
+        Self::new(move |context| {
+            let mut inner = self.compile(context);
+            let (view_fn, probing) = (context.view_fn(), context.is_probing_candidates());
+            let (dragged, space) = (context.dragged().to_owned(), context.space().clone());
+            let (start, chain) = (context.start_state().clone(), chain.clone());
+            Box::new(move |pointer| {
+                let mut frame = inner(pointer);
+                let probed = view_fn.call_in(&frame.drop_state, EvalPass::Probe);
+                let snapped = matches!(
+                    (frame.view.world_position(&dragged), probed.world_position(&dragged)),
+                    (Some(held), Some(home))
+                        if space.project_point(held).distance(space.project_point(home)) <= radius
+                );
+                if snapped {
+                    frame.view = if view_fn.is_pass_aware() && !probing {
+                        view_fn.call_in(&frame.drop_state, EvalPass::InteractiveDrag)
+                    } else {
+                        probed
+                    };
+                    if view_fn.is_pass_aware() {
+                        frame.preview_state = None;
+                        frame.probed_preview = probing.then_some(ProbedPreview::Dynamic);
+                    }
+                } else if !probing {
+                    frame.upgrade_interactive(&view_fn);
+                }
+                if let Some(seconds) = transition {
+                    frame = frame.in_branch(usize::from(snapped));
+                    frame.branch_transition = Some(seconds);
+                }
+                if let Some(differs) = &chain
+                    && snapped
+                    && frame.chain.is_none()
+                    && differs.call(&frame.drop_state, &start)
+                {
+                    frame.chain = Some(Chaining {
+                        transition,
+                        ..Chaining::new()
+                    });
+                }
+                frame
+            })
+        })
+    }
+
+    /// Switches to `background` while the dragged node is more than `gap` world units away from
+    /// where this spec would put it, for example from the nearest drop slot of a
+    /// [`closest`](crate::ops::closest). This gives "discrete islands in a continuous sea":
+    /// snap when close, behave differently when far.
+    ///
+    /// The drag starts in the foreground.
+    #[must_use]
+    pub fn when_far(self, background: Self, gap: f32) -> Self {
+        self.when_far_hysteresis(background, gap, gap)
+    }
+
+    /// Like [`when_far`](Self::when_far) with separate thresholds: the drag leaves the
+    /// foreground beyond `gap_out` and returns to it within `gap_in`, which avoids flicker at the
+    /// boundary.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `gap_in > gap_out`, because the behavior would oscillate.
+    #[must_use]
+    pub fn when_far_hysteresis(self, background: Self, gap_in: f32, gap_out: f32) -> Self {
+        assert!(
+            gap_in <= gap_out,
+            "when_far: gap_in ({gap_in}) must not exceed gap_out ({gap_out})"
+        );
+        Self::new(move |context| {
+            let probe_context = context.for_candidate_probing();
+            let mut foreground = self.compile(&probe_context);
+            let mut background = background.compile(context);
+            let (view_fn, outer_probing) = (context.view_fn(), context.is_probing_candidates());
+            let (mut interactive_cache, mut in_foreground) = (HashMap::<u64, View<S>>::new(), true);
+            Box::new(move |pointer| {
+                let mut frame = foreground(pointer);
+                let threshold = if in_foreground { gap_out } else { gap_in };
+                in_foreground = frame.gap <= threshold;
+                if in_foreground {
+                    if !outer_probing {
+                        frame.upgrade_interactive_cached(&view_fn, &mut interactive_cache);
+                    }
+                    frame.in_branch(0)
+                } else {
+                    background(pointer).in_branch(1)
+                }
             })
         })
     }
@@ -1439,340 +1984,7 @@ impl<S: Clone + PartialEq + Send + Sync + 'static> DragSpec<S> {
             })
         })
     }
-}
 
-// --- change ---
-impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
-    /// Changes the gap this spec reports, for example to reweight one branch of a
-    /// [`closest`](crate::ops::closest): a smaller gap makes the branch win from further away.
-    #[must_use]
-    pub fn change_gap(self, change: impl Fn(f32) -> f32 + Clone + Send + Sync + 'static) -> Self {
-        self.change_result(move |mut frame| {
-            frame.gap = change(frame.gap);
-            frame
-        })
-    }
-
-    /// Transforms the whole [`Frame`] this spec produces on every pointer position. This is the
-    /// most general wrapper: it can change the preview, the drop state, the gap and the rest.
-    #[must_use]
-    pub fn change_result(
-        self,
-        change: impl Fn(Frame<S>) -> Frame<S> + Clone + Send + Sync + 'static,
-    ) -> Self {
-        Self::new(move |context| {
-            let mut inner = self.compile(context);
-            let change = change.clone();
-            Box::new(move |pointer| change(inner(pointer)))
-        })
-    }
-
-    /// Remaps the pointer position (a world point in the space of the drag) before it reaches
-    /// this spec, for example to scale or offset the motion of the dragged node.
-    #[must_use]
-    pub fn change_frame(
-        self,
-        remap: impl Fn(Vec3) -> Vec3 + Clone + Send + Sync + 'static,
-    ) -> Self {
-        Self::new(move |context| {
-            let mut inner = self.compile(context);
-            let remap = remap.clone();
-            Box::new(move |pointer| inner(pointer.moved_to(remap(pointer.point))))
-        })
-    }
-}
-
-// --- during ---
-impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
-    /// Transforms the drop state on every frame and shows the transformed state as the preview.
-    ///
-    /// This is [`on_drop_with`](Self::on_drop_with) that also changes what the user sees. The gap
-    /// is measured again from the dragged node of the transformed preview. A node that is missing
-    /// from the transformed preview gives an infinite gap.
-    #[must_use]
-    pub fn during(self, transform: impl Fn(&S) -> S + Clone + Send + Sync + 'static) -> Self {
-        Self::new(move |context| {
-            let mut inner = self.compile(context);
-            let context = context.clone();
-            let transform = transform.clone();
-            Box::new(move |pointer| {
-                let mut frame = inner(pointer);
-                let transformed = transform(&frame.drop_state);
-                frame.view = context.render(&transformed);
-                frame.gap = context.gap_in(&frame.view, &pointer);
-                frame.drop_state = transformed;
-                frame.preview_state = None;
-                frame
-            })
-        })
-    }
-}
-
-// --- floating ---
-impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
-    /// Makes the dragged node float freely under the pointer while the rest of the preview
-    /// shows what dropping would do. The dragged node is lifted by half a unit so it is drawn
-    /// above its neighbors; the drop state is unchanged.
-    #[must_use]
-    pub fn with_floating(self) -> Self {
-        self.with_floating_options(FloatingOptions::new())
-    }
-
-    /// Like [`with_floating`](Self::with_floating), with the ghost and tether of
-    /// [`FloatingOptions`].
-    #[must_use]
-    pub fn with_floating_options(self, options: FloatingOptions) -> Self {
-        Self::new(move |context| {
-            let mut inner = self.compile(context);
-            let dragged = context.dragged().to_owned();
-            let space = context.space().clone();
-            let options = options.clone();
-            Box::new(move |pointer| {
-                let mut frame = inner(pointer);
-                let home = frame.view.world_position(&dragged);
-                if let Some(opacity) = options.ghost
-                    && let Some(node) = frame.view.get(&dragged)
-                {
-                    let mut ghost = node.clone().without_drag();
-                    ghost.id = format!("ghost-{}", node.id).into();
-                    ghost.color.alpha *= opacity;
-                    frame.view.push(ghost);
-                }
-                // The node floats in the space of the drag, keeping its own distance from it, and
-                // is lifted along its normal.
-                let target = match (home, &options.tether) {
-                    (Some(home), Some(tether)) => {
-                        let home = space.project_point(home);
-                        let offset = pointer.point - home;
-                        let distance = offset.length();
-                        if distance > 1e-6 {
-                            home + offset * (tether.call(distance) / distance)
-                        } else {
-                            pointer.point
-                        }
-                    }
-                    _ => pointer.point,
-                };
-                if let (Some(home), Some(mut world)) = (home, frame.view.world_transform(&dragged))
-                {
-                    let depth = home - space.project_point(home);
-                    world.translation = target + depth + *space.normal() * options.lift;
-                    frame.view.set_world_transform(&dragged, world);
-                }
-                frame
-            })
-        })
-    }
-}
-
-// --- init_context ---
-impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
-    /// Transforms the [`DragContext`] before this spec compiles, for example to drag another
-    /// node with [`DragContext::with_dragged`] or to start from another state with
-    /// [`DragContext::with_start_state`].
-    #[must_use]
-    pub fn with_init_context(
-        self,
-        change: impl Fn(&DragContext<S>) -> DragContext<S> + Clone + Send + Sync + 'static,
-    ) -> Self {
-        Self::new(move |context| self.compile(&change(context)))
-    }
-}
-
-// --- modifier ---
-impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
-    /// Wraps the behavior of this spec in a behavior of your own. This is the extension point
-    /// for new modifiers, the counterpart of Dragology's `modifier`: every built-in modifier
-    /// such as [`during`](Self::during) or [`when_far`](Self::when_far) is a wrapper of this
-    /// shape.
-    ///
-    /// `wrapper` runs once per drag with the context and the compiled behavior of this spec, and
-    /// returns the behavior that replaces it. It may keep state between frames, call the inner
-    /// behavior any number of times, change the pointer it passes in and change the frame it
-    /// gets back. A wrapper that needs neither the context nor state is simpler as
-    /// [`change_frame`](Self::change_frame) or [`change_result`](Self::change_result).
-    ///
-    /// ```
-    /// use bevy_composable_dragging::DragSpec;
-    ///
-    /// /// Lets the wrapped spec see a pointer that trails the real one: each frame it covers the
-    /// /// fraction `follow` (0 to 1) of the way from where it was to where the pointer is.
-    /// fn smooth_pointer<S: Clone + Send + Sync + 'static>(
-    ///     spec: DragSpec<S>,
-    ///     follow: f32,
-    /// ) -> DragSpec<S> {
-    ///     spec.wrap(move |_context, mut inner| {
-    ///         let mut trailing = None;
-    ///         Box::new(move |pointer| {
-    ///             let from = trailing.unwrap_or(pointer.point);
-    ///             let point = from.lerp(pointer.point, follow.clamp(0.0, 1.0));
-    ///             trailing = Some(point);
-    ///             inner(pointer.moved_to(point))
-    ///         })
-    ///     })
-    /// }
-    /// # let _ = smooth_pointer::<u32>;
-    /// ```
-    #[must_use]
-    pub fn wrap(
-        self,
-        wrapper: impl Fn(&DragContext<S>, DragBehavior<S>) -> DragBehavior<S>
-        + Clone
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        Self::new(move |context| wrapper(context, self.compile(context)))
-    }
-}
-
-// --- on_drop ---
-impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
-    /// Keeps the preview but makes dropping switch to `state` instead.
-    #[must_use]
-    pub fn on_drop(self, state: S) -> Self {
-        self.on_drop_with(move |_| state.clone())
-    }
-
-    /// Keeps the preview but makes dropping switch to the state computed from the preview's
-    /// drop state, for example to round a free position to a grid.
-    #[must_use]
-    pub fn on_drop_with(self, transform: impl Fn(&S) -> S + Clone + Send + Sync + 'static) -> Self {
-        Self::new(move |context| {
-            let mut inner = self.compile(context);
-            let transform = transform.clone();
-            Box::new(move |pointer| {
-                let mut frame = inner(pointer);
-                frame.drop_state = transform(&frame.drop_state);
-                frame
-            })
-        })
-    }
-}
-
-// --- overlay ---
-/// The prefix that keeps the ids of overlay nodes apart from the ids of the preview.
-const OVERLAY_PREFIX: &str = "overlay-";
-
-impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
-    /// Draws extra nodes on top of the preview while this spec is active, for example marks at
-    /// the drop targets. `overlay` sees the frame the spec produced and returns the nodes to
-    /// add.
-    ///
-    /// Overlay nodes are never draggable, are lifted above the rest of the view, and disappear
-    /// on drop because the dropped state does not draw them. In a branch of a
-    /// [`closest`](crate::ops::closest) they show only while that branch is the active one.
-    ///
-    /// Overlay ids live in their own namespace: the preview shows an overlay node `"mark"` as
-    /// `"overlay-mark"`, so overlay ids can never collide with the ids of the view. A parent that
-    /// names another node of the same overlay stays within the overlay; any other parent names a
-    /// node of the preview, so an overlay can be attached to the dragged node.
-    #[must_use]
-    pub fn with_overlay(
-        self,
-        overlay: impl Fn(&Frame<S>) -> Vec<ViewNode<S>> + Clone + Send + Sync + 'static,
-    ) -> Self {
-        self.with_overlay_options(overlay, OverlayOptions::new())
-    }
-
-    /// Like [`with_overlay`](Self::with_overlay), with the lift of [`OverlayOptions`].
-    #[must_use]
-    pub fn with_overlay_options(
-        self,
-        overlay: impl Fn(&Frame<S>) -> Vec<ViewNode<S>> + Clone + Send + Sync + 'static,
-        options: OverlayOptions,
-    ) -> Self {
-        Self::new(move |context| {
-            let mut inner = self.compile(context);
-            let overlay = overlay.clone();
-            Box::new(move |pointer| {
-                let mut frame = inner(pointer);
-                let nodes = overlay(&frame);
-                let ids: Vec<NodeId> = nodes.iter().map(|node| node.id.clone()).collect();
-                for node in nodes {
-                    let mut node = node.without_drag();
-                    node.transform.translation.z += options.lift;
-                    node.id = prefixed(&node.id);
-                    node.parent = node.parent.map(|parent| {
-                        if ids.contains(&parent) {
-                            prefixed(&parent)
-                        } else {
-                            parent
-                        }
-                    });
-                    frame.view.push(node);
-                }
-                frame
-            })
-        })
-    }
-}
-
-fn prefixed(id: &str) -> NodeId {
-    format!("{OVERLAY_PREFIX}{id}").into()
-}
-
-// --- snap ---
-owned_fn! {
-    /// Decides whether a drop state differs from the start state, for chaining.
-    Differs<S>, DiffersCall, (drop_state: &S, start: &S) -> bool
-}
-
-impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
-    /// Snaps the preview to the drop state's own layout once the dragged node is within `radius`
-    /// world units of where that layout places it. This only changes the preview, not the drop
-    /// state, and is typically combined with [`with_floating`](Self::with_floating) so the
-    /// floating node settles into place when it gets close.
-    ///
-    /// See [`with_snap_radius_options`](Self::with_snap_radius_options) to blend the change and
-    /// to chain into a new drag.
-    #[must_use]
-    pub fn with_snap_radius(self, radius: f32) -> Self {
-        self.snapping(radius, None, None)
-    }
-
-    fn snapping(self, radius: f32, transition: Option<f32>, chain: Option<Differs<S>>) -> Self {
-        Self::new(move |context| {
-            let mut inner = self.compile(context);
-            let view_fn = context.view_fn();
-            let dragged = context.dragged().to_owned();
-            let space = context.space().clone();
-            let start = context.start_state().clone();
-            let chain = chain.clone();
-            Box::new(move |pointer| {
-                let mut frame = inner(pointer);
-                let settled = view_fn.call(&frame.drop_state);
-                let snapped = matches!(
-                    (
-                        frame.view.world_position(&dragged),
-                        settled.world_position(&dragged)
-                    ),
-                    (Some(held), Some(home))
-                        if space.project_point(held).distance(space.project_point(home)) <= radius
-                );
-                if snapped {
-                    frame.view = settled;
-                }
-                if let Some(seconds) = transition {
-                    frame = frame.in_branch(usize::from(snapped));
-                    frame.branch_transition = Some(seconds);
-                }
-                if let Some(differs) = &chain
-                    && snapped
-                    && frame.chain.is_none()
-                    && differs.call(&frame.drop_state, &start)
-                {
-                    let mut chaining = Chaining::new();
-                    chaining.transition = transition;
-                    frame.chain = Some(chaining);
-                }
-                frame
-            })
-        })
-    }
-}
-
-impl<S: Clone + PartialEq + Send + Sync + 'static> DragSpec<S> {
     /// Like [`with_snap_radius`](Self::with_snap_radius), with the blending and chaining of
     /// [`SnapOptions`]. Chaining compares the drop state with the state the drag started from,
     /// so the state must be comparable.
@@ -1780,49 +1992,5 @@ impl<S: Clone + PartialEq + Send + Sync + 'static> DragSpec<S> {
     pub fn with_snap_radius_options(self, radius: f32, options: SnapOptions) -> Self {
         let chain: Option<Differs<S>> = options.chain.then(|| Differs::new(|a: &S, b: &S| a != b));
         self.snapping(radius, options.transition, chain)
-    }
-}
-
-// --- when_far ---
-impl<S: Clone + Send + Sync + 'static> DragSpec<S> {
-    /// Switches to `background` while the dragged node is more than `gap` world units away from
-    /// where this spec would put it, for example from the nearest drop slot of a
-    /// [`closest`](crate::ops::closest). This gives "discrete islands in a continuous sea":
-    /// snap when close, behave differently when far.
-    ///
-    /// The drag starts in the foreground.
-    #[must_use]
-    pub fn when_far(self, background: Self, gap: f32) -> Self {
-        self.when_far_hysteresis(background, gap, gap)
-    }
-
-    /// Like [`when_far`](Self::when_far) with separate thresholds: the drag leaves the
-    /// foreground beyond `gap_out` and returns to it within `gap_in`, which avoids flicker at the
-    /// boundary.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `gap_in > gap_out`, because the behavior would oscillate.
-    #[must_use]
-    pub fn when_far_hysteresis(self, background: Self, gap_in: f32, gap_out: f32) -> Self {
-        assert!(
-            gap_in <= gap_out,
-            "when_far: gap_in ({gap_in}) must not exceed gap_out ({gap_out})"
-        );
-        Self::new(move |context| {
-            let mut foreground = self.compile(context);
-            let mut background = background.compile(context);
-            let mut in_foreground = true;
-            Box::new(move |pointer| {
-                let frame = foreground(pointer);
-                let threshold = if in_foreground { gap_out } else { gap_in };
-                in_foreground = frame.gap <= threshold;
-                if in_foreground {
-                    frame.in_branch(0)
-                } else {
-                    background(pointer).in_branch(1)
-                }
-            })
-        })
     }
 }

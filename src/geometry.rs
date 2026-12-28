@@ -3,17 +3,20 @@
 #[cfg(feature = "pbr")]
 use std::hash::{Hash, Hasher};
 
+#[cfg(feature = "gradmesh")]
+use bevy::asset::Asset;
 use bevy::math::{Mat4, Vec3};
 #[cfg(feature = "pbr")]
 use bevy::mesh::VertexAttributeValues;
+#[cfg(feature = "gradmesh")]
+use bevy::prelude::{Color, Shader};
 #[cfg(feature = "pbr")]
 use bevy::prelude::{Assets, Handle, Mesh};
 use bevy::prelude::{Ray3d, Transform};
 #[cfg(feature = "gradmesh")]
-use bevy_gradmesh::Shape;
-
+use bevy::reflect::TypePath;
 #[cfg(feature = "gradmesh")]
-use bevy_gradmesh::SdfMaterial2d;
+use bevy_gradmesh::{InstanceProperties, RenderState, SdfMaterial2d, Shape, Style};
 
 /// The thinnest half extent of [`Geometry::bounds`], so flat shapes can still be hit by a ray.
 const MIN_HALF_THICKNESS: f32 = 0.02;
@@ -100,12 +103,56 @@ pub struct Bounds {
 }
 
 impl Bounds {
-    fn new(center: Vec3, half_extents: Vec3, round: bool) -> Self {
+    /// Creates local-space bounds centered at `center` with `half_extents` (clamped to a small
+    /// minimum thickness so flat geometry stays ray-pickable).
+    #[must_use]
+    pub fn new(center: Vec3, half_extents: Vec3, round: bool) -> Self {
+        let center = if center.is_finite() {
+            center
+        } else {
+            Vec3::ZERO
+        };
+        let half = if half_extents.is_finite() {
+            half_extents.abs()
+        } else {
+            Vec3::ZERO
+        };
         Self {
             center,
-            half_extents: half_extents.max(Vec3::splat(MIN_HALF_THICKNESS)),
+            half_extents: half.max(Vec3::splat(MIN_HALF_THICKNESS)),
             round,
         }
+    }
+
+    /// Expands `(min, max)` by the world-space AABB of `self` under `world`, returning whether a
+    /// finite box was accumulated.
+    pub(crate) fn accumulate_world_aabb(
+        self,
+        world: &Transform,
+        min: &mut Vec3,
+        max: &mut Vec3,
+    ) -> bool {
+        if !world.translation.is_finite()
+            || !world.scale.is_finite()
+            || !world.rotation.is_finite()
+            || !self.center.is_finite()
+            || !self.half_extents.is_finite()
+        {
+            return false;
+        }
+        let affine = world.compute_affine();
+        let world_center = affine.transform_point3(self.center);
+        let world_half = Vec3::from(
+            affine.matrix3.x_axis.abs() * self.half_extents.x
+                + affine.matrix3.y_axis.abs() * self.half_extents.y
+                + affine.matrix3.z_axis.abs() * self.half_extents.z,
+        );
+        if !world_center.is_finite() || !world_half.is_finite() {
+            return false;
+        }
+        *min = min.min(world_center - world_half);
+        *max = max.max(world_center + world_half);
+        true
     }
 }
 
@@ -115,19 +162,20 @@ impl Bounds {
 /// the [`Handle`], which is all a clone copies. Two values are the same geometry when their
 /// handles are the same asset, so give a changed mesh a new asset, for example by adding the
 /// rebuilt mesh when what it is made from is edited, and the old mesh is freed once no node
-/// draws it. This is a stopgap for the missing `Shape::from_mesh` of `bevy_gradmesh`.
+/// draws it.
 ///
 /// A mesh that is drawn with a gradient material (see [`Geometry::Mesh`]) needs the attributes
 /// `bevy_gradmesh` gives its own meshes: positions, normals and `UV_0`, and optionally vertex
-/// colors.
+/// colors. Pair it with [`ViewNode::mesh_with_material`](crate::ViewNode::mesh_with_material) or
+/// [`ViewNode::with_material`](crate::ViewNode::with_material) to render with a custom
+/// `StandardMaterial` or `Material`.
 ///
 /// This needs the `pbr` feature, which brings Bevy's meshes.
 #[cfg(feature = "pbr")]
 #[derive(Clone, Debug)]
 pub struct MeshGeometry {
     handle: Handle<Mesh>,
-    center: Vec3,
-    half_extents: Vec3,
+    bounds: Bounds,
 }
 
 #[cfg(feature = "pbr")]
@@ -139,9 +187,16 @@ impl MeshGeometry {
         let (center, half_extents) = measure_mesh(mesh);
         Self {
             handle,
-            center,
-            half_extents,
+            bounds: Bounds::new(center, half_extents, false),
         }
+    }
+
+    /// Creates a mesh geometry directly from an existing asset `handle` and explicit local-space
+    /// [`Bounds`], allowing pure view functions to swap Draft -> Final handles without borrowing
+    /// `Assets<Mesh>`.
+    #[must_use]
+    pub fn from_handle(handle: Handle<Mesh>, bounds: Bounds) -> Self {
+        Self { handle, bounds }
     }
 
     /// Adds `mesh` to `meshes` and returns the geometry that draws it.
@@ -150,8 +205,7 @@ impl MeshGeometry {
         let (center, half_extents) = measure_mesh(&mesh);
         Self {
             handle: meshes.add(mesh),
-            center,
-            half_extents,
+            bounds: Bounds::new(center, half_extents, false),
         }
     }
 
@@ -159,6 +213,12 @@ impl MeshGeometry {
     #[must_use]
     pub fn handle(&self) -> &Handle<Mesh> {
         &self.handle
+    }
+
+    /// Local-space bounds of the mesh geometry.
+    #[must_use]
+    pub fn bounds(&self) -> Bounds {
+        self.bounds
     }
 }
 
@@ -199,8 +259,279 @@ fn measure_mesh(mesh: &Mesh) -> (Vec3, Vec3) {
     ((low + high) / 2.0, (high - low) / 2.0)
 }
 
-/// What a node looks like: a unit shape scaled by its transform, any `bevy_gradmesh` shape, or a
-/// mesh of your own.
+/// Shared mesh source drawn across every instance of an [`InstancedBatch`].
+#[cfg(feature = "gradmesh")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum InstancedMesh {
+    /// A `bevy_gradmesh` shape built once and cached in `ShapeMeshes`.
+    Shape(Shape),
+    /// An application-supplied mesh asset handle.
+    Mesh(MeshGeometry),
+}
+
+#[cfg(feature = "gradmesh")]
+impl From<Shape> for InstancedMesh {
+    fn from(shape: Shape) -> Self {
+        Self::Shape(shape)
+    }
+}
+
+#[cfg(feature = "gradmesh")]
+impl From<MeshGeometry> for InstancedMesh {
+    fn from(mesh: MeshGeometry) -> Self {
+        Self::Mesh(mesh)
+    }
+}
+
+#[cfg(feature = "gradmesh")]
+impl InstancedMesh {
+    /// Local-space bounds of one un-transformed instance mesh.
+    #[must_use]
+    pub fn bounds(&self) -> Bounds {
+        match self {
+            Self::Shape(shape) => Bounds::new(
+                shape.bounds().center(),
+                shape.bounds().half_extents(),
+                shape.is_round(),
+            ),
+            Self::Mesh(mesh) => mesh.bounds(),
+        }
+    }
+}
+
+/// One instance inside a [`BatchInstances`] asset, transformed relative to its owning
+/// [`ViewNode`](crate::ViewNode).
+#[cfg(feature = "gradmesh")]
+#[derive(Clone, Copy, Debug)]
+pub struct BatchInstance {
+    /// Local-space transform composed with the owning `ViewNode`'s world transform.
+    pub transform: Transform,
+    /// Per-instance visual attributes uploaded to `bevy_gradmesh::InstancedBatchData`.
+    pub properties: InstanceProperties,
+}
+
+#[cfg(feature = "gradmesh")]
+impl BatchInstance {
+    /// Creates an opaque single-color instance at `transform`.
+    #[must_use]
+    pub fn new(transform: Transform, color: impl Into<Color>) -> Self {
+        Self::with_style(transform, &Style::opaque(color.into()))
+    }
+
+    /// Creates an instance styled from `style` at `transform`.
+    #[must_use]
+    pub fn with_style(transform: Transform, style: &Style) -> Self {
+        Self {
+            transform,
+            properties: InstanceProperties::from(style),
+        }
+    }
+
+    /// Creates an instance from raw [`InstanceProperties`] at `transform`.
+    #[must_use]
+    pub fn with_properties(transform: Transform, properties: InstanceProperties) -> Self {
+        Self {
+            transform,
+            properties,
+        }
+    }
+}
+
+/// Asset storing a reusable slice of [`BatchInstance`] records behind a Bevy `Handle`, so
+/// large procedural scatter batches clone and compare in O(1) across speculative views.
+#[cfg(feature = "gradmesh")]
+#[derive(Asset, TypePath, Clone, Debug, Default)]
+pub struct BatchInstances(Vec<BatchInstance>);
+
+#[cfg(feature = "gradmesh")]
+impl BatchInstances {
+    /// Creates an asset containing `instances`.
+    #[must_use]
+    pub fn new(instances: impl Into<Vec<BatchInstance>>) -> Self {
+        Self(instances.into())
+    }
+
+    /// Slice of per-instance transforms and visual properties.
+    #[must_use]
+    pub fn instances(&self) -> &[BatchInstance] {
+        &self.0
+    }
+
+    /// Number of instances stored in this asset.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether this asset holds zero instances.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+#[cfg(feature = "gradmesh")]
+fn compute_batch_bounds(mesh_bounds: Bounds, instances: &[BatchInstance]) -> Bounds {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut any = false;
+    for instance in instances {
+        any |= mesh_bounds.accumulate_world_aabb(&instance.transform, &mut min, &mut max);
+    }
+    if any {
+        Bounds::new((min + max) * 0.5, (max - min) * 0.5, false)
+    } else {
+        Bounds::new(Vec3::ZERO, Vec3::ZERO, false)
+    }
+}
+
+/// GPU-instanced group payload rendered as one [`ViewNode`](crate::ViewNode) through
+/// `bevy_gradmesh::InstancedBatchData`.
+///
+/// Mirrors [`MeshGeometry`]: scatter records live in `Assets<BatchInstances>` behind a `Handle`,
+/// so batches clone and diff in O(1) across speculative views without spawning per-instance ECS
+/// entities.
+#[cfg(feature = "gradmesh")]
+#[derive(Clone, Debug)]
+pub struct InstancedBatch {
+    mesh: InstancedMesh,
+    instances: Handle<BatchInstances>,
+    render_state: RenderState,
+    custom_shader: Option<Handle<Shader>>,
+    bounds: Bounds,
+}
+
+#[cfg(feature = "gradmesh")]
+impl InstancedBatch {
+    /// Adds `instances` to `assets` and returns an O(1)-cloneable instanced batch referencing
+    /// that asset with bounds measured once here.
+    #[must_use]
+    pub fn add(
+        assets: &mut Assets<BatchInstances>,
+        mesh: impl Into<InstancedMesh>,
+        instances: impl Into<Vec<BatchInstance>>,
+    ) -> Self {
+        let mesh = mesh.into();
+        let instances: Vec<BatchInstance> = instances.into();
+        let bounds = compute_batch_bounds(mesh.bounds(), &instances);
+        let handle = assets.add(BatchInstances::new(instances));
+        Self::from_handle(mesh, handle, bounds)
+    }
+
+    /// Creates an O(1)-cloneable instanced batch backed by a pre-existing
+    /// `Handle<BatchInstances>` and explicit local-space [`Bounds`].
+    #[must_use]
+    pub fn from_handle(
+        mesh: impl Into<InstancedMesh>,
+        instances: Handle<BatchInstances>,
+        bounds: Bounds,
+    ) -> Self {
+        Self {
+            mesh: mesh.into(),
+            instances,
+            render_state: RenderState::default(),
+            custom_shader: None,
+            bounds,
+        }
+    }
+
+    /// Sets the depth/blend [`RenderState`] for this batch.
+    #[must_use]
+    pub fn with_render_state(mut self, render_state: RenderState) -> Self {
+        self.render_state = render_state;
+        self
+    }
+
+    /// Sets an optional custom fragment shader handle for this batch.
+    #[must_use]
+    pub fn with_custom_shader(mut self, shader: Handle<Shader>) -> Self {
+        self.custom_shader = Some(shader);
+        self
+    }
+
+    /// Overrides the local-space bounds used by view-level hit testing and `View::world_bounds`.
+    #[must_use]
+    pub fn with_bounds(mut self, bounds: Bounds) -> Self {
+        self.bounds = bounds;
+        self
+    }
+
+    /// Shared mesh drawn across every instance.
+    #[must_use]
+    pub fn mesh(&self) -> &InstancedMesh {
+        &self.mesh
+    }
+
+    /// Returns the underlying shape or external mesh handle alongside its local half-extents.
+    pub(crate) fn mesh_parts(&self) -> (Result<&Shape, &Handle<Mesh>>, Vec3) {
+        let half_extents = self.mesh.bounds().half_extents;
+        match &self.mesh {
+            InstancedMesh::Shape(shape) => (Ok(shape), half_extents),
+            InstancedMesh::Mesh(mesh) => (Err(&mesh.handle), half_extents),
+        }
+    }
+
+    /// Handle to the backing [`BatchInstances`] asset.
+    #[must_use]
+    pub fn instances(&self) -> &Handle<BatchInstances> {
+        &self.instances
+    }
+
+    /// Resolves the active instance slice from `assets`.
+    pub(crate) fn resolve_instances<'a>(
+        &'a self,
+        assets: Option<&'a Assets<BatchInstances>>,
+    ) -> &'a [BatchInstance] {
+        assets
+            .and_then(|store| store.get(&self.instances))
+            .map_or(&[], BatchInstances::instances)
+    }
+
+    /// Render state forwarded to `InstancedBatchData`.
+    #[must_use]
+    pub fn render_state(&self) -> RenderState {
+        self.render_state
+    }
+
+    /// Optional custom shader handle forwarded to `InstancedBatchData`.
+    #[must_use]
+    pub fn custom_shader(&self) -> Option<&Handle<Shader>> {
+        self.custom_shader.as_ref()
+    }
+
+    /// Local-space bounds of the batch.
+    #[must_use]
+    pub fn bounds(&self) -> Bounds {
+        self.bounds
+    }
+}
+
+#[cfg(feature = "gradmesh")]
+impl PartialEq for InstancedBatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.mesh == other.mesh
+            && self.instances.id() == other.instances.id()
+            && self.render_state == other.render_state
+            && self.custom_shader.as_ref().map(Handle::id)
+                == other.custom_shader.as_ref().map(Handle::id)
+    }
+}
+
+#[cfg(feature = "gradmesh")]
+impl Eq for InstancedBatch {}
+
+#[cfg(feature = "gradmesh")]
+impl Hash for InstancedBatch {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.mesh.hash(state);
+        self.instances.id().hash(state);
+        self.render_state.hash(state);
+        self.custom_shader.as_ref().map(Handle::id).hash(state);
+    }
+}
+
+/// What a node looks like: a unit shape scaled by its transform, any `bevy_gradmesh` shape, a
+/// mesh of your own, or a GPU-instanced batch.
 ///
 /// [`Rectangle`](Self::Rectangle) and [`Circle`](Self::Circle) are unit sized and flat, and are
 /// sized by the node's scale. `Grad` shapes are drawn at their own dimensions in
@@ -223,10 +554,21 @@ pub enum Geometry {
     #[cfg(feature = "gradmesh")]
     Sdf(SdfMaterial2d),
     /// A mesh of your own, drawn at its own dimensions. With the `gradmesh` feature it is drawn
-    /// with the gradient material, so its style applies; it never morphs, and a blend between
-    /// two meshes takes the nearer one. It needs the `pbr` feature.
+    /// with the gradient material unless paired with a custom material handle; it never morphs,
+    /// and a blend between two meshes takes the nearer one. It needs the `pbr` feature.
     #[cfg(feature = "pbr")]
     Mesh(MeshGeometry),
+    /// A GPU-instanced group of shapes or meshes rendered via `bevy_gradmesh::InstancedBatchData`
+    /// on a single ECS entity.
+    #[cfg(feature = "gradmesh")]
+    Instanced(InstancedBatch),
+}
+
+#[cfg(feature = "gradmesh")]
+impl From<InstancedBatch> for Geometry {
+    fn from(batch: InstancedBatch) -> Self {
+        Self::Instanced(batch)
+    }
 }
 
 #[cfg(feature = "gradmesh")]
@@ -306,7 +648,21 @@ impl Geometry {
                 Bounds::new(Vec3::ZERO, (material.size() / 2.0).extend(0.0), is_ellipse)
             }
             #[cfg(feature = "pbr")]
-            Self::Mesh(mesh) => Bounds::new(mesh.center, mesh.half_extents, false),
+            Self::Mesh(mesh) => mesh.bounds(),
+            #[cfg(feature = "gradmesh")]
+            Self::Instanced(batch) => batch.bounds(),
+        }
+    }
+
+    /// Whether this geometry is a GPU-instanced batch.
+    pub(crate) fn is_instanced(&self) -> bool {
+        #[cfg(feature = "gradmesh")]
+        {
+            matches!(self, Self::Instanced(_))
+        }
+        #[cfg(not(feature = "gradmesh"))]
+        {
+            false
         }
     }
 
@@ -366,6 +722,8 @@ impl PartialEq for Geometry {
             (Self::Sdf(a), Self::Sdf(b)) => a.uniform == b.uniform,
             #[cfg(feature = "pbr")]
             (Self::Mesh(a), Self::Mesh(b)) => a.handle.id() == b.handle.id(),
+            #[cfg(feature = "gradmesh")]
+            (Self::Instanced(a), Self::Instanced(b)) => a == b,
             _ => false,
         }
     }
@@ -406,7 +764,9 @@ impl std::hash::Hash for Geometry {
                 }
             }
             #[cfg(feature = "pbr")]
-            Self::Mesh(mesh) => mesh.handle.id().hash(state),
+            Self::Mesh(mesh) => mesh.hash(state),
+            #[cfg(feature = "gradmesh")]
+            Self::Instanced(batch) => batch.hash(state),
         }
     }
 }

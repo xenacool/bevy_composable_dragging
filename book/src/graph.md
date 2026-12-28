@@ -71,6 +71,23 @@ fn resolve_material(
 
 Equal nodes in the graph automatically share one Bevy asset handle, and rewriting a node to match an existing node reuses its existing handle without allocating a new asset.
 
-## Example
+## Memoizing Subtrees by `graph::Id`
 
-Run `cargo run --example graspable_math --features gradmesh,shared-graph` to see interactive drag rewrites over a shared expression graph.
+`Id` implements `Into<u64>` (and exposes `Id::raw()`), so you can pass a subgraph root's `Id` directly into `ViewNode::with_memo_key` inside `View::push_subtree`:
+
+```rust
+use bevy_composable_dragging::{View, ViewNode, graph::Id};
+
+fn push_cached_group<S>(view: &mut View<S>, name: String, graph_id: Id) {
+    let root = ViewNode::group(name).with_memo_key(graph_id);
+    view.push_subtree(root, |v| {
+        // Untouched subgraphs keep the same `graph_id` and skip ECS diffing in O(1).
+        let _ = v;
+    });
+}
+```
+
+## Examples
+
+- Run `cargo run --example graspable_math --features gradmesh,shared-graph` for interactive drag rewrites over a shared expression graph.
+- Run `cargo run --example memoized_mosaic --features gradmesh,shared-graph` to see `Graph<N>` + `View::push_subtree` skip untouched panels in O(1) with live visited/skipped counters.

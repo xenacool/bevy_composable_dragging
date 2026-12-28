@@ -129,7 +129,7 @@ fn blend_pair<S>(a: &View<S>, b: &View<S>, pace: Pace, discrete: Option<&View<S>
     let worlds_b = b.world_transforms();
 
     let mut entries: Vec<Blended<S>> = Vec::with_capacity(a.len().max(b.len()));
-    for node_a in a.nodes() {
+    for node_a in a {
         let id = node_a.id.as_ref();
         if let Some(node_b) = b.get(id) {
             let nearer = if nearer_is_a { node_a } else { node_b };
@@ -153,7 +153,7 @@ fn blend_pair<S>(a: &View<S>, b: &View<S>, pace: Pace, discrete: Option<&View<S>
             entries.push(entry);
         }
     }
-    for node_b in b.nodes() {
+    for node_b in b {
         if a.get(&node_b.id).is_none()
             && let Some(entry) = one_sided(node_b, Side::To, t, (b, &worlds_b), (a, &worlds_a))
         {
@@ -206,6 +206,8 @@ fn blend_pair<S>(a: &View<S>, b: &View<S>, pace: Pace, discrete: Option<&View<S>
             drag_space: node.drag_space.clone(),
             click_lock: node.click_lock,
             hit_slop_px: node.hit_slop_px,
+            memo_key: None,
+            subtree: crate::core::SubtreeMeta::LEAF,
             material: node.material.clone(),
             scene: None,
         });

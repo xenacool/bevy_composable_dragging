@@ -122,9 +122,16 @@ pub fn between_with<S: Clone + Send + Sync + 'static>(
         let mut views: Vec<View<S>> = Vec::new();
         let mut anchors = Vec::new();
         let space = context.space().clone();
+        let pass_aware = context.view_fn().is_pass_aware();
+        let probing = context.is_probing_candidates();
         for target in &targets {
-            let view = context.render(target);
-            if let Some(anchor) = context.anchor_in(&view) {
+            let probed = context.probe(target);
+            if let Some(anchor) = context.anchor_in(&probed) {
+                let view = if pass_aware && !probing {
+                    context.render(target)
+                } else {
+                    probed
+                };
                 states.push(target.clone());
                 views.push(view);
                 anchors.push(space.local(anchor));
