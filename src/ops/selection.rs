@@ -417,7 +417,6 @@ fn collect_marquee_candidates<S>(
     let worlds = base_view.world_transforms();
     let visibilities = base_view.effective_visibilities();
     base_view
-        .nodes()
         .iter()
         .filter(|node| {
             node.id.as_ref() != dragged_id

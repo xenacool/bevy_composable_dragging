@@ -2,7 +2,9 @@
 
 use std::borrow::Cow;
 
+use bevy::ecs::error::BevyError;
 use bevy::math::Vec3;
+use bevy::prelude::EntityWorldMut;
 
 use crate::owned::owned_fn;
 
@@ -13,6 +15,23 @@ pub const GIZMO_LAYER: usize = 31;
 
 /// The stable, globally unique identifier that matches a node across different views.
 pub type NodeId = Cow<'static, str>;
+
+/// Evaluation phase passed to pass-aware [`ViewFn`](crate::ViewFn) builders.
+///
+/// World-scale editors can skip expensive geometry or texture synthesis during
+/// [`Probe`](Self::Probe), emit cheap draft representations during
+/// [`InteractiveDrag`](Self::InteractiveDrag), and trigger full-detail final synthesis only
+/// during [`Settled`](Self::Settled).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EvalPass {
+    /// Speculative evaluation to measure anchors, hit bounds, or solver costs.
+    Probe,
+    /// Live preview evaluation while a drag session is active.
+    InteractiveDrag,
+    /// Committed, idle, or settled scene evaluation.
+    #[default]
+    Settled,
+}
 
 /// What a node does when it exists in only one of the two views that are blended.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -41,6 +60,44 @@ pub struct Hit {
     pub distance: f32,
     /// The world position of the hit.
     pub point: Vec3,
+}
+
+/// Candidate hit tracked during ray intersection tie-breaking.
+pub(crate) struct HitCandidate {
+    pub(crate) hit: Hit,
+    pub(crate) exact: bool,
+    pub(crate) perp_dist_sq: f32,
+    pub(crate) is_gizmo: bool,
+}
+
+impl HitCandidate {
+    /// Returns whether `self` beats `best` under exact, gizmo-layer, and slop priority rules.
+    pub(crate) fn beats(&self, best: Option<&Self>) -> bool {
+        let Some(best) = best else {
+            return true;
+        };
+        if self.exact != best.exact {
+            return self.exact;
+        }
+        if self.exact {
+            #[allow(
+                clippy::float_cmp,
+                reason = "hits at exactly the same distance are the tie that is being broken"
+            )]
+            return if self.is_gizmo {
+                best.hit.distance < self.hit.distance
+                    || (best.hit.distance == self.hit.distance && best.hit.id != self.hit.id)
+            } else {
+                self.hit.distance <= best.hit.distance
+            };
+        }
+        if self.is_gizmo != best.is_gizmo {
+            return self.is_gizmo;
+        }
+        self.perp_dist_sq < best.perp_dist_sq
+            || ((self.perp_dist_sq - best.perp_dist_sq).abs() <= f32::EPSILON
+                && self.hit.distance <= best.hit.distance)
+    }
 }
 
 /// How far a floating node is lifted by default, along the normal of the drag space, so it is
@@ -182,5 +239,50 @@ impl SnapOptions {
     pub fn with_chain(mut self) -> Self {
         self.chain = true;
         self
+    }
+}
+
+/// What puts the scene of a node on its entity, built from the scene function of
+/// [`ViewNode::with_scene`](crate::ViewNode::with_scene).
+pub(crate) type SceneApplier = Box<dyn FnOnce(&mut EntityWorldMut) -> Result<(), BevyError> + Send>;
+
+/// Lazily builds the scene of a node, so the scene function only runs for a node that appears
+/// in the shown world and never for a speculative view.
+pub(crate) type SceneFactory = Box<dyn Fn() -> SceneApplier + Send + Sync>;
+
+/// Contiguous subtree metadata populated by [`View::push_subtree`](crate::View::push_subtree).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SubtreeMeta {
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    pub(crate) len: usize,
+    #[cfg_attr(not(feature = "pbr"), allow(dead_code))]
+    pub(crate) has_instanced: bool,
+}
+
+impl SubtreeMeta {
+    pub(crate) const LEAF: Self = Self {
+        len: 1,
+        has_instanced: false,
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbedPreview {
+    Static,
+    Dynamic,
+}
+
+/// The prefix that keeps overlay node ids separate from preview node ids.
+const OVERLAY_PREFIX: &str = "overlay-";
+
+pub(crate) fn prefixed_overlay_id(id: &str) -> NodeId {
+    format!("{OVERLAY_PREFIX}{id}").into()
+}
+
+pub(crate) fn non_negative_finite(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
     }
 }

@@ -1,9 +1,7 @@
 //! The `substate` operator.
 
-use crate::core::{Chaining, DragContext, Frame, ViewFn};
+use crate::core::{Chaining, DragContext, DragSpec, EvalPass, Frame, NodeId, ViewFn};
 use crate::owned::owned_fn;
-use crate::core::DragSpec;
-use crate::core::NodeId;
 
 owned_fn! {
     /// Reads the part of a state that a [`Lens`] focuses on.
@@ -94,14 +92,38 @@ where
             let view_fn = context.view_fn();
             let lens = lens.clone();
             let whole = whole.clone();
-            ViewFn::new(move |part: &T| view_fn.call(&lens.set(&whole, part.clone())).rebind())
+            if view_fn.is_pass_aware() {
+                ViewFn::with_pass(move |part: &T, pass: EvalPass| {
+                    view_fn
+                        .call_in(&lens.set(&whole, part.clone()), pass)
+                        .rebind()
+                })
+            } else {
+                ViewFn::new(move |part: &T| {
+                    view_fn.call(&lens.set(&whole, part.clone())).rebind()
+                })
+            }
         };
-        let part_context = DragContext::with_view_fn(part_view, dragged.clone(), lens.get(&whole))
-            .with_grab_offset(context.grab_offset())
-            .with_space(context.space().clone());
+        let mut part_context =
+            DragContext::with_view_fn(part_view, dragged.clone(), lens.get(&whole))
+                .with_grab_offset(context.grab_offset())
+                .with_space(context.space().clone());
+        if context.is_probing_candidates() {
+            part_context = part_context.for_candidate_probing();
+        }
         let mut inner = spec.compile(&part_context);
         let lens = lens.clone();
-        Box::new(move |pointer| lift(&lens, &whole, &whole_view_fn, &dragged, inner(pointer)))
+        let probing = context.is_probing_candidates() && whole_view_fn.is_pass_aware();
+        Box::new(move |pointer| {
+            lift(
+                &lens,
+                &whole,
+                &whole_view_fn,
+                &dragged,
+                probing,
+                inner(pointer),
+            )
+        })
     })
 }
 
@@ -115,6 +137,7 @@ fn lift<S, T>(
     whole: &S,
     view_fn: &ViewFn<S>,
     dragged: &NodeId,
+    probing: bool,
     mut frame: Frame<T>,
 ) -> Frame<S>
 where
@@ -124,7 +147,12 @@ where
     let preview_state = frame.take_preview_state();
     let drop_state = lens.set(whole, frame.drop_state);
     // Render the full view with all drag factories intact.
-    let mut full_view = view_fn.call(&drop_state);
+    let pass = if probing {
+        EvalPass::Probe
+    } else {
+        EvalPass::InteractiveDrag
+    };
+    let mut full_view = view_fn.call_in(&drop_state, pass);
     // Merge the dragged node's transform from the inner view.
     if let Some(inner_transform) = frame.view.world_transform(dragged) {
         full_view.set_world_transform(dragged, inner_transform);
@@ -132,6 +160,9 @@ where
     let mut lifted = Frame::new(full_view, drop_state, frame.gap);
     if let Some(part) = preview_state {
         lifted = lifted.with_preview_state(lens.set(whole, part));
+    }
+    if probing {
+        lifted = lifted.mark_probed_dynamic_preview();
     }
     lifted.branch = frame.branch;
     lifted.branch_transition = frame.branch_transition;

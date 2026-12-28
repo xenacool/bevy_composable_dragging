@@ -1,10 +1,10 @@
-EXAMPLES = toggle three_way reorder_list ring_of_beads slider stickiness equal_constraint clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations tactile_tessellations_3d gizmo_3d curve_handles_demo gradient_hanoi_3d gradient_kanban_2d constellation dag graspable_math morph_and_presence operators_advanced hud_and_radial gears heightmap_brush widgets_and_selection surface_globe path_boolean_studio stroke_and_offset_lab cookie_cutter_3d cozy_castle kart_racer_editor physics_lab gradmesh_studio
+EXAMPLES = toggle three_way reorder_list ring_of_beads slider stickiness equal_constraint clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations tactile_tessellations_3d gizmo_3d curve_handles_demo gradient_hanoi_3d gradient_kanban_2d constellation dag graspable_math morph_and_presence operators_advanced hud_and_radial gears heightmap_brush widgets_and_selection surface_globe path_boolean_studio stroke_and_offset_lab cookie_cutter_3d instanced_grove memoized_mosaic cozy_castle kart_racer_editor physics_lab gradmesh_studio
 
 # Examples that produce still PNG screenshots
 STILLS =
 
 # Examples that produce animated GIFs
-ANIMATIONS = toggle three_way reorder_list ring_of_beads slider stickiness equal_constraint clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations tactile_tessellations_3d gizmo_3d curve_handles_demo gradient_hanoi_3d gradient_kanban_2d constellation dag graspable_math morph_and_presence operators_advanced hud_and_radial gears heightmap_brush widgets_and_selection surface_globe path_boolean_studio stroke_and_offset_lab cookie_cutter_3d cozy_castle kart_racer_editor physics_lab gradmesh_studio
+ANIMATIONS = toggle three_way reorder_list ring_of_beads slider stickiness equal_constraint clock scheduler lists_in_lists tessellations chain_of_cells blend_square tactile_tessellations tactile_tessellations_3d gizmo_3d curve_handles_demo gradient_hanoi_3d gradient_kanban_2d constellation dag graspable_math morph_and_presence operators_advanced hud_and_radial gears heightmap_brush widgets_and_selection surface_globe path_boolean_studio stroke_and_offset_lab cookie_cutter_3d instanced_grove memoized_mosaic cozy_castle kart_racer_editor physics_lab gradmesh_studio
 
 .PHONY: $(EXAMPLES) all-examples book screenshots release-zip release clean cozy_castle_tour kart_racer_editor_tour webgpu-build webgpu-serve test-webgpu
 
@@ -104,6 +104,12 @@ stroke_and_offset_lab:
 cookie_cutter_3d:
 	cargo run --example cookie_cutter_3d --features shapes-3d
 
+instanced_grove:
+	cargo run --example instanced_grove --features shapes-3d
+
+memoized_mosaic:
+	cargo run --example memoized_mosaic --features gradmesh,shared-graph
+
 gradient_hanoi_3d:
 	cargo run --example gradient_hanoi_3d --features shapes-3d
 
@@ -165,6 +171,8 @@ feat_surface_globe = shapes-3d
 feat_path_boolean_studio = shapes-2d
 feat_stroke_and_offset_lab = shapes-2d
 feat_cookie_cutter_3d = shapes-3d
+feat_instanced_grove = shapes-3d
+feat_memoized_mosaic = gradmesh,shared-graph
 feat_kart_racer_editor = shapes-3d,basic-terrain
 feat_physics_lab = shapes-3d
 feat_gradmesh_studio = shapes-3d
@@ -317,6 +325,10 @@ screenshots:
 	$(call capture_animation,stroke_and_offset_lab,$(feat_stroke_and_offset_lab))
 	@echo ""
 	$(call capture_animation,cookie_cutter_3d,$(feat_cookie_cutter_3d))
+	@echo ""
+	$(call capture_animation,instanced_grove,$(feat_instanced_grove))
+	@echo ""
+	$(call capture_animation,memoized_mosaic,$(feat_memoized_mosaic))
 	@echo ""
 	$(call capture_animation,gradmesh_studio,$(feat_gradmesh_studio))
 	@echo ""

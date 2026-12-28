@@ -926,8 +926,7 @@ pub fn labels_from_view<S: Clone + Send + Sync + 'static>(
     view: &View<S>,
     name_fn: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<Label> {
-    view.nodes()
-        .iter()
+    view.iter()
         .filter_map(|node| {
             name_fn(&node.id).map(|text| {
                 Label::new(format!("label-{}", node.id), text, node.id.to_string())

@@ -8,7 +8,7 @@ use bevy::picking::{PickingPlugin, PickingSystems};
 use bevy::prelude::*;
 use bevy::scene::ScenePlugin;
 
-use crate::core::{View, ViewFn};
+use crate::core::{EvalPass, View, ViewFn};
 #[cfg(feature = "gradmesh")]
 use crate::geometry::RenderConfig;
 use crate::rendering::Rendering;
@@ -56,6 +56,7 @@ pub struct DraggablePlugin<S> {
     pointer_hit_slop: Option<PointerHitSlop>,
     #[cfg(feature = "gradmesh")]
     render_config: Option<RenderConfig>,
+    max_pooled_entities: Option<usize>,
     rendering: Rendering,
 }
 
@@ -65,9 +66,24 @@ impl<S> DraggablePlugin<S> {
         initial: S,
         view_fn: impl Fn(&S) -> View<S> + Clone + Send + Sync + 'static,
     ) -> Self {
+        Self::with_view_fn(initial, ViewFn::new(view_fn))
+    }
+
+    /// Creates the plugin for an interface that starts in `initial` and is drawn by a pass-aware
+    /// `view_fn`.
+    pub fn new_with_pass(
+        initial: S,
+        view_fn: impl Fn(&S, EvalPass) -> View<S> + Clone + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_view_fn(initial, ViewFn::with_pass(view_fn))
+    }
+
+    /// Creates the plugin for an interface that starts in `initial` and is drawn by a pre-built
+    /// [`ViewFn`].
+    pub fn with_view_fn(initial: S, view_fn: ViewFn<S>) -> Self {
         Self {
             initial,
-            view_fn: ViewFn::new(view_fn),
+            view_fn,
             transition_duration: None,
             max_chains: None,
             click_lock: false,
@@ -78,6 +94,7 @@ impl<S> DraggablePlugin<S> {
             pointer_hit_slop: None,
             #[cfg(feature = "gradmesh")]
             render_config: None,
+            max_pooled_entities: None,
             rendering: Rendering::default(),
         }
     }
@@ -161,6 +178,14 @@ impl<S> DraggablePlugin<S> {
         self.render_config = Some(config);
         self
     }
+
+    /// Sets the maximum number of idle, scene-free entities retained in
+    /// [`NodeEntities`](crate::NodeEntities)'s recycle pool (default `256`).
+    #[must_use]
+    pub fn with_max_pooled_entities(mut self, max: usize) -> Self {
+        self.max_pooled_entities = Some(max);
+        self
+    }
 }
 
 #[derive(Resource)]
@@ -203,6 +228,7 @@ impl<S: Clone + Send + Sync + 'static> Plugin for DraggablePlugin<S> {
         {
             app.add_plugins(bevy_gradmesh::GradMeshPlugin);
             crate::runtime::app_support::ensure_asset::<bevy::sprite_render::ColorMaterial>(app);
+            crate::runtime::app_support::ensure_asset::<crate::geometry::BatchInstances>(app);
         }
         let model = DragModel::from_view_fn_with_config(
             self.initial.clone(),
@@ -226,6 +252,9 @@ impl<S: Clone + Send + Sync + 'static> Plugin for DraggablePlugin<S> {
         #[cfg(feature = "gradmesh")]
         if let Some(render_cfg) = self.render_config {
             config = config.with_render_config(render_cfg);
+        }
+        if let Some(max_pooled) = self.max_pooled_entities {
+            config = config.with_max_pooled_entities(max_pooled);
         }
         #[cfg(feature = "gradmesh")]
         app.init_resource::<RenderConfig>();

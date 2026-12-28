@@ -1,6 +1,6 @@
 [package]
 name = "bevy_composable_dragging"
-version = "0.4.4"
+version = "0.4.7"
 authors = ["Jessica Collins (https://github.com/xenacool)"]
 edition = "2024"
 rust-version = "1.88"
@@ -60,7 +60,7 @@ shared-graph = []
 
 [dependencies]
 bevy = { version = "0.20", default-features = false, features = ["bevy_color", "bevy_scene"] }
-bevy_gradmesh = { version = "0.4.4", optional = true }
+bevy_gradmesh = { version = "0.4.7", optional = true }
 
 # Examples need windowing, tonemapping LUT textures and PNG support which the library does not require.
 [dev-dependencies]
@@ -291,6 +291,18 @@ path = "examples/cookie_cutter_3d.rs"
 required-features = ["shapes-3d"]
 test = true
 
+[[example]]
+name = "instanced_grove"
+path = "examples/instanced_grove.rs"
+required-features = ["shapes-3d"]
+test = true
+
+[[example]]
+name = "memoized_mosaic"
+path = "examples/memoized_mosaic.rs"
+required-features = ["gradmesh", "shared-graph"]
+test = true
+
 [[test]]
 name = "shared_graph"
 path = "tests/shared_graph.rs"
@@ -300,3 +312,8 @@ required-features = ["shared-graph", "gradmesh"]
 name = "performance"
 path = "tests/performance.rs"
 required-features = ["gradmesh"]
+
+[[test]]
+name = "memo_and_instancing"
+path = "tests/memo_and_instancing.rs"
+required-features = ["gradmesh", "shared-graph"]

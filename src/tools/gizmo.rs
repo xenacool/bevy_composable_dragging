@@ -595,7 +595,7 @@ fn uniform_spec<S: Clone + Send + Sync + 'static>(
         let center = space.project_point(pivot);
         let grab = context.grab_offset();
         let anchor = context
-            .anchor_in(&context.render(&state))
+            .anchor_in(&context.probe(&state))
             .map_or(center, |anchor| space.project_point(anchor));
         let start = (anchor + grab - center).length();
         let tool = tool.clone();

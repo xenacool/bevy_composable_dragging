@@ -5,7 +5,7 @@ use bevy::ecs::resource::Resource;
 use bevy::math::{Dir3, Vec3};
 use bevy::prelude::Ray3d;
 
-use crate::core::{DragBehavior, DragContext, Frame, NodeId, View, ViewFn};
+use crate::core::{DragBehavior, DragContext, EvalPass, Frame, NodeId, View, ViewFn};
 use crate::space::{DragSpace, Pointer};
 use crate::anim::transition::{DEFAULT_DURATION, Transition, pinned};
 
@@ -220,10 +220,19 @@ pub(crate) struct DragModelConfig {
 impl<S: Clone + Send + Sync + 'static> DragModel<S> {
     /// Creates a model that shows `state` rendered with `view_fn`.
     pub fn new(state: S, view_fn: impl Fn(&S) -> View<S> + Clone + Send + Sync + 'static) -> Self {
-        Self::from_view_fn(state, ViewFn::new(view_fn))
+        Self::with_view_fn(state, ViewFn::new(view_fn))
     }
 
-    pub(crate) fn from_view_fn(state: S, view_fn: ViewFn<S>) -> Self {
+    /// Creates a model that shows `state` rendered with a pass-aware `view_fn`.
+    pub fn new_with_pass(
+        state: S,
+        view_fn: impl Fn(&S, EvalPass) -> View<S> + Clone + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_view_fn(state, ViewFn::with_pass(view_fn))
+    }
+
+    /// Creates a model that shows `state` rendered with a pre-built [`ViewFn`].
+    pub fn with_view_fn(state: S, view_fn: ViewFn<S>) -> Self {
         Self::from_view_fn_with_config(
             state,
             view_fn,
@@ -240,7 +249,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         view_fn: ViewFn<S>,
         config: DragModelConfig,
     ) -> Self {
-        let shown = view_fn.call(&state);
+        let shown = view_fn.call_in(&state, EvalPass::Settled);
         Self {
             state,
             view_fn,
@@ -299,7 +308,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             self.frame_capture.mark_pointer();
         }
         self.transition = None;
-        self.shown = self.view_fn.call(&state);
+        self.shown = self.view_fn.call_in(&state, EvalPass::Settled);
         self.state = state;
     }
 
@@ -315,7 +324,9 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         if let Some(session) = self.session.as_mut() {
             patch(&mut session.gesture_start_state);
             patch(&mut session.drop_state);
-            let base = self.view_fn.call(&self.state);
+            let base = self
+                .view_fn
+                .call_in(&self.state, EvalPass::InteractiveDrag);
             let recompiled = if let Some(spec) =
                 base.get(&session.node).and_then(|n| n.drag_spec(&self.state))
             {
@@ -334,6 +345,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             if let Some(pointer) = session.last_pointer {
                 let mut frame =
                     (session.behavior)(pointer.moved_to(pointer.point - session.grab_offset));
+                frame.upgrade_interactive(&self.view_fn);
                 let mut preview_state = frame.take_preview_state();
                 if !recompiled {
                     patch(&mut frame.drop_state);
@@ -345,14 +357,18 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
                 session.drop_transition = frame.drop_transition;
                 session.branch = Some(frame.branch);
                 let scene_state = preview_state.as_ref().unwrap_or(&session.drop_state);
-                session.settled = self.view_fn.call(scene_state);
+                session.settled = self
+                    .view_fn
+                    .call_in(scene_state, EvalPass::InteractiveDrag);
                 if let Some(blend) = session.blend.as_mut() {
                     self.shown = blend.retarget_pinned(frame.view, &session.node);
                 } else {
                     self.shown = frame.view;
                 }
             } else {
-                session.settled = self.view_fn.call(&session.drop_state);
+                session.settled = self
+                    .view_fn
+                    .call_in(&session.drop_state, EvalPass::InteractiveDrag);
                 if let Some(blend) = session.blend.as_mut() {
                     self.shown = blend.retarget_pinned(base, &session.node);
                 } else {
@@ -361,7 +377,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             }
             return;
         }
-        let target = self.view_fn.call(&self.state);
+        let target = self.view_fn.call_in(&self.state, EvalPass::Settled);
         if let Some(transition) = self.transition.as_mut() {
             self.shown = transition.retarget_view(target);
         } else {
@@ -458,7 +474,9 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         let Some(transition) = self.transition.as_mut() else {
             return;
         };
-        let (shown, finished) = transition.step_view(seconds, || self.view_fn.call(&self.state));
+        let (shown, finished) = transition.step_view(seconds, || {
+            self.view_fn.call_in(&self.state, EvalPass::Settled)
+        });
         self.shown = shown;
         if finished {
             self.transition = None;
@@ -569,10 +587,11 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             return true;
         }
 
-        let anchor = self
-            .shown
-            .world_position(&node)
-            .or_else(|| self.view_fn.call(&self.state).world_position(&node));
+        let anchor = self.shown.world_position(&node).or_else(|| {
+            self.view_fn
+                .call_in(&self.state, EvalPass::Probe)
+                .world_position(&node)
+        });
         let new_grab_offset = if let Some(anchor) = anchor {
             let old_point = anchor + old_grab_offset;
             let projected = space.project_point(old_point);
@@ -677,7 +696,9 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         if self.session.is_some() {
             return false;
         }
-        let base = self.view_fn.call(&self.state);
+        let base = self
+            .view_fn
+            .call_in(&self.state, EvalPass::InteractiveDrag);
         let Some(spec) = base.get(&start.node).and_then(|n| n.drag_spec(&self.state)) else {
             return false;
         };
@@ -699,7 +720,8 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         let before = self.state.clone();
         let settled = if self.transition.take().is_some() {
             self.shown = pinned(base, &self.shown, &start.node);
-            self.view_fn.call(&self.state)
+            self.view_fn
+                .call_in(&self.state, EvalPass::InteractiveDrag)
         } else {
             base
         };
@@ -849,6 +871,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
             first,
             self.max_chains,
         );
+        frame.upgrade_interactive(&self.view_fn);
         let preview_state = frame.take_preview_state();
         session.chained |= followed;
         session.drop_state = frame.drop_state;
@@ -858,7 +881,9 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         session.branch = Some(frame.branch);
         if first_frame || switched {
             let scene_state = preview_state.as_ref().unwrap_or(&session.drop_state);
-            session.settled = self.view_fn.call(scene_state);
+            session.settled = self
+                .view_fn
+                .call_in(scene_state, EvalPass::InteractiveDrag);
         }
         if switched {
             let duration = chain_transition
@@ -909,7 +934,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         let before = session.gesture_start_state;
         let after = session.drop_state;
         self.state = after.clone();
-        let target = self.view_fn.call(&self.state);
+        let target = self.view_fn.call_in(&self.state, EvalPass::Settled);
         let duration = session
             .drop_transition
             .map_or(self.transition_duration, |seconds| seconds.max(0.0));
@@ -942,7 +967,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         self.frame_capture.mark_cancelled();
         let before = session.gesture_start_state;
         self.state = before.clone();
-        self.shown = self.view_fn.call(&self.state);
+        self.shown = self.view_fn.call_in(&self.state, EvalPass::Settled);
         self.events
             .push(DragLifecycleEvent::cancelled(session.start_node, before));
         true
@@ -996,7 +1021,7 @@ fn follow_chains<S: Clone + Send + Sync + 'static>(
         };
         let new_state = frame.drop_state.clone();
         let node = chain.dragged.unwrap_or_else(|| session.node.clone());
-        let view = view_fn.call(&new_state);
+        let view = view_fn.call_in(&new_state, EvalPass::InteractiveDrag);
         let Some(spec) = chain
             .follow
             .or_else(|| view.get(&node)?.drag_spec(&new_state))

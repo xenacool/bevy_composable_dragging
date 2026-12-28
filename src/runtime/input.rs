@@ -171,7 +171,6 @@ fn try_slop_press<S: Clone + Send + Sync + 'static>(
     let any_px_slop = default_px_slop > 0.0
         || model
             .interactive_view()
-            .nodes()
             .iter()
             .any(|node| node.hit_slop_px.is_some_and(|px| px > 0.0));
     if default_world_slop <= 0.0 && !any_px_slop {

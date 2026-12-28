@@ -1,11 +1,12 @@
 //! The `closest` operator.
 
+use std::collections::HashMap;
+
 use bevy::math::Vec3;
 
-use crate::core::{DragBehavior, DragContext, Frame};
+use crate::core::{DragBehavior, DragContext, DragSpec, Frame, View};
 use crate::ops::state;
 use crate::space::Pointer;
-use crate::core::DragSpec;
 
 /// Options of [`closest_with_options`]. The defaults match [`closest`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -72,9 +73,10 @@ pub fn closest_with_options<S: Clone + Send + Sync + 'static>(
 ) -> DragSpec<S> {
     let branches: Vec<DragSpec<S>> = branches.into_iter().collect();
     DragSpec::new(move |context| {
+        let probe_context = context.for_candidate_probing();
         let mut behaviors: Vec<_> = branches
             .iter()
-            .map(|branch| branch.compile(context))
+            .map(|branch| branch.compile(&probe_context))
             .collect();
         if behaviors.is_empty() {
             let start = context.start_state().clone();
@@ -82,13 +84,16 @@ pub fn closest_with_options<S: Clone + Send + Sync + 'static>(
             return Box::new(move |_| Frame::new(view.clone(), start.clone(), f32::INFINITY));
         }
         let lock = options.lock_past.and_then(|distance| {
-            let home = context.anchor_in(&context.render(context.start_state()))?;
+            let home = context.anchor_in(&context.probe(context.start_state()))?;
             Some(Lock {
                 context: context.clone(),
                 home,
                 distance,
             })
         });
+        let view_fn = context.view_fn();
+        let outer_probing = context.is_probing_candidates();
+        let mut interactive_cache: HashMap<u64, View<S>> = HashMap::new();
         let mut current = None;
         let mut locked: Option<usize> = None;
         Box::new(move |pointer| {
@@ -113,10 +118,14 @@ pub fn closest_with_options<S: Clone + Send + Sync + 'static>(
             };
             current = Some(chosen);
             run(&mut frames, &mut behaviors, chosen, pointer);
-            frames
+            let mut frame = frames
                 .swap_remove(chosen)
                 .expect("the chosen branch ran")
-                .in_branch(chosen)
+                .in_branch(chosen);
+            if !outer_probing {
+                frame.upgrade_interactive_cached(&view_fn, &mut interactive_cache);
+            }
+            frame
         })
     })
 }

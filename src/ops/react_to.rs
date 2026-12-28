@@ -29,7 +29,9 @@ where
                     current.insert((value, behavior))
                 }
             };
-            behavior(pointer)
+            let mut frame = behavior(pointer);
+            frame.invalidate_probe_cache();
+            frame
         })
     })
 }

@@ -146,18 +146,49 @@ DragSpec::new(|ctx| /* ... */)
     .with_drop_transition(0.3)  // 300ms animation
 ```
 
-## Custom Meshes
+## Custom Meshes and External Handle Swaps
 
 Use application-generated meshes as node geometry (requires the `pbr` feature):
 
 ```rust
-use bevy_composable_dragging::MeshGeometry;
+use bevy::prelude::*;
+use bevy_composable_dragging::{Bounds, MeshGeometry, ViewNode};
 
-let mesh_geom = MeshGeometry::new(0, my_mesh);
-ViewNode::mesh("terrain", mesh_geom)
+// Register a Bevy Mesh once and measure its local-space bounds automatically:
+let mesh_geom = MeshGeometry::add(&mut meshes, my_mesh);
+let _node = ViewNode::<()>::mesh("terrain", mesh_geom);
+
+// Or wrap an existing Handle<Mesh> with explicit bounds and a custom Material handle:
+let draft_or_final = MeshGeometry::from_handle(mesh_handle, Bounds::new(Vec3::ZERO, Vec3::splat(1.0), false));
+let _swappable = ViewNode::<()>::mesh_with_material("crystal", draft_or_final, material_handle);
 ```
 
-The `key` (first argument) identifies the mesh: two `MeshGeometry` values with the same key share one mesh asset. Change the key when the mesh content changes.
+`MeshGeometry` compares by `Handle<Mesh>` id. Swapping to a new mesh handle or material handle (for example, promoting an async Draft asset to a Final mesh) updates `Mesh3d`, `MeshMaterial3d<M>`, and `Aabb` in place without despawning the entity or resetting `with_scene` components.
+
+## Pass-Aware Views (`EvalPass`)
+
+By default, `DraggablePlugin::new` and `DragModel::new` run the same `Fn(&S) -> View<S>` closure for speculative drop probing, live drag previews, and settled states. For procedural scenes where full geometry synthesis is expensive, build a pass-aware view with `ViewFn::with_pass`, `DraggablePlugin::new_with_pass`, or `DragModel::new_with_pass`:
+
+```rust
+use bevy_composable_dragging::{DraggablePlugin, EvalPass, View, ViewNode};
+
+fn view(state: &SceneState, pass: EvalPass) -> View<SceneState> {
+    let mut view = View::new();
+    // Always emit draggable anchors so operators can measure drop gaps during Probe.
+    push_anchors(&mut view, state);
+    match pass {
+        EvalPass::Probe => {}
+        EvalPass::InteractiveDrag => push_draft_preview(&mut view, state),
+        EvalPass::Settled => push_final_scene(&mut view, state),
+    }
+    view
+}
+
+// Register with the plugin (or DragModel::new_with_pass in headless code):
+let _plugin = DraggablePlugin::new_with_pass(SceneState::default(), view);
+```
+
+Operators like `closest`, `between_with`, `drop_target`, `vary`, and `when_far` evaluate candidate states under `EvalPass::Probe`, upgrade only the winning live preview to `EvalPass::InteractiveDrag`, and invoke `EvalPass::Settled` when the drag commits, cancels, or rests. Custom operators can call `context.probe(&state)` or `context.render_in(&state, pass)` directly. Run `cargo run --example instanced_grove --features shapes-3d` to see Draft-to-Final swaps across all three passes.
 
 ## Mixing 2D and 3D
 
@@ -227,7 +258,7 @@ Exact mesh hits on external widgets, draggable nodes, and closer occluders alway
 
 ## Multi-Plugin Isolation (`DraggableConfig<S>`), Activation, Layered Escape, and Click-Lock
 
-- **Multiple `DraggablePlugin` instances in one `App`:** `DraggablePlugin<S>` stores its `Rendering`, `DragPlane`, `TouchConfig`, `PointerHitSlop`, and `RenderConfig` inside a per-state `DraggableConfig<S>` resource. You can mount a 3D `Rendering::Spatial` viewport and a 2D `Rendering::Flat` minimap side by side, configure each with `.with_rendering(...)` / `.with_drag_plane(...)`, and mutate `ResMut<DraggableConfig<S>>` at runtime without affecting other state types.
+- **Multiple `DraggablePlugin` instances in one `App`:** `DraggablePlugin<S>` stores its `Rendering`, `DragPlane`, `TouchConfig`, `PointerHitSlop`, `max_pooled_entities`, and `RenderConfig` inside a per-state `DraggableConfig<S>` resource. You can mount a 3D `Rendering::Spatial` viewport and a 2D `Rendering::Flat` minimap side by side, configure each with `.with_rendering(...)` / `.with_drag_plane(...)` / `.with_max_pooled_entities(...)`, and mutate `ResMut<DraggableConfig<S>>` at runtime without affecting other state types.
 - **Pause / resume a plugin without `bevy_state`:** configure `.with_active(false)` on `DraggablePlugin` or toggle `ResMut<DraggableActive<S>>::set_active(bool)` at runtime. Deactivating mid-drag cancels any active session cleanly and automatically hides `LabelPlugin<S>` entities and pauses its `LabelCamera`; re-enabling restores them with the latest state.
 - **Layered `Escape` handling:** check `model.consumed_escape()` (or `model.cancelled_this_frame()`) in `Update` systems so pressing `Escape` during a drag cancels only the drag without also closing an overlay or clearing selection on the same frame. Both flags clear automatically in `Last` without waking `DragModel` change detection.
 - **Click-lock mode:** enable click-to-grab / click-to-drop globally with `DraggablePlugin::with_click_lock(true)`, per-node with `ViewNode::with_click_lock(bool)`, or at runtime via `DragModel::set_click_lock(bool)` / `DragModel::click_lock()`. Click-lock drop detection consults Bevy's `HoverMap`, so clicking a pickable non-`DragNode<S>` widget or overlay button does not accidentally drop the drag onto the scene behind it.
@@ -251,9 +282,12 @@ When using `gradmesh`, insert or configure the `RenderConfig` resource to tune m
 ## Performance
 
 - Views are plain data, incurring zero ECS overhead for speculative evaluation.
+- Pass-aware views (`EvalPass`) skip heavy synthesis during `Probe` and emit draft assets during `InteractiveDrag`, reserving full synthesis for `Settled`.
+- Subtree memoization (`View::push_subtree` + `ViewNode::with_memo_key`) skips unchanged subtrees in O(1) so dragging one node inside a large scene visits O(dirty) nodes.
+- GPU-instanced nodes (`ViewNode::instanced`) draw hundreds or thousands of repeated instances through a single `bevy_gradmesh::InstancedBatchData` entity.
 - Geometry morphing is quantized to 32 steps.
 - `Looks` pools `StandardMaterial`, `ColorMaterial`, `GradMeshMaterial2d`, and `SdfMaterial2d` with weak `AssetId` caches alongside `GradMeshMaterialPool`, deduplicating identical materials while still letting Bevy free unused assets cleanly on despawn.
-- `sync_nodes` pools scene-free entities internally to avoid spawn/despawn churn in changing views.
+- `sync_nodes` pools scene-free entities internally (up to `DraggableConfig::max_pooled_entities`, default `256`) to avoid spawn/despawn churn in changing views.
 - A heightmap is two flat buffers, so a copy is two memory copies and an edit names only the chunks it reaches.
 - Gizmo handles use a dedicated render layer for fast picking.
 
@@ -276,7 +310,7 @@ The test cases of Dragology's `closest.test.tsx`, `userOps.test.tsx`, `math/dela
 
 ## Gallery
 
-See the complete [Examples Index](./examples.md) for all 37 runnable examples and their Cargo feature flags, including `surface_globe`, `orbiting_planet`, `gears`, `carousel`, `scene_3d`, and `gradmesh_showcase`.
+See the complete [Examples Index](./examples.md) for all 42 runnable examples and their Cargo feature flags, including `surface_globe`, `orbiting_planet`, `gears`, `carousel`, `scene_3d`, `gradmesh_showcase`, `instanced_grove`, and `memoized_mosaic`.
 
 | Example | Description |
 |---|---|
@@ -312,6 +346,8 @@ See the complete [Examples Index](./examples.md) for all 37 runnable examples an
 | `cozy_castle` | radial menu, stacking rooms speculatively, an arch carved into a swept wall |
 | `kart_racer_editor` | a pulled curve, a scaled sweep road, hills and a radial menu |
 | `gradmesh_studio` | interactive 3D `bevy_gradmesh` shape and PBR gradient material workbench with radial menu, turntable, light handle and live sliders |
+| `instanced_grove` | pass-aware `EvalPass` courtyard with `ViewNode::instanced` scatter, `bevy_gradmesh::MeshData` Draft-to-Final handle swaps, and `ViewNode::mesh_with_material` |
+| `memoized_mosaic` | hash-consed `Graph<N>` 12-panel board with `View::push_subtree` memoization, live `last_sync_visited`/`last_sync_skipped` counters, and bounded entity pooling |
 
 `tessellations` snaps tiles to a grid and shows a toolbar and chaining, while `tactile_tessellations` is a port of Dragology's demo of the same name: regular polygons that snap edge to edge with rotation, `closest` with `when_far`, a palette and a trash bin.
 

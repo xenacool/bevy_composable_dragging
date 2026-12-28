@@ -1,8 +1,6 @@
 //! The `drop_target` operator.
 
-use crate::core::Frame;
-use crate::core::DragSpec;
-use crate::core::NodeId;
+use crate::core::{DragSpec, NodeId};
 
 /// Drops into `state` when the pointer is over the node `target`, for example a trash bin.
 ///
@@ -36,18 +34,21 @@ fn drop_target_measured<S: Clone + Send + Sync + 'static>(
 ) -> DragSpec<S> {
     let target: NodeId = target.into();
     DragSpec::new(move |context| {
-        let bounds = context.render(
+        let bounds = context.probe(
             bounds_state
                 .as_ref()
                 .unwrap_or_else(|| context.start_state()),
         );
-        let view = context.render(&state);
-        let state = state.clone();
+        let probe_view = context.probe(&state);
+        let mut make_frame = context.static_target_frame(state.clone(), probe_view);
         let target = target.clone();
         Box::new(move |pointer| {
-            let inside = bounds.is_hit(&target, pointer.ray);
-            let gap = if inside { 0.0 } else { f32::INFINITY };
-            Frame::new(view.clone(), state.clone(), gap).with_preview_state(state.clone())
+            let gap = if bounds.is_hit(&target, pointer.ray) {
+                0.0
+            } else {
+                f32::INFINITY
+            };
+            make_frame(gap)
         })
     })
 }

@@ -13,15 +13,22 @@ use bevy::prelude::*;
 use crate::core::ViewNode;
 use crate::geometry::Geometry;
 #[cfg(feature = "gradmesh")]
-use crate::geometry::RenderConfig;
+use crate::geometry::{BatchInstances, InstancedBatch, RenderConfig};
 use crate::rendering::{NodeMaterial, Rendering};
 
 #[cfg(feature = "gradmesh")]
 use bevy::sprite_render::{AlphaMode2d, ColorMaterial, MeshMaterial2d};
 #[cfg(feature = "gradmesh")]
 use bevy_gradmesh::{
-    GradMeshMaterial, GradMeshMaterial2d, GradMeshMaterialPool, SdfMaterial2d, Style,
+    GradMeshMaterial, GradMeshMaterial2d, GradMeshMaterialPool, InstanceProperties,
+    InstanceTransform, InstancedBatchData, SdfMaterial2d, Style,
 };
+
+/// Retains a strong `Handle<Mesh>` on an instanced `ViewNode` entity without attaching `Mesh3d`
+/// at the origin (which would cause uninstanced draws or origin-only mesh picking hits).
+#[cfg(feature = "gradmesh")]
+#[derive(Component)]
+pub(crate) struct InstancedMeshKeepAlive(#[expect(dead_code)] Handle<Mesh>);
 
 impl Geometry {
     /// Builds the mesh of the geometry, flat for `Mesh2d` or in 3D otherwise, or gives the handle
@@ -39,6 +46,8 @@ impl Geometry {
             Self::Sdf(material) => Rectangle::from_size(material.quad_scale().truncate()).into(),
             #[cfg(feature = "pbr")]
             Self::Mesh(mesh) => return Err(mesh.handle()),
+            #[cfg(feature = "gradmesh")]
+            Self::Instanced(batch) => batch.mesh_parts().0?.build(),
         })
     }
 }
@@ -78,59 +87,47 @@ impl ShapeMeshes {
     }
 }
 
-fn canonical_bits(v: f32) -> u32 {
-    if v == 0.0 {
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
         0.0_f32.to_bits()
+    } else if value.is_nan() {
+        f32::NAN.to_bits()
     } else {
-        v.to_bits()
+        value.to_bits()
     }
 }
 
 fn color_key(color: LinearRgba) -> [u32; 4] {
-    [
-        canonical_bits(color.red),
-        canonical_bits(color.green),
-        canonical_bits(color.blue),
-        canonical_bits(color.alpha),
-    ]
-}
-
-#[cfg(feature = "gradmesh")]
-fn vec4_bits(v: Vec4) -> [u32; 4] {
-    [
-        canonical_bits(v.x),
-        canonical_bits(v.y),
-        canonical_bits(v.z),
-        canonical_bits(v.w),
-    ]
+    color.to_f32_array().map(canonical_f32_bits)
 }
 
 #[cfg(feature = "gradmesh")]
 fn sdf_key(material: &SdfMaterial2d) -> [[u32; 4]; 21] {
     let u = &material.uniform;
     [
-        vec4_bits(u.color),
-        vec4_bits(u.secondary_color),
-        vec4_bits(u.shape),
-        vec4_bits(u.size),
-        vec4_bits(u.gradient),
-        vec4_bits(u.dash),
-        vec4_bits(u.params),
-        vec4_bits(u.vertices[0]),
-        vec4_bits(u.vertices[1]),
-        vec4_bits(u.vertices[2]),
-        vec4_bits(u.vertices[3]),
-        vec4_bits(u.vertices[4]),
-        vec4_bits(u.vertices[5]),
-        vec4_bits(u.vertices[6]),
-        vec4_bits(u.vertices[7]),
-        vec4_bits(u.border_color),
-        vec4_bits(u.ramp_colors[0]),
-        vec4_bits(u.ramp_colors[1]),
-        vec4_bits(u.ramp_colors[2]),
-        vec4_bits(u.ramp_colors[3]),
-        vec4_bits(u.ramp_stops),
+        u.color,
+        u.secondary_color,
+        u.shape,
+        u.size,
+        u.gradient,
+        u.dash,
+        u.params,
+        u.vertices[0],
+        u.vertices[1],
+        u.vertices[2],
+        u.vertices[3],
+        u.vertices[4],
+        u.vertices[5],
+        u.vertices[6],
+        u.vertices[7],
+        u.border_color,
+        u.ramp_colors[0],
+        u.ramp_colors[1],
+        u.ramp_colors[2],
+        u.ramp_colors[3],
+        u.ramp_stops,
     ]
+    .map(|v| v.to_array().map(canonical_f32_bits))
 }
 
 #[cfg(feature = "gradmesh")]
@@ -141,13 +138,13 @@ fn style_2d_bucket_hash(style: &Style) -> u64 {
     let mut hash_color = |c: Color| {
         let s = c.to_srgba();
         for v in [s.red, s.green, s.blue, s.alpha] {
-            canonical_bits(v).hash(&mut h);
+            canonical_f32_bits(v).hash(&mut h);
         }
     };
     hash_color(style.color);
     hash_color(style.secondary_color.unwrap_or(Color::NONE));
-    for v in [style.direction.x, style.direction.y, style.direction.z] {
-        canonical_bits(v).hash(&mut h);
+    for v in style.direction.to_array() {
+        canonical_f32_bits(v).hash(&mut h);
     }
     style.space.hash(&mut h);
     std::mem::discriminant(&style.shape_type).hash(&mut h);
@@ -155,7 +152,7 @@ fn style_2d_bucket_hash(style: &Style) -> u64 {
         std::mem::discriminant(&d.style).hash(&mut h);
         d.count.hash(&mut h);
         for v in [d.spacing, d.offset] {
-            canonical_bits(v).hash(&mut h);
+            canonical_f32_bits(v).hash(&mut h);
         }
     }
     h.finish()
@@ -393,15 +390,13 @@ impl Looks<'_> {
 
     /// The rendering mode of a node: its own, or `default_mode`.
     #[cfg(feature = "gradmesh")]
-    #[allow(clippy::unused_self)]
-    pub(crate) fn mode_of(&self, own: Option<Rendering>, default_mode: Rendering) -> Rendering {
+    pub(crate) fn mode_of(own: Option<Rendering>, default_mode: Rendering) -> Rendering {
         own.unwrap_or(default_mode)
     }
 
     /// The rendering mode of a node, which is always spatial without the `gradmesh` feature.
     #[cfg(not(feature = "gradmesh"))]
-    #[allow(clippy::unused_self)]
-    pub(crate) fn mode_of(&self, own: Option<Rendering>, _default_mode: Rendering) -> Rendering {
+    pub(crate) fn mode_of(own: Option<Rendering>, _default_mode: Rendering) -> Rendering {
         own.unwrap_or_default()
     }
 
@@ -439,6 +434,93 @@ impl Looks<'_> {
         entity.remove::<Mesh3d>().remove::<Aabb>();
         #[cfg(feature = "gradmesh")]
         entity.remove::<Mesh2d>();
+    }
+
+    /// Removes GPU instancing components from `entity` when switching to non-instanced geometry
+    /// or parking the entity in the recycle pool.
+    pub(crate) fn remove_instanced(entity: &mut EntityCommands) {
+        #[cfg(feature = "gradmesh")]
+        entity.remove::<(InstancedBatchData, InstancedMeshKeepAlive)>();
+        #[cfg(not(feature = "gradmesh"))]
+        let _ = entity;
+    }
+
+    /// Applies an [`InstancedBatch`] to a single ECS entity via `bevy_gradmesh::InstancedBatchData`.
+    ///
+    /// Instance transforms are composed with `world_transform` because `bevy_gradmesh`'s instanced
+    /// pipeline reads world-space transforms directly from the instance vertex buffer. Hidden or
+    /// empty batches set `instance_count = 0` so `queue_instanced_batches` skips drawing them.
+    #[cfg(feature = "gradmesh")]
+    pub(crate) fn apply_instanced(
+        &mut self,
+        entity: &mut EntityCommands,
+        prev_material: Option<&NodeMaterial>,
+        batch: &InstancedBatch,
+        batch_instances: Option<&Assets<BatchInstances>>,
+        world_transform: Transform,
+        opacity: f32,
+        visible: bool,
+    ) {
+        Self::remove_mesh(entity);
+        Self::remove_managed_materials(entity);
+        if let Some(NodeMaterial::Custom(prev_custom)) = prev_material {
+            prev_custom.remove(entity);
+        }
+        let (mesh_source, mesh_half_extents) = batch.mesh_parts();
+        let mesh_handle = match mesh_source {
+            Ok(shape) => {
+                self.shapes
+                    .get(&Geometry::Grad(shape.clone()), false, &mut self.meshes)
+            }
+            Err(handle) => handle.clone(),
+        };
+        let mesh_id = mesh_handle.id();
+        let instances = batch.resolve_instances(batch_instances);
+        let (transforms, properties) = if !visible || instances.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut transforms = Vec::with_capacity(instances.len());
+            let mut properties = Vec::with_capacity(instances.len());
+            for instance in instances {
+                let world = world_transform.mul_transform(instance.transform);
+                transforms.push(InstanceTransform::from_trs(
+                    world.translation,
+                    world.rotation,
+                    world.scale,
+                ));
+                let mut props: InstanceProperties = instance.properties;
+                if props.flags.x > 0.5 && props.direction.w <= 0.0 {
+                    let half = (mesh_half_extents * world.scale.abs()).max_element();
+                    props.direction.w = half.max(1e-4);
+                }
+                if opacity < 1.0 {
+                    props.color.w *= opacity;
+                    props.secondary_color.w *= opacity;
+                }
+                properties.push(props);
+            }
+            (transforms, properties)
+        };
+        let mesh_aabb = self
+            .meshes
+            .get(&mesh_handle)
+            .and_then(bevy_gradmesh::culling::AABB::from_mesh);
+        let instance_count = u32::try_from(transforms.len()).unwrap_or(u32::MAX);
+        entity.insert((
+            InstancedBatchData {
+                mesh_id,
+                instance_count,
+                transforms,
+                properties,
+                dirty: true,
+                render_state: batch.render_state(),
+                mesh_aabb,
+                lod_level: 0,
+                lod_transition_weight: 0.0,
+                custom_shader: batch.custom_shader().cloned(),
+            },
+            InstancedMeshKeepAlive(mesh_handle),
+        ));
     }
 
     /// Removes all engine-managed material components from `entity`.
