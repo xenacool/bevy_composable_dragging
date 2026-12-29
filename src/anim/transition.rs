@@ -129,4 +129,34 @@ mod tests {
         assert!(finished);
         assert!((done.world_position("n").unwrap().x - 10.0).abs() < 1e-5);
     }
+
+    #[test]
+    fn pinning_a_dragged_parent_keeps_fading_children_at_their_local_offset() {
+        let from: View<()> = View::new()
+            .with(ViewNode::circle("term", 1.0).at_xy(Vec2::new(0.0, 0.0)))
+            .with(
+                ViewNode::circle("plus", 0.5)
+                    .with_parent("term")
+                    .at_xy(Vec2::new(-0.5, 0.0)),
+            );
+        let to: View<()> = View::new()
+            .with(ViewNode::circle("term", 1.0).at_xy(Vec2::new(6.0, 0.0)))
+            .with(
+                ViewNode::circle("minus", 0.5)
+                    .with_parent("term")
+                    .at_xy(Vec2::new(-0.5, 0.0)),
+            );
+        let mut transition = Transition::new(from, to, 1.0);
+        let (mid, finished) = transition.step_pinned(0.25, "term");
+        assert!(!finished);
+        assert!((mid.world_position("term").unwrap().x - 6.0).abs() < 1e-4);
+        assert!(
+            (mid.world_position("plus").unwrap().x - 5.5).abs() < 1e-4,
+            "leaving child must not overshoot or lag when parent is pinned"
+        );
+        assert!(
+            (mid.world_position("minus").unwrap().x - 5.5).abs() < 1e-4,
+            "entering child must not overshoot past parent when parent is pinned"
+        );
+    }
 }

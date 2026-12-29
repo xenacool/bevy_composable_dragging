@@ -493,14 +493,16 @@ pub(crate) fn drive_click_lock<S: Clone + Send + Sync + 'static>(
 }
 
 /// Runs in `PreUpdate` after `PickingSystems::Hover` to clear drop-click suppression on button
-/// release, clean up any pending press that was released off-entity, and handle `Escape`
-/// cancellation.
+/// release, finish or drive active drags whose picked child entity retired mid-drag, clean up
+/// pending presses released off-entity, and handle `Escape` cancellation.
 pub(crate) fn finish_pointer_input<S: Clone + Send + Sync + 'static>(
     mut events: MessageReader<PointerInput>,
+    cameras: Query<(&Camera, &GlobalTransform)>,
     keys: Option<Res<ButtonInput<KeyCode>>>,
     mut input_state: ResMut<DragInputState<S>>,
     mut model: ResMut<DragModel<S>>,
 ) {
+    let missed_move = !model.has_frame_capture();
     for event in events.read() {
         if input_state.suppressed_pointer == Some(event.pointer_id)
             && matches!(
@@ -510,15 +512,33 @@ pub(crate) fn finish_pointer_input<S: Clone + Send + Sync + 'static>(
         {
             input_state.suppressed_pointer = None;
         }
-        if input_state.active_pointer == Some(event.pointer_id)
-            && matches!(
-                event.action,
-                PointerAction::Release(PointerButton::Primary) | PointerAction::Cancel
-            )
-            && !model.is_click_locked()
-        {
-            model.cancel_pending();
-            input_state.active_pointer = None;
+        if input_state.active_pointer == Some(event.pointer_id) && !model.is_click_locked() {
+            match event.action {
+                PointerAction::Move { .. } if missed_move && model.is_dragging() => {
+                    if let Some(camera) = model.drag_camera()
+                        && let Some(ray) = pointer_ray(&cameras, camera, event.location.position)
+                    {
+                        model.drive(ray);
+                    }
+                }
+                PointerAction::Release(PointerButton::Primary) => {
+                    if model.is_dragging() {
+                        model.drop_drag();
+                    } else {
+                        model.cancel_pending();
+                    }
+                    input_state.active_pointer = None;
+                }
+                PointerAction::Cancel => {
+                    if model.is_dragging() {
+                        model.cancel_drag();
+                    } else {
+                        model.cancel_pending();
+                    }
+                    input_state.active_pointer = None;
+                }
+                _ => {}
+            }
         }
     }
     if input_state.escape_cancel
@@ -1908,5 +1928,68 @@ mod tests {
             !app.world().resource::<DragModel<Scene>>().state().occluded_moved,
             "closer exact mesh hit must block slop hit on a node behind it"
         );
+    }
+
+    #[test]
+    fn retiring_picked_child_mid_drag_keeps_driving_and_commits_on_release() {
+        use crate::ops::{closest, drop_target, state};
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins
+                .set(RenderPlugin {
+                    render_creation: RenderCreation::Automatic(Box::new(WgpuSettings {
+                        backends: None,
+                        ..default()
+                    })),
+                    ..default()
+                })
+                .disable::<WinitPlugin>()
+                .disable::<LogPlugin>(),
+        )
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(16)))
+        .add_plugins(
+            DraggablePlugin::new(Switch::Off, |s| {
+                let mut v = View::new().with(ViewNode::rectangle("target", Vec2::splat(2.0)).at_xy(Vec2::new(3.0, 0.0)));
+                if *s == Switch::Off {
+                    v.push(ViewNode::group("group").flat().at_xy(Vec2::new(-2.0, 0.0)).draggable(|| {
+                        closest([drop_target("target", Switch::On), state(Switch::Off)]).with_floating()
+                    }));
+                    v.push(ViewNode::rectangle("child-box", Vec2::splat(1.8)).flat().with_parent("group"));
+                }
+                v
+            })
+            .with_rendering(crate::Rendering::Flat)
+            .with_transition_duration(0.05),
+        )
+        .add_systems(Startup, |mut commands: Commands| {
+            commands.spawn((Camera2d, Projection::Orthographic(OrthographicProjection {
+                scaling_mode: bevy::camera::ScalingMode::FixedVertical { viewport_height: 10.0 },
+                ..OrthographicProjection::default_2d()
+            })));
+        });
+        app.finish();
+        app.cleanup();
+        for _ in 0..4 {
+            app.update();
+        }
+        let from = screen_pos_of(&mut app, Vec3::new(-2.0, 0.0, 0.0));
+        let over = screen_pos_of(&mut app, Vec3::new(3.0, 0.0, 0.0));
+        send_pointer(&mut app, from + Vec2::X, PointerAction::Move { delta: Vec2::X });
+        send_pointer(&mut app, from, PointerAction::Move { delta: -Vec2::X });
+        send_pointer(&mut app, from, PointerAction::Press(PointerButton::Primary));
+        send_pointer(&mut app, over, PointerAction::Move { delta: over - from });
+        for _ in 0..8 {
+            app.update();
+        }
+        assert!(app.world().resource::<crate::NodeEntities<Switch>>().get("child-box").is_none());
+        send_pointer(&mut app, from, PointerAction::Move { delta: from - over });
+        assert_eq!(app.world().resource::<DragModel<Switch>>().preview_drop_state(), Some(&Switch::Off));
+        send_pointer(&mut app, over, PointerAction::Move { delta: over - from });
+        for _ in 0..8 {
+            app.update();
+        }
+        send_pointer(&mut app, over, PointerAction::Release(PointerButton::Primary));
+        assert!(!app.world().resource::<DragModel<Switch>>().is_dragging());
+        assert_eq!(*app.world().resource::<DragModel<Switch>>().state(), Switch::On);
     }
 }

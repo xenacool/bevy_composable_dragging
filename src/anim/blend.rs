@@ -58,7 +58,7 @@ impl Blend for Transform {
 /// transparent color takes the hue of the other one and only fades, like SVG `none`.
 impl Blend for LinearRgba {
     fn blend(&self, other: &Self, t: f32) -> Self {
-        if t <= 0.0 {
+        if t <= 0.0 || self == other {
             return *self;
         }
         if t >= 1.0 {
@@ -160,6 +160,14 @@ mod tests {
         assert!(mid != linear_mid, "Oklab differs from a linear mix");
         assert!(mid.red > 0.0 && mid.blue > 0.0);
         assert_eq!(red.blend(&blue, 1.0), blue);
+    }
+
+    #[test]
+    fn identical_colors_blend_without_oklab_drift() {
+        let slate = Color::srgb(0.25, 0.5, 0.95).to_linear();
+        for t in [0.1_f32, 0.25, 0.5, 0.73, 0.9] {
+            assert_eq!(slate.blend(&slate, t), slate);
+        }
     }
 
     #[test]

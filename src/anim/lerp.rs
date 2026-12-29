@@ -34,6 +34,7 @@ pub fn lerp_transform(a: &Transform, b: &Transform, t: f32) -> Transform {
 fn blend_styles<S>(a: &ViewNode<S>, b: &ViewNode<S>, t: f32) -> Option<Style> {
     match (&a.style, &b.style) {
         (None, None) => None,
+        (Some(style_a), Some(style_b)) if style_a == style_b => Some(style_a.clone()),
         (Some(style_a), Some(style_b)) => Some(style_a.blend(style_b, t)),
         (Some(style_a), None) => {
             Some(style_a.blend(&Style::shaded(Color::from(b.color), 0.35), t))
@@ -129,6 +130,7 @@ fn blend_pair<S>(a: &View<S>, b: &View<S>, pace: Pace, discrete: Option<&View<S>
     let worlds_b = b.world_transforms();
 
     let mut entries: Vec<Blended<S>> = Vec::with_capacity(a.len().max(b.len()));
+    let mut matched_worlds: HashMap<&str, Transform> = HashMap::with_capacity(a.len().min(b.len()));
     for node_a in a {
         let id = node_a.id.as_ref();
         if let Some(node_b) = b.get(id) {
@@ -139,23 +141,43 @@ fn blend_pair<S>(a: &View<S>, b: &View<S>, pace: Pace, discrete: Option<&View<S>
                 }
                 _ => t,
             };
+            let world = worlds_a[id].blend(&worlds_b[id], motion);
+            matched_worlds.insert(id, world);
             entries.push(Blended {
                 discrete: nearer,
-                world: worlds_a[id].blend(&worlds_b[id], motion),
+                world,
                 color: node_a.color.blend(&node_b.color, t),
                 opacity: node_a.opacity.blend(&node_b.opacity, t),
                 #[cfg(feature = "gradmesh")]
                 style: blend_styles(node_a, node_b, t),
                 geometry: node_a.geometry.blend(&node_b.geometry, t),
             });
-        } else if let Some(entry) = one_sided(node_a, Side::From, t, (a, &worlds_a), (b, &worlds_b))
+        }
+    }
+    for node_a in a {
+        if b.get(&node_a.id).is_none()
+            && let Some(entry) = one_sided(
+                node_a,
+                Side::From,
+                t,
+                (a, &worlds_a),
+                (b, &worlds_b),
+                &matched_worlds,
+            )
         {
             entries.push(entry);
         }
     }
     for node_b in b {
         if a.get(&node_b.id).is_none()
-            && let Some(entry) = one_sided(node_b, Side::To, t, (b, &worlds_b), (a, &worlds_a))
+            && let Some(entry) = one_sided(
+                node_b,
+                Side::To,
+                t,
+                (b, &worlds_b),
+                (a, &worlds_a),
+                &matched_worlds,
+            )
         {
             entries.push(entry);
         }
@@ -215,6 +237,36 @@ fn blend_pair<S>(a: &View<S>, b: &View<S>, pace: Pace, discrete: Option<&View<S>
     blended
 }
 
+/// World transform of a one-sided node: anchored to its nearest matched ancestor's blended frame
+/// when one exists (so fading children ride smoothly with a moving or pinned parent), or its own
+/// world transform otherwise.
+fn resolved_one_sided_world<S>(
+    node: &ViewNode<S>,
+    own: &View<S>,
+    own_worlds: &HashMap<&str, Transform>,
+    matched_worlds: &HashMap<&str, Transform>,
+) -> Transform {
+    let mut chain = Vec::new();
+    let mut cur = node;
+    for _ in 0..own.len() {
+        chain.push(cur.transform);
+        let Some(parent_id) = cur.parent.as_deref() else {
+            return own_worlds[node.id.as_ref()];
+        };
+        if let Some(&parent_world) = matched_worlds.get(parent_id) {
+            return chain
+                .into_iter()
+                .rev()
+                .fold(parent_world, |world, local| world.mul_transform(local));
+        }
+        let Some(parent_node) = own.get(parent_id) else {
+            return own_worlds[node.id.as_ref()];
+        };
+        cur = parent_node;
+    }
+    own_worlds[node.id.as_ref()]
+}
+
 /// The blended look of a node that exists in `own` but not in `other`, or `None` when it is not
 /// shown at `t`.
 fn one_sided<'a, S>(
@@ -223,8 +275,9 @@ fn one_sided<'a, S>(
     t: f32,
     (own, own_worlds): (&'a View<S>, &HashMap<&str, Transform>),
     (other, other_worlds): (&View<S>, &HashMap<&str, Transform>),
+    matched_worlds: &HashMap<&str, Transform>,
 ) -> Option<Blended<'a, S>> {
-    let world = own_worlds[node.id.as_ref()];
+    let world = resolved_one_sided_world(node, own, own_worlds, matched_worlds);
     // How present the node is: 1 in its own view, 0 in the other one.
     let presence = match side {
         Side::From => 1.0 - t,
@@ -433,6 +486,34 @@ mod tests {
         );
         assert_eq!(mid.get("child").unwrap().parent.as_deref(), Some("group"));
         assert!(lerp_views(&View::new(), &b, 0.005).is_empty());
+    }
+
+    #[test]
+    fn one_sided_children_ride_with_their_matched_parent() {
+        let a: TestView = View::new()
+            .with(dot("term", 0.0))
+            .with(dot("plus", -1.0).with_parent("term"));
+        let b: TestView = View::new()
+            .with(dot("term", 10.0))
+            .with(dot("minus", -1.0).with_parent("term"));
+        let mid = lerp_views(&a, &b, 0.5);
+        assert!((mid.world_position("term").unwrap().x - 5.0).abs() < 1e-4);
+        assert!(
+            (mid.world_position("plus").unwrap().x - 4.0).abs() < 1e-4,
+            "leaving sign stays attached to the moving parent"
+        );
+        assert!(
+            (mid.world_position("minus").unwrap().x - 4.0).abs() < 1e-4,
+            "entering sign stays attached to the moving parent"
+        );
+        assert!(
+            (mid.transform("plus").unwrap().translation.x + 1.0).abs() < 1e-4,
+            "local offset on the parent is preserved"
+        );
+        assert!(
+            (mid.transform("minus").unwrap().translation.x + 1.0).abs() < 1e-4,
+            "local offset on the parent is preserved"
+        );
     }
 
     #[test]

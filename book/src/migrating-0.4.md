@@ -54,4 +54,4 @@ The `pub type DragFactory<S>` alias has been removed, and `ViewNode::drag` is no
 
 ## New: `View::effective_opacities`
 
-`View::effective_opacities(&self) -> HashMap<&str, f32>` is now public. Apps attaching custom components through `ViewNode::with_scene` (like `Text2d` + `TextColor` in `examples/graspable_math.rs`) can read ancestor-multiplied opacity directly without walking parent chains by hand.
+`View::effective_opacities(&self) -> HashMap<&str, f32>` is now public. Apps attaching custom components through `ViewNode::with_scene` (like `Text2d` + `TextColor` in `examples/graspable_math/`) can read ancestor-multiplied opacity directly without walking parent chains by hand.
