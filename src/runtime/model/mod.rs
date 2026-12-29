@@ -826,6 +826,7 @@ impl<S: Clone + Send + Sync + 'static> DragModel<S> {
         else {
             return;
         };
+        self.frame_capture.mark_pointer();
         self.drive_pointer(Pointer { ray, point });
     }
 

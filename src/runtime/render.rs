@@ -61,10 +61,26 @@ impl InstancedUpload {
 struct NodeSync<'a, S> {
     node: &'a ViewNode<S>,
     opacity: f32,
+    world_z: f32,
     parent: Option<NodeId>,
     mode: Rendering,
     #[cfg(feature = "gradmesh")]
     upload: InstancedUpload,
+}
+
+#[cfg(feature = "gradmesh")]
+fn is_flat_mode(mode: Rendering) -> bool {
+    mode == Rendering::Flat
+}
+#[cfg(not(feature = "gradmesh"))]
+fn is_flat_mode(_mode: Rendering) -> bool {
+    false
+}
+
+/// Non-pickable invisible nodes in 2D omit `Mesh2d` so Bevy's `Mesh2d` batcher never claims
+/// their `MainEntity` inside `Transparent2d` sprite batches.
+fn needs_mesh(material: &NodeMaterial, pickable: bool, mode: Rendering) -> bool {
+    !is_flat_mode(mode) || !matches!(material, NodeMaterial::None) || pickable
 }
 
 /// Marks the entity that renders the view node with the given id.
@@ -77,6 +93,7 @@ pub struct DragNode<S: 'static> {
     #[cfg(feature = "gradmesh")]
     style: Option<bevy_gradmesh::Style>,
     opacity: f32,
+    world_z: f32,
     casts_shadow: bool,
     pickable: bool,
     visibility: NodeVisibility,
@@ -101,6 +118,7 @@ impl<S: 'static> DragNode<S> {
         self.geometry.clone_from(&spec.node.geometry);
         self.color = spec.node.color;
         self.opacity = spec.opacity;
+        self.world_z = spec.world_z;
         self.casts_shadow = spec.node.casts_shadow;
         self.pickable = spec.node.pickable;
         self.mode = spec.mode;
@@ -135,11 +153,13 @@ impl<S: 'static> DragNode<S> {
             || (spec.node.subtree.len == 1 && self.instanced_upload == spec.upload);
         #[cfg(not(feature = "gradmesh"))]
         let instanced_ok = true;
+        let depth_ok = !is_flat_mode(spec.mode) || (self.world_z - spec.world_z).abs() <= 1e-4;
         spec.node
             .memo_key
             .is_some_and(|key| self.memo == Some((key, spec.node.subtree.len)))
             && self.parent == spec.parent
             && (self.opacity - spec.opacity).abs() <= f32::EPSILON
+            && depth_ok
             && self.visibility.declared == spec.node.visible
             && !self.visibility.hidden_by_preview
             && instanced_ok
@@ -229,37 +249,38 @@ impl<S: 'static> NodeEntities<S> {
     }
 }
 
-fn resolve_parent_opacity<'a, S>(
+fn resolve_parent_state<'a, S>(
     node: &'a ViewNode<S>,
     view_nodes: &'a [ViewNode<S>],
-    opacities: &HashMap<&'a str, f32>,
+    ancestors: &HashMap<&'a str, (f32, f32)>,
     lazy_index: &mut Option<HashMap<&'a str, usize>>,
-) -> (Option<NodeId>, f32) {
+) -> (Option<NodeId>, f32, f32) {
     let Some(parent_id) = node.parent.as_deref() else {
-        return (None, 1.0);
+        return (None, 1.0, 0.0);
     };
-    if let Some(&opacity) = opacities.get(parent_id) {
-        return (node.parent.clone(), opacity);
+    if let Some(&(opacity, z)) = ancestors.get(parent_id) {
+        return (node.parent.clone(), opacity, z);
     }
     let index = lazy_index.get_or_insert_with(|| {
         view_nodes.iter().enumerate().map(|(i, n)| (n.id.as_ref(), i)).collect()
     });
     if !index.contains_key(parent_id) {
-        return (None, 1.0);
+        return (None, 1.0, 0.0);
     }
-    let (mut total, mut cur) = (1.0, parent_id);
+    let (mut total_opacity, mut total_z, mut cur) = (1.0, 0.0, parent_id);
     for _ in 0..view_nodes.len() {
-        if let Some(&cached) = opacities.get(cur) {
-            return (node.parent.clone(), total * cached);
+        if let Some(&(cached_op, cached_z)) = ancestors.get(cur) {
+            return (node.parent.clone(), total_opacity * cached_op, total_z + cached_z);
         }
         let ancestor = &view_nodes[index[cur]];
-        total *= ancestor.opacity;
+        total_opacity *= ancestor.opacity;
+        total_z += ancestor.transform.translation.z;
         let Some(p) = ancestor.parent.as_deref().filter(|p| index.contains_key(*p)) else {
             break;
         };
         cur = p;
     }
-    (node.parent.clone(), total)
+    (node.parent.clone(), total_opacity, total_z)
 }
 
 fn pickable(pickable: bool, visible: bool) -> Pickable {
@@ -309,7 +330,9 @@ impl SyncContext<'_, '_, '_, '_> {
             );
             return;
         }
-        if update_mesh {
+        if !needs_mesh(&spec.node.material, spec.node.pickable, spec.mode) {
+            Looks::remove_mesh(&mut ec);
+        } else if update_mesh {
             self.looks
                 .apply_mesh(&mut ec, &spec.node.geometry, spec.mode);
         }
@@ -373,9 +396,18 @@ impl SyncContext<'_, '_, '_, '_> {
         #[cfg(not(feature = "gradmesh"))]
         let (instanced_changed, config_refresh) = (false, false);
 
+        let had_mesh = needs_mesh(&marker.material, marker.pickable, marker.mode);
+        let wants_mesh = needs_mesh(&node.material, node.pickable, spec.mode);
+        let depth_changed = is_flat_mode(spec.mode)
+            && !now_instanced
+            && wants_mesh
+            && (marker.world_z - spec.world_z).abs() > 1e-4;
+        let mut mesh_updated = false;
+
         if was_instanced != now_instanced
             || instanced_changed
             || config_refresh
+            || had_mesh != wants_mesh
             || marker.look_changed(spec)
         {
             let mut ec = self.commands.entity(entity);
@@ -390,12 +422,28 @@ impl SyncContext<'_, '_, '_, '_> {
             }
             if !now_instanced || instanced_changed {
                 let prev = (!was_instanced || now_instanced).then_some(&marker.material);
-                let update_mesh =
-                    was_instanced || marker.geometry != node.geometry || marker.mode != spec.mode;
+                let update_mesh = was_instanced
+                    || had_mesh != wants_mesh
+                    || marker.geometry != node.geometry
+                    || marker.mode != spec.mode;
+                mesh_updated = update_mesh;
                 self.apply_visuals(entity, prev, spec, update_mesh);
             }
             marker.sync_fields(spec);
         }
+        #[cfg(feature = "gradmesh")]
+        if depth_changed && !mesh_updated {
+            // Retained `Transparent2d` phases cache `sort_key = mesh_z` on specialization/queue;
+            // marking `Mesh2d` changed refreshes depth ordering when a flat node lifts or lands.
+            self.commands.entity(entity).queue(|mut e: EntityWorldMut| {
+                if let Some(mut mesh) = e.get_mut::<Mesh2d>() {
+                    mesh.set_changed();
+                }
+            });
+        }
+        #[cfg(not(feature = "gradmesh"))]
+        let _ = (depth_changed, mesh_updated);
+        marker.world_z = spec.world_z;
         marker.memo = node.memo_key.map(|k| (k, node.subtree.len));
         if marker.parent != spec.parent {
             marker.parent.clone_from(&spec.parent);
@@ -437,6 +485,7 @@ impl SyncContext<'_, '_, '_, '_> {
                 #[cfg(feature = "gradmesh")]
                 style: node.style.clone(),
                 opacity: spec.opacity,
+                world_z: spec.world_z,
                 casts_shadow: node.casts_shadow,
                 pickable: node.pickable,
                 visibility: next_visibility,
@@ -632,7 +681,7 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
         || entities.hidden_dragged.is_some()
         || !view.has_memo_keys();
 
-    let (mut opacities, mut lazy_index) = (HashMap::new(), None);
+    let (mut ancestors, mut lazy_index) = (HashMap::new(), None);
     let (mut live, mut visited_entities, mut next_roots) = (HashSet::new(), Vec::new(), Vec::new());
     let (mut active_subtrees, mut visited, mut skipped) = (Vec::<(Entity, usize)>::new(), 0, 0);
     let mut sync_ctx = SyncContext {
@@ -655,9 +704,10 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
             active_subtrees.pop();
         }
         let node = &view_nodes[index];
-        let (parent, parent_opacity) =
-            resolve_parent_opacity(node, view_nodes, &opacities, &mut lazy_index);
+        let (parent, parent_opacity, parent_z) =
+            resolve_parent_state(node, view_nodes, &ancestors, &mut lazy_index);
         let opacity = parent_opacity * node.opacity;
+        let world_z = parent_z + node.transform.translation.z;
         let parent_entity = parent
             .as_deref()
             .and_then(|p| entities.live_entity(p, all_entities));
@@ -673,10 +723,11 @@ pub(crate) fn sync_nodes<S: Clone + Send + Sync + 'static>(
             }
         }
 
-        opacities.insert(node.id.as_ref(), opacity);
+        ancestors.insert(node.id.as_ref(), (opacity, world_z));
         let spec = NodeSync {
             node,
             opacity,
+            world_z,
             parent,
             mode: Looks::mode_of(node.rendering, default_rendering),
             #[cfg(feature = "gradmesh")]
@@ -773,10 +824,8 @@ mod tests {
         })
     }
 
-    fn app_with(rendering: Rendering, build: fn() -> View<()>) -> App {
-        let mut app = App::new();
-        app.add_plugins(AssetPlugin::default())
-            .init_asset::<Mesh>()
+    fn init_render_test<S: Clone + Send + Sync + 'static>(app: &mut App, rendering: Rendering) {
+        app.init_asset::<Mesh>()
             .init_asset::<StandardMaterial>()
             .init_asset::<GradMeshMaterial>()
             .init_asset::<ColorMaterial>()
@@ -786,9 +835,15 @@ mod tests {
             .init_resource::<ShapeMeshes>()
             .init_resource::<MaterialCache>()
             .init_resource::<RenderConfig>()
-            .init_resource::<NodeEntities<()>>()
-            .insert_resource(rendering)
-            .insert_resource(DragModel::new((), move |()| build()))
+            .init_resource::<NodeEntities<S>>()
+            .insert_resource(rendering);
+    }
+
+    fn app_with(rendering: Rendering, build: fn() -> View<()>) -> App {
+        let mut app = App::new();
+        app.add_plugins(AssetPlugin::default());
+        init_render_test::<()>(&mut app, rendering);
+        app.insert_resource(DragModel::new((), move |()| build()))
             .add_systems(Update, sync_nodes::<()>);
         app.update();
         app
@@ -890,21 +945,9 @@ mod tests {
 
     fn scene_app() -> App {
         let mut app = App::new();
-        app.add_plugins((TaskPoolPlugin::default(), AssetPlugin::default()))
-            .add_plugins(ScenePlugin)
-            .init_asset::<Mesh>()
-            .init_asset::<StandardMaterial>()
-            .init_asset::<GradMeshMaterial>()
-            .init_asset::<ColorMaterial>()
-            .init_asset::<GradMeshMaterial2d>()
-            .init_asset::<SdfMaterial2d>()
-            .init_resource::<GradMeshMaterialPool>()
-            .init_resource::<ShapeMeshes>()
-            .init_resource::<MaterialCache>()
-            .init_resource::<RenderConfig>()
-            .init_resource::<NodeEntities<u32>>()
-            .init_resource::<Pings>()
-            .insert_resource(Rendering::Spatial)
+        app.add_plugins((TaskPoolPlugin::default(), AssetPlugin::default(), ScenePlugin));
+        init_render_test::<u32>(&mut app, Rendering::Spatial);
+        app.init_resource::<Pings>()
             .insert_resource(DragModel::new(0_u32, |step| counting_view(*step)))
             .add_systems(Update, sync_nodes::<u32>);
         app.update();
@@ -1480,18 +1523,8 @@ mod tests {
         };
 
         let mut app = App::new();
-        app.add_plugins((AssetPlugin::default(), TransformPlugin))
-            .init_asset::<Mesh>()
-            .init_asset::<StandardMaterial>()
-            .init_asset::<GradMeshMaterial>()
-            .init_asset::<ColorMaterial>()
-            .init_asset::<GradMeshMaterial2d>()
-            .init_asset::<SdfMaterial2d>()
-            .init_resource::<GradMeshMaterialPool>()
-            .init_resource::<ShapeMeshes>()
-            .init_resource::<MaterialCache>()
-            .init_resource::<RenderConfig>()
-            .init_resource::<NodeEntities<usize>>();
+        app.add_plugins((AssetPlugin::default(), TransformPlugin));
+        init_render_test::<usize>(&mut app, Rendering::Spatial);
 
         let (small, large) = {
             let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
@@ -1500,8 +1533,7 @@ mod tests {
                 MeshGeometry::add(&mut meshes, Mesh::from(Rectangle::new(10.0, 10.0))),
             )
         };
-        app.insert_resource(Rendering::Spatial)
-            .insert_resource(DragModel::new(0_usize, move |step| {
+        app.insert_resource(DragModel::new(0_usize, move |step| {
                 let geom = if *step == 1 {
                     large.clone()
                 } else {
@@ -1607,6 +1639,44 @@ mod tests {
     }
 
     #[test]
+    fn flat_group_omits_mesh2d_and_refreshes_child_mesh2d_on_depth_change() {
+        #[derive(Resource, Default)]
+        struct ChangedMeshes(Vec<Entity>);
+
+        let mut app = scene_app();
+        app.insert_resource(Rendering::Flat)
+            .init_resource::<ChangedMeshes>()
+            .insert_resource(DragModel::new(0_u32, |step| {
+                let pos = match *step {
+                    0 => Vec3::new(0.0, 0.0, 0.1),
+                    1 => Vec3::new(0.0, 0.0, 0.6),
+                    _ => Vec3::new(2.0, 0.0, 0.6),
+                };
+                View::new()
+                    .with(ViewNode::group("group").flat().at(pos))
+                    .with(ViewNode::proxy("proxy", Geometry::Rectangle).flat())
+                    .with(ViewNode::sdf("pill", SdfMaterial2d::rect(Vec2::new(2.0, 1.0))).with_parent("group"))
+            }))
+            .add_systems(PostUpdate, |q: Query<Entity, Changed<Mesh2d>>, mut hit: ResMut<ChangedMeshes>| {
+                hit.0 = q.iter().collect();
+            });
+        app.update();
+        app.update();
+        let (group_e, proxy_e, pill_e) = (entity_of(&mut app, "group"), entity_of(&mut app, "proxy"), entity_of(&mut app, "pill"));
+        let group = app.world().entity(group_e);
+        assert!(!group.contains::<Mesh2d>() && !group.contains::<Mesh3d>() && !group.contains::<MeshMaterial2d<ColorMaterial>>() && !group.contains::<MeshMaterial2d<GradMeshMaterial2d>>());
+        let proxy = app.world().entity(proxy_e);
+        assert!(proxy.contains::<Mesh2d>() && !proxy.contains::<MeshMaterial2d<ColorMaterial>>());
+        assert!(!app.world().resource::<ChangedMeshes>().0.contains(&pill_e));
+        app.world_mut().resource_mut::<DragModel<u32>>().set_state(1);
+        app.update();
+        assert!(app.world().resource::<ChangedMeshes>().0.contains(&pill_e));
+        app.world_mut().resource_mut::<DragModel<u32>>().set_state(2);
+        app.update();
+        assert!(!app.world().resource::<ChangedMeshes>().0.contains(&pill_e));
+    }
+
+    #[test]
     fn custom_material_and_without_material_survive_sync_and_transitions() {
         let mut app = scene_app();
         app.init_asset::<TestCustomMaterial>();
@@ -1643,73 +1713,30 @@ mod tests {
 
         let typed = entity_of(&mut app, "typed");
         let external = entity_of(&mut app, "external");
-        assert_eq!(
-            app.world()
-                .get::<MeshMaterial3d<TestCustomMaterial>>(typed)
-                .map(|m| m.0.id()),
-            Some(mat_a.id())
-        );
-        assert!(
-            !app.world()
-                .entity(typed)
-                .contains::<MeshMaterial3d<GradMeshMaterial>>()
-        );
-        assert_eq!(
-            app.world()
-                .get::<MeshMaterial3d<TestCustomMaterial>>(external)
-                .map(|m| m.0.id()),
-            Some(mat_scene.id())
-        );
-        assert!(
-            !app.world()
-                .entity(external)
-                .contains::<MeshMaterial3d<GradMeshMaterial>>()
-        );
+        let custom_id = |app: &App, e: Entity| {
+            app.world().get::<MeshMaterial3d<TestCustomMaterial>>(e).map(|m| m.0.id())
+        };
+        let has_grad = |app: &App, e: Entity| {
+            app.world().entity(e).contains::<MeshMaterial3d<GradMeshMaterial>>()
+        };
+        assert_eq!(custom_id(&app, typed), Some(mat_a.id()));
+        assert!(!has_grad(&app, typed));
+        assert_eq!(custom_id(&app, external), Some(mat_scene.id()));
+        assert!(!has_grad(&app, external));
 
-        // Step 1: typed custom material handle updates reactively; external scene material stays intact.
-        app.world_mut()
-            .resource_mut::<DragModel<u32>>()
-            .set_state(1);
+        app.world_mut().resource_mut::<DragModel<u32>>().set_state(1);
         app.update();
-        assert_eq!(
-            app.world()
-                .get::<MeshMaterial3d<TestCustomMaterial>>(typed)
-                .map(|m| m.0.id()),
-            Some(mat_b.id())
-        );
-        assert_eq!(
-            app.world()
-                .get::<MeshMaterial3d<TestCustomMaterial>>(external)
-                .map(|m| m.0.id()),
-            Some(mat_scene.id())
-        );
+        assert_eq!(custom_id(&app, typed), Some(mat_b.id()));
+        assert_eq!(custom_id(&app, external), Some(mat_scene.id()));
 
-        // Step 2: switching typed node back to engine-managed removes TestCustomMaterial.
-        app.world_mut()
-            .resource_mut::<DragModel<u32>>()
-            .set_state(2);
+        app.world_mut().resource_mut::<DragModel<u32>>().set_state(2);
         app.update();
-        assert!(
-            !app.world()
-                .entity(typed)
-                .contains::<MeshMaterial3d<TestCustomMaterial>>()
-        );
-        assert!(
-            app.world()
-                .entity(typed)
-                .contains::<MeshMaterial3d<GradMeshMaterial>>()
-        );
+        assert_eq!(custom_id(&app, typed), None);
+        assert!(has_grad(&app, typed));
 
-        // Step 3: switching from Managed to invisible removes GradMeshMaterial cleanly.
-        app.world_mut()
-            .resource_mut::<DragModel<u32>>()
-            .set_state(3);
+        app.world_mut().resource_mut::<DragModel<u32>>().set_state(3);
         app.update();
-        assert!(
-            !app.world()
-                .entity(typed)
-                .contains::<MeshMaterial3d<GradMeshMaterial>>()
-        );
+        assert!(!has_grad(&app, typed));
     }
 
     #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1718,20 +1745,9 @@ mod tests {
     #[test]
     fn public_lookup_and_declarative_visibility_preserve_scene_components() {
         let mut app = App::new();
-        app.add_plugins((AssetPlugin::default(), ScenePlugin))
-            .init_asset::<Mesh>()
-            .init_asset::<StandardMaterial>()
-            .init_asset::<GradMeshMaterial>()
-            .init_asset::<ColorMaterial>()
-            .init_asset::<GradMeshMaterial2d>()
-            .init_asset::<SdfMaterial2d>()
-            .init_resource::<GradMeshMaterialPool>()
-            .init_resource::<ShapeMeshes>()
-            .init_resource::<MaterialCache>()
-            .init_resource::<RenderConfig>()
-            .init_resource::<NodeEntities<bool>>()
-            .insert_resource(Rendering::Spatial)
-            .insert_resource(DragModel::new(true, |&shown| {
+        app.add_plugins((AssetPlugin::default(), ScenePlugin));
+        init_render_test::<bool>(&mut app, Rendering::Spatial);
+        app.insert_resource(DragModel::new(true, |&shown| {
                 View::new().with(
                     ViewNode::rectangle("panel", Vec2::ONE)
                         .visible(shown)
@@ -1808,20 +1824,9 @@ mod tests {
     #[test]
     fn dynamic_views_recycle_scene_free_entities_without_leaking_with_scene_components() {
         let mut app = App::new();
-        app.add_plugins((AssetPlugin::default(), ScenePlugin))
-            .init_asset::<Mesh>()
-            .init_asset::<StandardMaterial>()
-            .init_asset::<GradMeshMaterial>()
-            .init_asset::<ColorMaterial>()
-            .init_asset::<GradMeshMaterial2d>()
-            .init_asset::<SdfMaterial2d>()
-            .init_resource::<GradMeshMaterialPool>()
-            .init_resource::<ShapeMeshes>()
-            .init_resource::<MaterialCache>()
-            .init_resource::<RenderConfig>()
-            .init_resource::<NodeEntities<u32>>()
-            .insert_resource(Rendering::Spatial)
-            .insert_resource(DragModel::new(0_u32, |&epoch| {
+        app.add_plugins((AssetPlugin::default(), ScenePlugin));
+        init_render_test::<u32>(&mut app, Rendering::Spatial);
+        app.insert_resource(DragModel::new(0_u32, |&epoch| {
                 let mut view = View::new();
                 for i in 0..8 {
                     let id = format!("cell-{epoch}-{i}");
@@ -1906,20 +1911,9 @@ mod tests {
         use bevy_gradmesh::Style;
 
         let mut app = App::new();
-        app.add_plugins(AssetPlugin::default())
-            .init_asset::<Mesh>()
-            .init_asset::<StandardMaterial>()
-            .init_asset::<GradMeshMaterial>()
-            .init_asset::<ColorMaterial>()
-            .init_asset::<GradMeshMaterial2d>()
-            .init_asset::<SdfMaterial2d>()
-            .init_resource::<GradMeshMaterialPool>()
-            .init_resource::<ShapeMeshes>()
-            .init_resource::<MaterialCache>()
-            .init_resource::<RenderConfig>()
-            .init_resource::<NodeEntities<usize>>()
-            .insert_resource(Rendering::Spatial)
-            .insert_resource(DragModel::new(100_usize, |&count| {
+        app.add_plugins(AssetPlugin::default());
+        init_render_test::<usize>(&mut app, Rendering::Spatial);
+        app.insert_resource(DragModel::new(100_usize, |&count| {
                 let mut view = View::new();
                 let color = Color::srgb(0.2, 0.6, 0.9);
                 let style = Style::opaque(color);

@@ -613,12 +613,18 @@ impl Geometry {
         match (self, other) {
             #[cfg(feature = "gradmesh")]
             (Self::Grad(a), Self::Grad(b)) => {
+                if a == b {
+                    return self.clone();
+                }
                 let morph_steps = morph_steps.unwrap_or(DEFAULT_MORPH_STEPS);
                 let steps = (t.clamp(0.0, 1.0) * morph_steps).round() / morph_steps;
                 Self::Grad(a.lerp(b, steps))
             }
             #[cfg(feature = "gradmesh")]
             (Self::Sdf(a), Self::Sdf(b)) => {
+                if a.uniform == b.uniform {
+                    return self.clone();
+                }
                 let morph_steps = morph_steps.unwrap_or(DEFAULT_MORPH_STEPS);
                 let steps = (t.clamp(0.0, 1.0) * morph_steps).round() / morph_steps;
                 Self::Sdf(a.lerp(b, steps))

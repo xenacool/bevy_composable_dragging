@@ -40,10 +40,6 @@ pub use options::{
 };
 use options::{HitCandidate, ProbedPreview, non_negative_finite, prefixed_overlay_id};
 
-/// The radius of the sphere that stands in for a group, which is never seen.
-#[cfg(feature = "gradmesh")]
-const GROUP_RADIUS: f32 = 1e-3;
-
 /// A single element of a [`View`].
 ///
 /// A clone has everything but the drag factory, which has one owner: a drag starts from the view
@@ -219,9 +215,8 @@ impl<S> ViewNode<S> {
     /// children as well, a group leaves them as they are.
     #[cfg(feature = "gradmesh")]
     pub fn group(id: impl Into<NodeId>) -> Self {
-        Self::sphere(id, GROUP_RADIUS)
-            .with_style(Style::transparent(Color::NONE))
-            .casts_shadow(false)
+        Self::new(id, Geometry::Rectangle)
+            .invisible()
             .pickable(false)
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "bevy_composable_dragging"
-version = "0.4.7"
+version = "0.4.8"
 authors = ["Jessica Collins (https://github.com/xenacool)"]
 edition = "2024"
 rust-version = "1.88"
@@ -206,7 +206,7 @@ test = true
 
 [[example]]
 name = "graspable_math"
-path = "examples/graspable_math.rs"
+path = "examples/graspable_math/main.rs"
 required-features = ["gradmesh", "shared-graph"]
 test = true
 
